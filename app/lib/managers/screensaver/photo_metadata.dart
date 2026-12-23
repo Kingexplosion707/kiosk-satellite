@@ -57,6 +57,61 @@ class PhotoMetadataDefs {
   ];
 }
 
+/// One photo or video a slideshow has on screen, for the
+/// getScreensaverPhotos command (issue #2113). The slideshow builds it at
+/// the hand-off, so it names what is showing even after the playlist or its
+/// settings changed.
+class ScreensaverPhoto {
+  const ScreensaverPhoto({
+    required this.source,
+    required this.id,
+    this.isVideo = false,
+    this.origin = const {},
+    this.details,
+  });
+
+  /// The screensaver mode it comes from, as `screensaver.mode` names it.
+  final String source;
+
+  /// What the source knows it by: the Immich asset id, the Home Assistant
+  /// media content id, the file's path or the image address.
+  final String id;
+  final bool isVideo;
+
+  /// The Immich `album`, `person` and `tag` that brought it into the
+  /// playlist, each present only when the slideshow is limited to one.
+  final Map<String, Object?> origin;
+
+  /// The lookup behind the metadata panel. Null when there is none.
+  final Future<Map<String, String>> Function()? details;
+
+  /// The photo as the remote API returns it. Details that take longer than
+  /// [wait] are left out: the id is what a caller cannot do without.
+  Future<Map<String, Object?>> describe({
+    Duration wait = const Duration(seconds: 3),
+  }) async {
+    var known = const <String, String>{};
+    try {
+      known = await details?.call().timeout(wait) ?? known;
+    } catch (_) {}
+    return {
+      'source': source,
+      'type': isVideo ? 'video' : 'photo',
+      'id': id,
+      ...origin,
+      for (final (key, detail) in const [
+        ('fileName', 'fileName'),
+        ('taken', 'taken'),
+        ('camera', 'camera'),
+        ('exposure', 'settings'),
+        ('location', 'location'),
+        ('description', 'description'),
+      ])
+        key: ?known[detail],
+    };
+  }
+}
+
 /// The modes with a metadata panel. A mode missing here has none.
 const photoMetadataDefs = <String, PhotoMetadataDefs>{
   'immich': PhotoMetadataDefs(
@@ -196,6 +251,7 @@ String _trimNum(num value) =>
 
 /// The panel's lines from a photo's EXIF, keyed like Immich's details:
 /// `date`, `camera` and `settings`, each absent when the photo lacks it.
+/// `taken` is the date for the remote API, ISO 8601 in the camera's clock.
 Map<String, String> photoExifDetails(PhotoExif? exif) {
   if (exif == null) return const {};
   final taken = exif.taken;
@@ -208,6 +264,7 @@ Map<String, String> photoExifDetails(PhotoExif? exif) {
   return {
     // Localized in the app's language, as Immich's date is.
     'date': ?(taken == null ? null : longDate(taken)),
+    'taken': ?taken?.toIso8601String(),
     'camera': ?camera,
     'settings': ?settings,
   };
@@ -252,10 +309,13 @@ Future<Map<String, String>> localPhotoDetails(String path) =>
       }
     });
 
-/// A photo already in memory (the Image URL screensaver's fetch), keyed by
-/// [id] since the same address answers with a new photo every time.
-Future<Map<String, String>> memoryPhotoDetails(String id, Uint8List bytes) =>
-    _cached('memory:$id', () async => bytes);
+/// A photo already in memory (the Image URL screensaver's fetch). Read
+/// from its own bytes every time and never cached: the same address answers
+/// with a new photo on every fetch, so nothing names a photo once its slide
+/// is gone. A key from the slide's number gave a later session the lines
+/// of an earlier one (issue #1860).
+Future<Map<String, String>> memoryPhotoDetails(Uint8List bytes) async =>
+    photoExifDetails(readPhotoExif(bytes));
 
 /// A photo Home Assistant serves at [url], keyed by its media id since the
 /// signed URL changes with every resolve. A Range request asks for the head

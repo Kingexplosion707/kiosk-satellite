@@ -34,6 +34,7 @@ class LibraryItem {
     this.durationMs,
     this.favorite = false,
     this.inLibrary = false,
+    this.providers = const [],
     this.raw,
   });
 
@@ -67,11 +68,20 @@ class LibraryItem {
   /// spoken name most likely means.
   final bool inLibrary;
 
+  /// The services it comes from, as the source names them: a Music
+  /// Assistant provider's domain. [LibrarySource.providerLogo] has the
+  /// logo of each.
+  final List<String> providers;
+
   /// The source's own record, kept for playing and opening it.
   final Object? raw;
 
   bool get round => kind == LibraryKind.artist;
 }
+
+/// A provider's logo as art addresses: the default one and, where the
+/// provider has one, a version for dark backgrounds.
+typedef ProviderLogo = ({String? light, String? dark});
 
 /// A titled row of cards on Discover and in search results.
 class LibraryShelf {
@@ -179,8 +189,32 @@ abstract class LibrarySource {
   /// Whether [list] can leave out the artists credited on no album.
   bool get hasAlbumArtists => false;
 
-  /// [categories] down to the ones worth showing.
-  Future<List<LibraryCategory>> availableCategories() async => categories;
+  /// What the owner hid from the library: the ids of entries at the root
+  /// of Browse and, through [hiddenCategoryId], lists of [categories].
+  /// Set by the manager from Settings.
+  Set<String> Function() hidden = _noneHidden;
+
+  /// The id [hidden] keeps a list of [categories] under.
+  static String hiddenCategoryId(String key) => 'category:$key';
+
+  List<LibraryCategory> _shown(List<LibraryCategory> all) {
+    final off = hidden();
+    if (off.isEmpty) return all;
+    return [
+      for (final c in all)
+        if (!off.contains(hiddenCategoryId(c.key))) c,
+    ];
+  }
+
+  /// [categories] without the ones hidden.
+  List<LibraryCategory> get shownCategories => _shown(categories);
+
+  /// [listedCategories] without the ones hidden.
+  Future<List<LibraryCategory>> availableCategories() async =>
+      _shown(await listedCategories());
+
+  /// [categories] down to the ones worth showing, hidden ones included.
+  Future<List<LibraryCategory>> listedCategories() async => categories;
 
   /// Whether a play needs a speaker of this source picked first. Music
   /// Assistant plays on this device's own player too.
@@ -200,8 +234,24 @@ abstract class LibrarySource {
     bool albumArtists = false,
   }) async => LibraryPage.empty;
 
-  /// The children of a folder in the source's own tree; null is its root.
-  Future<LibraryPage> browse(LibraryItem? folder) async => LibraryPage.empty;
+  /// The children of a folder in the source's own tree; null is its root,
+  /// without the entries hidden.
+  Future<LibraryPage> browse(LibraryItem? folder) async {
+    final page = await browseFolder(folder);
+    final off = folder == null ? hidden() : const <String>{};
+    if (off.isEmpty) return page;
+    return LibraryPage(
+      items: [
+        for (final i in page.items)
+          if (!off.contains(i.id)) i,
+      ],
+      more: page.more,
+    );
+  }
+
+  /// [browse] as the source lists it, hidden entries included.
+  Future<LibraryPage> browseFolder(LibraryItem? folder) async =>
+      LibraryPage.empty;
 
   Future<LibraryDetail> open(LibraryItem item);
 
@@ -216,6 +266,15 @@ abstract class LibrarySource {
   });
 
   Future<bool> setFavorite(LibraryItem item, bool favorite) async => false;
+
+  /// The logo of one of an entry's [LibraryItem.providers]. Both
+  /// addresses are null where the source has no logo for it.
+  Future<ProviderLogo> providerLogo(String provider) async =>
+      (light: null, dark: null);
+
+  /// [providerLogo] once it has answered, for drawing the logo in the
+  /// first frame.
+  ProviderLogo? knownProviderLogo(String provider) => null;
 
   /// A random playable entry of [category], for a random pick: one drawn
   /// from its first page here, from the whole list where the source can.
@@ -260,6 +319,8 @@ abstract class LibrarySource {
 }
 
 final _random = Random();
+
+Set<String> _noneHidden() => const {};
 
 /// A speaker's volume, shuffle and repeat ('off', 'one' or 'all'), each
 /// null when unknown.

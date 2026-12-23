@@ -980,9 +980,12 @@ class _RosterScreenState extends State<_RosterScreen> {
                                   padding: EdgeInsets.only(
                                     bottom: compact ? 20 : 28,
                                   ),
-                                  child: KsEyebrow(
-                                    label: intercomText(context, "Intercom"),
-                                    compact: compact,
+                                  child: Align(
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: KsEyebrow(
+                                      label: intercomText(context, "Intercom"),
+                                      compact: compact,
+                                    ),
                                   ),
                                 ),
                                 if (stackedHeader) ...[
@@ -1516,6 +1519,7 @@ class _IntercomCallOverlayState extends State<IntercomCallOverlay> {
     'no_answer' => intercomText(context, "No answer"),
     'unreachable' => intercomText(context, "Did not answer"),
     'failed' => intercomText(context, "The voice link failed"),
+    'lost' => intercomText(context, "The connection was lost"),
     'cancelled' => intercomText(context, "Cancelled"),
     'mic_busy' => intercomText(context, "The page took the microphone"),
     'no_targets' => intercomText(context, "Nobody could take it"),
@@ -1644,7 +1648,10 @@ class _IntercomCallOverlayState extends State<IntercomCallOverlay> {
           stateLine = intercomText(context, "Ringing");
         }
       case 'in_call' || 'broadcasting':
-        if (_held) {
+        if (call['reconnecting'] == true) {
+          // The voice link dropped and the other side is coming back.
+          stateLine = intercomText(context, "Reconnecting…");
+        } else if (_held) {
           stateLine = state == 'broadcasting'
               ? l10n(context).intercomAllHearYou
               : l10n(context).intercomHearsYou(peerName);
@@ -2056,6 +2063,7 @@ class _IntercomCallOverlayState extends State<IntercomCallOverlay> {
               : intercomText(context, "Push to talk"),
           compact: compact,
           color: Colors.white,
+          allowProfileSwitch: false,
         ),
         name: name,
         sub: sub,
@@ -2164,6 +2172,7 @@ class _IntercomCallOverlayState extends State<IntercomCallOverlay> {
                 ? intercomText(context, "Hands free")
                 : intercomText(context, "Push to talk"),
             compact: compact,
+            allowProfileSwitch: false,
           ),
         ),
         ?selfTile,

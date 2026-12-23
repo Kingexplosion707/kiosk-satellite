@@ -39,10 +39,12 @@ jobs:
             echo "Up to date."
             exit 0
           fi
-          if git merge --no-edit upstream/main -m "Merge upstream Kiosk Satellite $(git rev-parse --short upstream/main)"; then
-            # Upstream's own release and housekeeping workflows stay out.
-            git rm -q --ignore-unmatch .github/workflows/release.yml .github/workflows/require-logs.yml .github/workflows/stale.yml
-            git diff --cached --quiet || git commit -q -m "Keep upstream's release workflows out"
+          git merge --no-commit --no-ff upstream/main || true
+          # Upstream's own release and housekeeping workflows stay out. Removing them first also
+          # settles the conflict git reports whenever upstream edits one of them.
+          git rm -qf --ignore-unmatch .github/workflows/release.yml .github/workflows/require-logs.yml .github/workflows/stale.yml
+          if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+            git commit -q --allow-empty -m "Merge upstream Kiosk Satellite $(git rev-parse --short upstream/main)"
             git push origin HEAD:main
             # A push by this token doesn't start other workflows: start the build.
             gh workflow run plus-build.yml --ref main
@@ -50,6 +52,12 @@ jobs:
             FILES=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
             git merge --abort
             TITLE="Upstream merge needs a hand ($(git rev-parse --short upstream/main))"
+            # Shown on the run itself, so it's seen even with Issues switched off on this fork.
+            echo "::error title=$TITLE::Conflicts in: $(echo "$FILES" | sed 's/^- //' | tr '\n' ' ')"
+            if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_issues)" != true ]; then
+              echo "Issues are off on this repository, so no issue was opened." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
             if ! gh issue list --label upstream-sync --state open --json title --jq '.[].title' | grep -qF "$TITLE"; then
               gh label create upstream-sync --color FBCA04 2>/dev/null || true
               gh issue create --label upstream-sync --title "$TITLE" --body "Merging jxlarrea/kiosk-satellite into main conflicts in:

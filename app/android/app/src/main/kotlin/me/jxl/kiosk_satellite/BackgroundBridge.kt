@@ -11,6 +11,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
@@ -146,6 +147,16 @@ class BackgroundBridge(
                         context, reasons, call.argument<Boolean>("cpuAwake") ?: true)
                     result.success(null)
                 }
+                "setBatterySaverLocks" -> {
+                    BatterySaverLocks.apply(
+                        context,
+                        multicast = call.argument<Boolean>("multicastLock") ?: false,
+                        wifi = call.argument<Boolean>("wifiLock") ?: false,
+                        cpu = call.argument<Boolean>("cpuLock") ?: false,
+                        screenOn = call.argument<Boolean>("screenOn"),
+                    )
+                    result.success(null)
+                }
                 "serviceStatus" -> result.success(KioskSatelliteService.status(context))
                 // A real quit, not SystemNavigator.pop (which only finishes the
                 // Activity and leaves the foreground service holding the process
@@ -175,8 +186,14 @@ class BackgroundBridge(
                 // the return gesture, a wake word, an automation — finds it
                 // where it was.
                 "launchApp" -> result.success(
-                    launchApp(call.argument<String>("package")),
+                    launchApp(
+                        call.argument<String>("package"),
+                        call.argument<String>("display"),
+                    ),
                 )
+                // The displays an app can open on (issue #1942): the kiosk's
+                // own first, then each connected one.
+                "listDisplays" -> result.success(listDisplays())
                 // Every launchable app on the device, for the app launcher's
                 // whitelist pickers (issue #114). Visibility comes from the
                 // manifest's LAUNCHER <queries> filter, no QUERY_ALL_PACKAGES.
@@ -210,6 +227,9 @@ class BackgroundBridge(
                     val json = spicyNowPlaying()
                     Handler(Looper.getMainLooper()).post { result.success(json) }
                 }.start()
+                // Meta's AI service app on a Portal, where Enable AI logging
+                // lives (issue #2015).
+                "openPortalAiService" -> result.success(openPortalAiService())
                 // The home-launcher role (issue #219). These live on the
                 // engine-scoped bridge on purpose: releasing the role is
                 // the remote rescue for a kiosk whose UI is unreachable,
@@ -464,6 +484,23 @@ class BackgroundBridge(
                         result.success(watching)
                     }
                 }
+                // The App Launcher's return button over the other app (issue
+                // #2076). A tap comes back as "returnTapped". Answers
+                // whether the button is actually up.
+                "returnButton" -> {
+                    val show = call.argument<Boolean>("show") ?: false
+                    ReturnButtonOverlay.post {
+                        val up = if (show) {
+                            ReturnButtonOverlay.show(context) {
+                                channel.invokeMethod("returnTapped", null)
+                            }
+                        } else {
+                            ReturnButtonOverlay.hide()
+                            false
+                        }
+                        result.success(up)
+                    }
+                }
                 // Whether another app holds a call (issue #1155): VoIP apps
                 // like Zoom put the audio mode in communication for the
                 // whole call. This app never sets the mode, so the answer
@@ -502,7 +539,7 @@ class BackgroundBridge(
                 "wakeScreenViaActivity" -> result.success(wakeScreenViaActivity())
                 // The lock screen the screen-off's lockNow armed, once the
                 // panel is lit again: "not_locked", "secure", "started",
-                // "no_overlay_grant" or "failed" (issue #372).
+                // "in_front", "no_overlay_grant" or "failed" (issue #372).
                 "dismissKeyguard" -> result.success(dismissKeyguard())
                 // Whether the lock screen is still up, asked a moment after
                 // a dismiss: some ROMs refuse the request to every app but
@@ -636,6 +673,21 @@ class BackgroundBridge(
         }
     }
 
+    // A display plugged in or unplugged, so the App Launcher's list of
+    // displays follows (issue #1942). onDisplayChanged is left out: it
+    // fires for every brightness and refresh rate change.
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {
+            channel.invokeMethod("displaysChanged", null)
+        }
+
+        override fun onDisplayRemoved(displayId: Int) {
+            channel.invokeMethod("displaysChanged", null)
+        }
+
+        override fun onDisplayChanged(displayId: Int) {}
+    }
+
     // The device owner set or cleared while the app runs, by an image's
     // installer that got to it after the first start. The home role and
     // the real Wi-Fi address both wait for it.
@@ -758,6 +810,12 @@ class BackgroundBridge(
             IntentFilter(DevicePolicyManager.ACTION_DEVICE_OWNER_CHANGED),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        try {
+            (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
+                .registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+        } catch (e: Exception) {
+            Log.w("BackgroundBridge", "display listener failed: $e")
+        }
         try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE)
                 as ConnectivityManager
@@ -883,20 +941,136 @@ class BackgroundBridge(
     /// Bring another app to the front. Returns false when the package is
     /// not installed or exposes no launchable activity, so the caller can
     /// say so rather than appearing to do nothing.
-    private fun launchApp(packageName: String?): Boolean {
+    private fun launchApp(packageName: String?, display: String?): Boolean {
         if (packageName.isNullOrBlank()) return false
         val intent = context.packageManager.getLaunchIntentForPackage(packageName)
             ?: return false
+        // NEW_TASK because this may be launched with no Activity of ours
+        // on screen at all (an automation over ESPHome, the remote admin).
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val options = launchDisplayOptions(display)
+        if (options != null) {
+            try {
+                context.startActivity(intent, options)
+                return true
+            } catch (e: Exception) {
+                // A display the system keeps apps off: the kiosk's own
+                // display is where the app opens instead.
+                android.util.Log.w(
+                    "kiosk_satellite",
+                    "launchApp $packageName on display \"$display\" failed, " +
+                        "opening on the kiosk display",
+                    e,
+                )
+            }
+        }
         return try {
-            // NEW_TASK because this may be launched with no Activity of ours
-            // on screen at all (an automation over ESPHome, the remote admin).
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
             true
         } catch (e: Exception) {
             android.util.Log.w("kiosk_satellite", "launchApp $packageName failed", e)
             false
         }
+    }
+
+    /// Whether apps can open on a display other than the kiosk's own:
+    /// Android 8 and a device that hosts activities on secondary displays.
+    private fun secondaryDisplays(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            context.packageManager.hasSystemFeature(
+                PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS,
+            )
+
+    /// The displays apps can open on, as [{key, name, id, width, height,
+    /// default}], the default display first. [key] is what the setting
+    /// stores: empty for the default display, the display's name for any
+    /// other, because Android gives a display a new id each time it is
+    /// connected. A second display of the same name gets " #2".
+    ///
+    /// The name is the monitor's own where it tells one (Android 12 and
+    /// up), such as the model a TV reports over HDMI, else what Android
+    /// calls the display, such as "HDMI Screen".
+    private fun listDisplays(): List<Map<String, Any?>> = try {
+        val manager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val others = secondaryDisplays()
+        val seen = HashMap<String, Int>()
+        manager.displays
+            .sortedBy { it.displayId }
+            .filter {
+                it.displayId == Display.DEFAULT_DISPLAY ||
+                    (others && (it.flags and Display.FLAG_PRIVATE) == 0)
+            }
+            .map { display ->
+                val isDefault = display.displayId == Display.DEFAULT_DISPLAY
+                val name = productName(display)
+                    ?: display.name?.takeIf { it.isNotBlank() }
+                    ?: "Display ${display.displayId}"
+                val count = (seen[name] ?: 0) + 1
+                seen[name] = count
+                val size = android.graphics.Point()
+                @Suppress("DEPRECATION")
+                display.getRealSize(size)
+                mapOf(
+                    "key" to when {
+                        isDefault -> ""
+                        count == 1 -> name
+                        else -> "$name #$count"
+                    },
+                    "name" to name,
+                    "id" to display.displayId,
+                    "width" to size.x,
+                    "height" to size.y,
+                    "default" to isDefault,
+                )
+            }
+    } catch (e: Exception) {
+        android.util.Log.w("kiosk_satellite", "listDisplays failed", e)
+        emptyList()
+    }
+
+    /// The name a monitor gives itself, null when it gives none or the
+    /// Android version cannot read it.
+    private fun productName(display: Display): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        return try {
+            display.deviceProductInfo?.name?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /// The launch options that open an app on the display stored as [key].
+    /// Null leaves the display to Android, as before there was a choice:
+    /// on a device with one display or one that cannot do it. With a
+    /// second display connected the kiosk's own is named too, for an
+    /// empty key and for a display that is not connected, so an app
+    /// already open on the other one comes over.
+    private fun launchDisplayOptions(key: String?): android.os.Bundle? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        val displays = listDisplays()
+        if (displays.size < 2) return null
+        val options = android.app.ActivityOptions.makeBasic()
+        val found = if (key.isNullOrEmpty()) null else displays.firstOrNull { it["key"] == key }
+        if (found == null) {
+            if (!key.isNullOrEmpty()) {
+                android.util.Log.i(
+                    "kiosk_satellite",
+                    "display \"$key\" is not connected, opening on the kiosk display",
+                )
+            }
+            return options.setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
+        }
+        options.setLaunchDisplayId(found["id"] as Int)
+        // A display in a desktop mode (Samsung DeX) opens apps as small
+        // floating windows and refuses a fullscreen one, so the window is
+        // asked for at the size of the display. A display that shows apps
+        // fullscreen takes no notice of the bounds.
+        val width = found["width"] as? Int ?: 0
+        val height = found["height"] as? Int ?: 0
+        if (width > 0 && height > 0) {
+            options.setLaunchBounds(android.graphics.Rect(0, 0, width, height))
+        }
+        return options.toBundle()
     }
 
     /// Every app with a launcher activity, as [{package, label}] sorted by
@@ -1141,6 +1315,24 @@ class BackgroundBridge(
         false
     }
 
+    /// The main screen of Meta's AI service app, by its component: the
+    /// package has a second launcher entry (its selfie screen) and the
+    /// Enable AI logging option is on this one.
+    private fun openPortalAiService(): Boolean = try {
+        val intent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setClassName(
+                "com.facebook.portal.aiservice",
+                "com.facebook.alohaapp.app.MainActivity",
+            )
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        true
+    } catch (e: Exception) {
+        android.util.Log.w("kiosk_satellite", "openPortalAiService failed", e)
+        false
+    }
+
     /// The next alarm clock set on the device, whichever app set it: this is
     /// the same value the status bar's alarm icon reflects. Null when none is
     /// set. The package is reported alongside so an automation can tell the
@@ -1337,11 +1529,31 @@ class BackgroundBridge(
      * may clear: [WakeActivity] asks the keyguard to go once it is showing
      * over it. A secured keyguard is reported, not fought, and a device
      * whose keyguard is already down has nothing to do.
+     *
+     * A keyguard can read as locked with nothing on screen (issue #1847):
+     * while another app holds it off with KeyguardLock.disableKeyguard, a
+     * screen-off leaves it marked to show again later, and isKeyguardLocked
+     * answers true for that mark. The kiosk is then in front with its
+     * window focused, which a lock screen on screen never allows. Launching
+     * [WakeActivity] there only puts a window over the kiosk: it takes the
+     * focus and brings the system bars back until it finishes, and on a ROM
+     * that never answers the request (Fire OS 8) that is its whole 3 s
+     * backstop on every wake. So a focused kiosk asks from its own
+     * Activity, which also clears a keyguard it is showing over.
      */
     private fun dismissKeyguard(): String {
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (!km.isKeyguardLocked) return "not_locked"
         if (WakeActivity.secure(km)) return "secure"
+        val kiosk = ActivityState.focusedActivity()
+        if (kiosk != null && Build.VERSION.SDK_INT >= 26) {
+            return try {
+                km.requestDismissKeyguard(kiosk, null)
+                "in_front"
+            } catch (_: Exception) {
+                "failed"
+            }
+        }
         return wakeScreenViaActivity()
     }
 
@@ -1407,6 +1619,8 @@ class BackgroundBridge(
     fun dispose() {
         readWorker.shutdown()
         channel.setMethodCallHandler(null)
+        // Its taps go to an engine that is on its way out.
+        ReturnButtonOverlay.post { ReturnButtonOverlay.hide() }
         CameraDiagnostics.detach()
         try {
             context.unregisterReceiver(downloadReceiver)
@@ -1430,6 +1644,11 @@ class BackgroundBridge(
         }
         try {
             context.contentResolver.unregisterContentObserver(dozeObserver)
+        } catch (_: Exception) {
+        }
+        try {
+            (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
+                .unregisterDisplayListener(displayListener)
         } catch (_: Exception) {
         }
         try {

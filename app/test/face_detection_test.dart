@@ -140,6 +140,89 @@ void main() {
     },
   );
 
+  test('a face position reaches the bus as it is, and gone once only after '
+      'a face', () async {
+    await build(faceOnly);
+    bus.publish(const ScreensaverStateChanged(active: true));
+    await pump();
+    final positions = <FacePositionChanged>[];
+    final faces = <FaceDetected>[];
+    bus.on<FacePositionChanged>().listen(positions.add);
+    bus.on<FaceDetected>().listen(faces.add);
+
+    sink!.success({
+      'facePosition': {
+        'x': 0.25,
+        'y': 0.4,
+        'width': 0.2,
+        'height': 0.3,
+        'frontal': false,
+        'score': 0.81234,
+      },
+    });
+    await pump();
+    expect(positions, hasLength(1));
+    expect(positions.single.toJson(), {
+      'present': true,
+      'x': 0.25,
+      'y': 0.4,
+      'width': 0.2,
+      'height': 0.3,
+      'frontal': false,
+      'score': 0.812,
+    });
+    expect(faces, isEmpty, reason: 'a position never dismisses anything');
+
+    sink!.success({'facePosition': null});
+    await pump();
+    expect(positions, hasLength(2));
+    expect(positions.last.toJson(), {'present': false});
+
+    // Gone again with nothing shown is not reported twice.
+    sink!.success({'facePosition': null});
+    await pump();
+    expect(positions, hasLength(2));
+  });
+
+  test('a voice turn and the camera stopping report the face gone', () async {
+    await build(faceOnly);
+    bus.publish(const ScreensaverStateChanged(active: true));
+    await pump();
+    final positions = <FacePositionChanged>[];
+    bus.on<FacePositionChanged>().listen(positions.add);
+    const seen = {
+      'facePosition': {
+        'x': 0.5,
+        'y': 0.5,
+        'width': 0.2,
+        'height': 0.2,
+        'frontal': true,
+        'score': 0.9,
+      },
+    };
+
+    sink!.success(seen);
+    await pump();
+    bus.publish(
+      const WakeWordDetected(model: 'okay_nabu', phrase: 'Okay Nabu'),
+    );
+    await pump();
+    expect(positions.map((p) => p.position == null), [false, true]);
+
+    bus.publish(const WakeWordStateChanged(active: true, listening: true));
+    await pump();
+    sink!.success(seen);
+    await pump();
+    bus.publish(const ScreensaverStateChanged(active: false));
+    await pump();
+    expect(positions.map((p) => p.position == null), [
+      false,
+      true,
+      false,
+      true,
+    ]);
+  });
+
   test('Dismiss on motion takes precedence: the face leg is idle and the '
       'stream asks for motion only', () async {
     await build({...faceOnly, 'ks.screensaver.dismiss_on_motion': true});
@@ -187,6 +270,29 @@ void main() {
     expect(listens, 3);
     expect(lastArgs?['faces'], isFalse);
     expect(sink, isNotNull, reason: 'the sensor leg keeps the camera');
+  });
+
+  test('the Presence sensors look for faces on Ground Control with the '
+      'screen off too', () async {
+    await build({
+      'ks.camera.enabled': true,
+      'ks.ground_control.enabled': true,
+      'ks.vision_match.enabled': true,
+      'ks.vision_match.face_recognition': false,
+    });
+    await pump();
+    expect(listens, 0, reason: 'nothing asks for faces yet');
+    await settings.set(defs.visionMatchPresenceSensors, true);
+    await pump();
+    expect(listens, 1);
+    expect(lastArgs?['faces'], isTrue);
+    bus.publish(const ScreenStateChanged(on: false));
+    await pump();
+    expect(sink, isNotNull, reason: 'presence keeps looking in the dark');
+    expect(lastArgs?['faces'], isTrue);
+    await settings.set(defs.visionMatchPresenceSensors, false);
+    await pump();
+    expect(sink, isNull);
   });
 
   test('Postpone on face runs the camera between screensavers, screen on, '

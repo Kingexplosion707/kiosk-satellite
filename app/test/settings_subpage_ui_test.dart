@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,11 +5,13 @@ import 'package:kiosk_satellite/app_container.dart';
 import 'package:kiosk_satellite/core/command_registry.dart';
 import 'package:kiosk_satellite/managers/audio/mic_level_monitor.dart';
 import 'package:kiosk_satellite/managers/settings/definitions.dart';
+import 'package:kiosk_satellite/ui/ground_control_tag.dart';
 import 'package:kiosk_satellite/ui/kit.dart';
 import 'package:kiosk_satellite/ui/settings_screen.dart';
 import 'package:kiosk_satellite/ui/settings_search.dart';
 import 'package:kiosk_satellite/ui/subpage_icons.dart';
 import 'package:kiosk_satellite/ui/theme.dart';
+import 'package:kiosk_satellite/ui/timers_overlay.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// The second-level settings page as the user meets it: an entry row where
@@ -26,17 +26,12 @@ void main() {
 
   late AppContainer container;
 
-  Future<void> boot({
-    String url = 'http://ha.local:8123',
-    String runtime = 'dashboard',
-  }) async {
+  Future<void> boot({String url = 'http://ha.local:8123'}) async {
     SharedPreferences.setMockInitialValues({
       // A validated connection: the settings under test only render once the
       // Home Assistant page is unlocked.
       'ks.ha.url': url,
       'ks.ha.token': 'token',
-      // The integration's page unless a test asks for the native one.
-      'ks.voice.runtime': runtime,
     });
     container = AppContainer();
     await container.settings.init();
@@ -319,7 +314,7 @@ void main() {
         'Theme': 'Match theme to time of day',
         'Dashboard View Rotation': 'Enable dashboard view rotation',
         'Return to home dashboard view': 'Return after (seconds)',
-        'Hold mode': 'Show in the kiosk menu',
+        'Hold mode': 'Show in Quick Controls',
         'Optimizations': 'Filter dashboard updates',
       };
       await boot();
@@ -692,9 +687,9 @@ void main() {
       await tester.tap(find.text('Kiosk Mode').first);
       await settle(tester);
 
-      expect(find.widgetWithText(ListTile, 'Allowed Actions'), findsOneWidget);
-      expect(find.text(kioskAllowDrawer.title), findsNothing);
-      expect(find.text(kioskAllowCamera.title), findsNothing);
+      expect(find.widgetWithText(ListTile, 'Allowed Actions'), findsNothing);
+      expect(find.text(kioskAllowDrawer.title), findsOneWidget);
+      expect(find.widgetWithText(ListTile, 'Guest permissions'), findsOneWidget);
       // What kiosk mode itself is stays on the page, grants included.
       expect(find.text(kioskExitGesture.title), findsOneWidget);
       expect(find.text(kioskDisableStatusBar.title), findsOneWidget);
@@ -703,21 +698,10 @@ void main() {
         findsOneWidget,
       );
 
-      await tester.tap(find.widgetWithText(ListTile, 'Allowed Actions'));
+      await tester.tap(find.widgetWithText(ListTile, 'Guest permissions'));
       await settle(tester);
 
-      expect(find.widgetWithText(AppBar, 'Allowed Actions'), findsOneWidget);
-      expect(find.text(kioskAllowDrawer.title), findsOneWidget);
-      expect(find.text(kioskAllowCamera.title), findsOneWidget);
-      expect(
-        find.widgetWithText(SectionHeading, 'Allowed Actions'),
-        findsNothing,
-      );
-      expect(find.text(kioskExitGesture.title), findsNothing);
-
-      await tester.tap(find.byTooltip('Back'));
-      await settle(tester);
-      expect(find.widgetWithText(ListTile, 'Allowed Actions'), findsOneWidget);
+      expect(find.widgetWithText(AppBar, 'Guest'), findsOneWidget);
     });
   });
 
@@ -766,6 +750,14 @@ void main() {
       expect(find.text('Built-in chime'), findsOneWidget);
       expect(find.text(notificationsVolume.title), findsOneWidget);
       expect(find.text('70%'), findsOneWidget);
+      // The switch that takes the sound off the master volume, under it.
+      expect(find.text(notificationsAlarmStream.title), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text(notificationsVolume.title)).dy,
+        lessThan(
+          tester.getTopLeft(find.text(notificationsAlarmStream.title)).dy,
+        ),
+      );
       final intro = tester.getTopLeft(
         find.widgetWithText(FilledButton, 'Test'),
       );
@@ -1140,127 +1132,6 @@ void main() {
     });
   });
 
-  group('Voice Satellite (live rows, not settings)', () {
-    // Its two pages are almost entirely entity rows from the integration, so
-    // they render through VsControlsSection rather than the definitions.
-    late HttpServer server;
-
-    setUp(() async {
-      // The Voice Satellite page is gated on the integration being installed,
-      // which is an HTTP probe against Home Assistant. The test binding stubs
-      // every request to 400, so this group answers it for real.
-      HttpOverrides.global = null;
-      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      server.listen((request) {
-        request.response.statusCode =
-            request.uri.path == '/voice_satellite/voice-satellite-card.js'
-            ? 200
-            : 404;
-        request.response.close();
-      });
-    });
-
-    tearDown(() async => server.close(force: true));
-
-    Future<void> openVs(WidgetTester tester) async {
-      await boot(url: 'http://127.0.0.1:${server.port}');
-      tester.view.physicalSize = const Size(500, 2400);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.reset);
-      await tester.pumpWidget(
-        MaterialApp(home: SettingsScreen(container: container)),
-      );
-      await settle(tester);
-      await tester.tap(find.text('Voice Satellite').first);
-      await settle(tester);
-      // The detection probe is real I/O, so give it turns of the real event
-      // loop before the page can have decided anything.
-      for (
-        var i = 0;
-        i < 20 && find.text('Wake Word').evaluate().isEmpty;
-        i++
-      ) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 50)),
-        );
-        await settle(tester);
-      }
-    }
-
-    testWidgets('the page offers a row for each of its two pages', (
-      tester,
-    ) async {
-      await openVs(tester);
-
-      for (final page in ['Wake Word', 'Appearance']) {
-        expect(
-          find.widgetWithText(ListTile, page),
-          findsOneWidget,
-          reason: page,
-        );
-        expect(find.text(subpageHints[page]!), findsOneWidget, reason: page);
-      }
-      // The detection settings went to the Wake Word page with the group.
-      expect(find.text(wakeWordPreferFp32.title), findsNothing);
-      expect(find.text(wakeWordResumeTimeoutSeconds.title), findsNothing);
-      // "Keep listening in the background" stays in General, where the page
-      // adopts it out of the detection card.
-      expect(find.text(wakeWordBackground.title), findsOneWidget);
-      expect(container.settings.get(wakeWordReturnToBackground), isTrue);
-      expect(find.text(wakeWordReturnToBackground.title), findsNothing);
-      await container.settings.set(wakeWordBackground, true);
-      await settle(tester);
-      expect(find.text(wakeWordReturnToBackground.title), findsOneWidget);
-      expect(
-        tester.getTopLeft(find.text(wakeWordReturnToBackground.title)).dy,
-        greaterThan(tester.getTopLeft(find.text(wakeWordBackground.title)).dy),
-      );
-      await container.settings.set(wakeWordBackground, false);
-      await settle(tester);
-      expect(find.text(wakeWordReturnToBackground.title), findsNothing);
-
-      await drain(tester);
-    });
-
-    testWidgets('the Wake Word page carries the detection settings', (
-      tester,
-    ) async {
-      await openVs(tester);
-
-      await tester.tap(find.widgetWithText(ListTile, 'Wake Word'));
-      await settle(tester);
-      expect(find.widgetWithText(AppBar, 'Wake Word'), findsOneWidget);
-      expect(find.text(wakeWordPreferFp32.title), findsOneWidget);
-      expect(find.text(wakeWordResumeTimeoutSeconds.title), findsOneWidget);
-      // The page title says it; a heading repeating it would say it twice.
-      expect(find.widgetWithText(SectionHeading, 'Wake Word'), findsNothing);
-      // And General did not come along.
-      expect(find.widgetWithText(SectionHeading, 'General'), findsNothing);
-
-      await tester.tap(find.byTooltip('Back'));
-      await settle(tester);
-      expect(find.widgetWithText(ListTile, 'Wake Word'), findsOneWidget);
-      expect(find.text(wakeWordPreferFp32.title), findsNothing);
-      await drain(tester);
-    });
-
-    testWidgets('the Appearance page opens and Back returns', (tester) async {
-      await openVs(tester);
-
-      await tester.tap(find.widgetWithText(ListTile, 'Appearance'));
-      await settle(tester);
-      expect(find.widgetWithText(AppBar, 'Appearance'), findsOneWidget);
-      expect(find.widgetWithText(SectionHeading, 'Appearance'), findsNothing);
-      // Nothing from the page above.
-      expect(find.text(wakeWordBackground.title), findsNothing);
-
-      await tester.binding.handlePopRoute();
-      await settle(tester);
-      expect(find.widgetWithText(ListTile, 'Appearance'), findsOneWidget);
-      await drain(tester);
-    });
-  });
-
   group('wide (split view)', () {
     testWidgets('the subpage takes the right pane, keeping the rail', (
       tester,
@@ -1370,7 +1241,7 @@ void main() {
     testWidgets('the switch alone, then the pages once it is on', (
       tester,
     ) async {
-      await boot(runtime: 'native');
+      await boot();
       tester.view.physicalSize = const Size(500, 2400);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -1407,8 +1278,55 @@ void main() {
       await drain(tester);
     });
 
+    testWidgets('Appearance has a Voice Match group while Show who is talking '
+        'is on', (tester) async {
+      await boot();
+      await container.settings.set(voiceEnabled, true);
+      tester.view.physicalSize = const Size(500, 2400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(home: SettingsScreen(container: container)),
+      );
+      await settle(tester);
+      await tester.tap(find.text('Voice Satellite').first);
+      await settle(tester);
+      await tester.tap(find.widgetWithText(ListTile, 'Appearance'));
+      await settle(tester);
+      const group = 'Ground Control Voice Match';
+      expect(find.text(voiceReactiveBar.title), findsOneWidget);
+      expect(find.text(group), findsNothing);
+      await tester.pageBack();
+      await settle(tester);
+
+      await container.settings.set(groundControlEnabled, true);
+      await container.settings.set(voiceMatchEnabled, true);
+      await settle(tester);
+      await tester.tap(find.widgetWithText(ListTile, 'Appearance'));
+      await settle(tester);
+      expect(find.text(group), findsOneWidget);
+      // After the page's own rows, Preview included.
+      expect(
+        tester.getTopLeft(find.text(group)).dy,
+        greaterThan(tester.getTopLeft(find.text('Preview').first).dy),
+      );
+      for (final def in [voiceShowSpeakerName, voiceShowSpeakerPicture]) {
+        // The tag sits in the title, so the text is more than the title.
+        final row = find.ancestor(
+          of: find.textContaining(def.title),
+          matching: find.byType(SettingTile),
+        );
+        expect(row, findsOneWidget, reason: def.key);
+        expect(
+          find.descendant(of: row, matching: find.byType(GroundControlTag)),
+          findsOneWidget,
+        );
+      }
+      await drain(tester);
+    });
+
     testWidgets('the Wake Word page lists the custom models', (tester) async {
-      await boot(runtime: 'native');
+      await boot();
       await container.settings.set(voiceEnabled, true);
       container.commands.register(
         Command(
@@ -1447,43 +1365,26 @@ void main() {
       expect(find.textContaining('not the engine in use'), findsOneWidget);
       expect(find.text('Add models'), findsOneWidget);
       expect(find.text('How to add custom models'), findsOneWidget);
-      // The dashboard runtime's self-heal has no row here.
-      expect(find.text(wakeWordResumeTimeoutSeconds.title), findsNothing);
-      // Native bundles the int8 build only: nothing to prefer.
-      expect(find.text(wakeWordPreferFp32.title), findsNothing);
 
       await drain(tester);
     });
 
-    test('search finds the rows of the runtime the kiosk is on', () {
+    test('search finds Voice Satellite rows', () {
       final index = buildSettingsSearchIndex([
         ('Voice Satellite', 'Voice Satellite', ''),
       ]);
-      bool has(String title, {required bool native}) => index.any(
-        (e) => e.title == title && matchesVoiceRuntime(e, native: native),
-      );
-      expect(has('Assigned satellite', native: false), isTrue);
-      expect(has('Assigned satellite', native: true), isFalse);
-      expect(has('Assistant 1', native: true), isTrue);
-      expect(has('Assistant 1', native: false), isFalse);
-      expect(has(voiceSkin.title, native: true), isTrue);
-      // The integration's Skin row is the dashboard's only one.
-      expect(
-        index
-            .where(
-              (e) => e.title == 'Skin' && matchesVoiceRuntime(e, native: false),
-            )
-            .length,
-        1,
-      );
+      bool has(String title) => index.any((e) => e.title == title);
+      expect(has('Assigned satellite'), isFalse);
+      expect(has('Assistant 1'), isTrue);
+      expect(has(voiceSkin.title), isTrue);
     });
   });
 
   group('Timers', () {
-    testWidgets('the page holds the timer sound and the Voice timers row', (
+    testWidgets('the page holds the pick, its page and the Voice timers row', (
       tester,
     ) async {
-      await boot(runtime: 'native');
+      await boot();
       await container.settings.set(voiceEnabled, true);
       tester.view.physicalSize = const Size(500, 4000);
       tester.view.devicePixelRatio = 1.0;
@@ -1500,23 +1401,113 @@ void main() {
       await tester.tap(find.text('Timers'));
       await settle(tester);
 
-      for (final heading in [
-        'Pills',
-        'When a timer ends',
-        'Shared timers',
-        'Voice timers',
-      ]) {
-        expect(find.text(heading), findsOneWidget, reason: heading);
-      }
+      expect(find.text('Voice timers'), findsOneWidget);
       for (final def in [
-        voiceTimerPills,
-        voiceChimeTimer,
-        voiceChimeTimerVolume,
-        voiceTimersShare,
-        voiceTimersReceive,
+        timersEnabled,
+        timersViewScale,
+        timersMenu,
+        timersDisplay,
       ]) {
         expect(find.text(def.title), findsOneWidget, reason: def.key);
       }
+      // The pages, one after another under the timers: the one of the
+      // picked choice, Shared timers and When a timer ends. The pick's own
+      // row reads Full screen view too, so its page is found by its hint.
+      final viewPage = find.text(subpageHints['Full screen view']!);
+      final pillsPage = find.text(subpageHints['Pills']!);
+      final sharedPage = find.widgetWithText(ListTile, 'Shared timers');
+      final endsPage = find.widgetWithText(ListTile, 'When a timer ends');
+      expect(viewPage, findsOneWidget);
+      expect(pillsPage, findsNothing);
+      expect(sharedPage, findsOneWidget);
+      expect(endsPage, findsOneWidget);
+      expect(find.text(voiceTimersShare.title), findsNothing);
+      expect(find.text(timersShowOnStart.title), findsNothing);
+      expect(find.text(voiceChimeTimer.title), findsNothing);
+      // Top to bottom: the untitled card with Show timers as last, the
+      // timers, then the three pages.
+      double top(Finder finder) => tester.getTopLeft(finder).dy;
+      final tops = [
+        top(find.text(timersEnabled.title)),
+        top(find.text(timersViewScale.title)),
+        top(find.text(timersMenu.title)),
+        top(find.text(timersDisplay.title)),
+        top(find.byType(TimersManageCard)),
+        top(viewPage),
+        top(sharedPage),
+        top(endsPage),
+        top(find.text('Voice timers')),
+      ];
+      expect(tops, [...tops]..sort());
+      await tester.tap(viewPage);
+      await settle(tester);
+      expect(find.widgetWithText(AppBar, 'Full screen view'), findsOneWidget);
+      for (final def in [
+        timersShowOnStart,
+        timersShowBeforeEnd,
+        timersPauseScreensaver,
+      ]) {
+        expect(find.text(def.title), findsOneWidget, reason: def.key);
+      }
+      await tester.pageBack();
+      await settle(tester);
+
+      await container.settings.set(timersDisplay, timersDisplayPills);
+      await settle(tester);
+      expect(viewPage, findsNothing);
+      expect(pillsPage, findsOneWidget);
+      expect(top(find.byType(TimersManageCard)) < top(pillsPage), isTrue);
+      expect(top(pillsPage) < top(sharedPage), isTrue);
+      await tester.tap(pillsPage);
+      await settle(tester);
+      expect(find.widgetWithText(AppBar, 'Pills'), findsOneWidget);
+      // The bar says Pills, so the page has no heading.
+      expect(find.widgetWithText(SectionHeading, 'Pills'), findsNothing);
+      for (final def in [
+        voiceTimerNameInPill,
+        voiceTimerPillScale,
+        voiceTimerAlertPill,
+        voiceTimerNameOnAlert,
+      ]) {
+        expect(find.text(def.title), findsOneWidget, reason: def.key);
+      }
+      await tester.pageBack();
+      await settle(tester);
+
+      await container.settings.set(timersDisplay, timersDisplayNone);
+      await settle(tester);
+      expect(viewPage, findsNothing);
+      expect(pillsPage, findsNothing);
+      expect(find.text(timersViewScale.title), findsOneWidget);
+
+      await tester.tap(sharedPage);
+      await settle(tester);
+      expect(find.widgetWithText(AppBar, 'Shared timers'), findsOneWidget);
+      expect(
+        find.widgetWithText(SectionHeading, 'Shared timers'),
+        findsNothing,
+      );
+      for (final def in [voiceTimersShare, voiceTimersReceive]) {
+        expect(find.text(def.title), findsOneWidget, reason: def.key);
+      }
+      await tester.pageBack();
+      await settle(tester);
+
+      await tester.tap(endsPage);
+      await settle(tester);
+      expect(find.widgetWithText(AppBar, 'When a timer ends'), findsOneWidget);
+      for (final def in [
+        voiceChimeTimer,
+        voiceChimeTimerVolume,
+        voiceMuteTimers,
+        timersSilenceAfter,
+        timersDismissAfter,
+        voiceTimerSpeak,
+      ]) {
+        expect(find.text(def.title), findsOneWidget, reason: def.key);
+      }
+      await tester.pageBack();
+      await settle(tester);
       expect(find.text('Manage timers using Voice Satellite'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
       await drain(tester);

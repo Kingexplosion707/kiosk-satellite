@@ -71,6 +71,9 @@ class _Socket implements RealtimeSocket {
 class _Tools implements RealtimeToolbox {
   final calls = <(String, Map<String, Object?>)>[];
   Completer<void>? gate;
+
+  /// One for each call in turn, for calls that end at different times.
+  List<Completer<void>>? gates;
   bool fail = false;
 
   @override
@@ -93,7 +96,11 @@ class _Tools implements RealtimeToolbox {
     Map<String, Object?> args,
   ) async {
     calls.add((name, args));
+    final index = calls.length - 1;
     await gate?.future;
+    if (gates case final each? when index < each.length) {
+      await each[index].future;
+    }
     if (name == LocalToolbox.endConversation) {
       return const RealtimeToolOutput('{}', endConversation: true);
     }
@@ -142,7 +149,17 @@ class _Backend implements RealtimeBackend {
   Future<void> start(RealtimeStart start) async => started = start;
 
   @override
-  void sendAudio(Uint8List pcm) => audio.add(pcm);
+  void sendAudio(Uint8List pcm) {
+    audio.add(pcm);
+    sent.add('audio');
+  }
+
+  /// What went to the provider, in order.
+  final sent = <String>[];
+
+  /// Ready once [RealtimeReady] went out: like the real backends, a speaker
+  /// before that never reaches the provider.
+  bool ready = false;
 
   @override
   void interrupted(String itemId, int playedMs) =>
@@ -159,7 +176,11 @@ class _Backend implements RealtimeBackend {
   void autoTurns() => autoTurnsCalls++;
 
   @override
-  void speaker(String name) => speakers.add(name);
+  void speaker(String name) {
+    if (!ready) return;
+    speakers.add(name);
+    sent.add('speaker $name');
+  }
 
   @override
   Future<void> close() async {
@@ -167,7 +188,10 @@ class _Backend implements RealtimeBackend {
     await _events.close();
   }
 
-  void emit(RealtimeEvent event) => _events.add(event);
+  void emit(RealtimeEvent event) {
+    if (event is RealtimeReady) ready = true;
+    _events.add(event);
+  }
 }
 
 /// Voice Match on Ground Control, following one conversation.
@@ -178,15 +202,30 @@ class _MatchTurn implements VoiceMatchTurnPort {
   final void Function()? onLost;
   int fed = 0;
   bool ended = false;
+  String? kind;
 
   @override
   bool ready = true;
 
   @override
+  void interaction(String kind) => this.kind = kind;
+
+  @override
   void feed(Uint8List pcm) => fed++;
 
   @override
-  void end() => ended = true;
+  void end({String? reason}) {
+    ended = true;
+    this.reason = reason;
+  }
+
+  /// Why the kiosk closed it, and what it said happened on the way.
+  String? reason;
+  final signals = <(String, Map<String, Object?>)>[];
+
+  @override
+  void signal(String name, [Map<String, Object?> fields = const {}]) =>
+      signals.add((name, fields));
 
   /// The user's speech coming back, 80 ms at 16 kHz.
   void user({int value = 500}) => onAudio?.call(_pcm(List.filled(1280, value)));
@@ -195,16 +234,22 @@ class _MatchTurn implements VoiceMatchTurnPort {
 class _Match implements VoiceMatchPort {
   final turns = <_MatchTurn>[];
   bool follow = false;
+  bool seamless = false;
+  bool asked = false;
 
   @override
   VoiceMatchTurnPort? begin(
     void Function(Map<String, Object?> event) onEvent, {
     bool follow = false,
     bool followup = false,
+    bool seamless = false,
+    bool asked = false,
     void Function(Uint8List pcm)? onAudio,
     void Function()? onLost,
   }) {
     this.follow = follow;
+    this.seamless = seamless;
+    this.asked = asked;
     final t = _MatchTurn(onEvent, onAudio, onLost);
     turns.add(t);
     return t;
@@ -1093,37 +1138,77 @@ void main() {
       },
     );
 
-    test('manual turns: no speech detection, the session commits and asks for the answer', () async {
-      for (final provider in [RealtimeProvider.openai, RealtimeProvider.xai]) {
-        final backend = make(RealtimeConfig(provider: provider, apiKey: 'k'));
-        await backend.start(const RealtimeStart(manualTurns: true));
-        final session = socket.sent.first['session'] as Map;
-        final turns = provider == RealtimeProvider.openai
-            ? ((session['audio'] as Map)['input'] as Map)['turn_detection']
-            : session['turn_detection'];
-        expect(turns, isNull, reason: '$provider');
-        socket.server({'type': 'session.updated'});
-        await pumpEventQueue();
-        socket.sent.clear();
-        backend.endTurn();
-        expect(socket.types, ['input_audio_buffer.commit', 'response.create']);
+    test(
+      'manual turns: no speech detection, the session commits and asks OpenAI for the answer',
+      () async {
+        for (final provider in [
+          RealtimeProvider.openai,
+          RealtimeProvider.xai,
+        ]) {
+          final backend = make(RealtimeConfig(provider: provider, apiKey: 'k'));
+          await backend.start(const RealtimeStart(manualTurns: true));
+          final session = socket.sent.first['session'] as Map;
+          final turns = provider == RealtimeProvider.openai
+              ? ((session['audio'] as Map)['input'] as Map)['turn_detection']
+              : session['turn_detection'];
+          expect(turns, isNull, reason: '$provider');
+          socket.server({'type': 'session.updated'});
+          await pumpEventQueue();
+          socket.sent.clear();
+          backend.endTurn();
+          // xAI answers the commit itself: a reply asked for too came out as
+          // the same answer twice.
+          expect(
+            socket.types,
+            provider == RealtimeProvider.openai
+                ? ['input_audio_buffer.commit', 'response.create']
+                : ['input_audio_buffer.commit'],
+            reason: '$provider',
+          );
 
-        // Ground Control gone: the server's speech detection comes back.
-        socket.sent.clear();
-        backend.autoTurns();
-        expect(socket.types, ['session.update']);
-        final update = socket.sent.single['session'] as Map;
-        final back = provider == RealtimeProvider.openai
-            ? ((update['audio'] as Map)['input'] as Map)['turn_detection'] as Map
-            : update['turn_detection'] as Map;
-        expect(back['type'], 'server_vad');
-        // And only once: a second loss changes nothing.
-        socket.sent.clear();
-        backend.autoTurns();
-        backend.endTurn();
-        expect(socket.sent, isEmpty);
-        await backend.close();
-      }
+          // Ground Control gone: the server's speech detection comes back.
+          socket.sent.clear();
+          backend.autoTurns();
+          expect(socket.types, ['session.update']);
+          final update = socket.sent.single['session'] as Map;
+          final back = provider == RealtimeProvider.openai
+              ? ((update['audio'] as Map)['input'] as Map)['turn_detection']
+                    as Map
+              : update['turn_detection'] as Map;
+          expect(back['type'], 'server_vad');
+          // And only once: a second loss changes nothing.
+          socket.sent.clear();
+          backend.autoTurns();
+          backend.endTurn();
+          expect(socket.sent, isEmpty);
+          await backend.close();
+        }
+      },
+    );
+
+    test('what xAI marks as already spoken never shows', () async {
+      final backend = make(
+        const RealtimeConfig(provider: RealtimeProvider.xai, apiKey: 'k'),
+      );
+      await backend.start(const RealtimeStart());
+      socket.server({'type': 'session.updated'});
+      socket.server({'type': 'response.created'});
+      socket.server({
+        'type': 'response.output_audio_transcript.delta',
+        'delta': "It's 4:45 PM. <response_segment_0_already_spoken>It's",
+      });
+      socket.server({
+        'type': 'response.output_audio_transcript.done',
+        'transcript':
+            "It's 4:45 PM. <response_segment_0_already_spoken>It's 4:45 "
+            'PM.</response_segment_0_already_spoken>',
+      });
+      await pumpEventQueue();
+      final texts = events.whereType<RealtimeAnswerText>().toList();
+      expect(texts.first.text, "It's 4:45 PM. ");
+      expect(texts.last.text, "It's 4:45 PM.");
+      expect(texts.last.complete, isTrue);
+      await backend.close();
     });
 
     test('the speaker goes in as a system item, without an answer', () async {
@@ -1672,13 +1757,17 @@ void main() {
     Uri? url;
     Map<String, String>? headers;
 
-    GeminiLiveBackend make(RealtimeConfig config) {
+    GeminiLiveBackend make(
+      RealtimeConfig config, {
+      bool speakerInSetup = false,
+    }) {
       socket = _Socket();
       tools = _Tools();
       events = [];
       final backend = GeminiLiveBackend(
         config: config,
         toolbox: tools,
+        speakerInSetup: speakerInSetup,
         connector: (u, h) async {
           url = u;
           headers = h;
@@ -1704,19 +1793,139 @@ void main() {
 
     String audio(List<int> samples) => base64Encode(_pcm(samples));
 
-    test('the end of a turn is the end of the audio stream, its speech detection stays on', () async {
-      final backend = await ready();
-      socket.sent.clear();
-      backend.endTurn();
-      expect(socket.sent.single, {
-        'realtimeInput': {'audioStreamEnd': true},
-      });
-      socket.sent.clear();
-      backend.autoTurns();
-      backend.speaker('Ana');
+    test(
+      'the end of a turn is silence and the end of the audio stream, its speech detection stays on',
+      () async {
+        final backend = await ready();
+        socket.sent.clear();
+        backend.endTurn();
+        // Silence first: Ground Control sends a turn's speech at once, and
+        // the end of the stream right after it left the turn open.
+        expect(socket.sent, hasLength(2));
+        final input = socket.sent.first['realtimeInput'] as Map;
+        final silence = base64Decode('${(input['audio'] as Map)['data']}');
+        const ms = GeminiLiveBackend.turnSilenceMs;
+        expect(
+          silence,
+          hasLength(GeminiLiveBackend.inputRate * 2 * ms ~/ 1000),
+        );
+        expect(silence.every((b) => b == 0), isTrue);
+        expect(socket.sent.last, {
+          'realtimeInput': {'audioStreamEnd': true},
+        });
+        socket.sent.clear();
+        backend.autoTurns();
+        expect(socket.sent, isEmpty);
+        await backend.close();
+      },
+    );
+
+    test('the speaker known at the setup goes in the instructions', () async {
+      final backend = make(
+        const RealtimeConfig(
+          provider: RealtimeProvider.gemini,
+          apiKey: 'g',
+          instructions: 'Be brief.',
+        ),
+        speakerInSetup: true,
+      );
+      final speaker = Completer<String>();
+      final started = backend.start(
+        RealtimeStart(
+          context: 'This kiosk is in the Kitchen area.',
+          speaker: () => speaker.future,
+        ),
+      );
+      await pumpEventQueue();
+      // The socket is open and the setup waits for the speaker.
+      expect(url, isNotNull);
       expect(socket.sent, isEmpty);
+      speaker.complete('Ana');
+      await started;
+      final text =
+          (((setup()['systemInstruction'] as Map)['parts'] as List).single
+              as Map)['text'];
+      expect(
+        text,
+        'Be brief.\n\nThis kiosk is in the Kitchen area.\n\n'
+        '${realtimeSpeakerText('Ana')}',
+      );
       await backend.close();
     });
+
+    test('no speaker known leaves the instructions as they are', () async {
+      final backend = make(
+        const RealtimeConfig(
+          provider: RealtimeProvider.gemini,
+          apiKey: 'g',
+          instructions: 'Be brief.',
+        ),
+        speakerInSetup: true,
+      );
+      await backend.start(RealtimeStart(speaker: () async => ''));
+      final text =
+          (((setup()['systemInstruction'] as Map)['parts'] as List).single
+              as Map)['text'];
+      expect(text, 'Be brief.');
+      await backend.close();
+    });
+
+    test(
+      'the speaker is a note that completes no turn, once per voice',
+      () async {
+        final backend = make(
+          const RealtimeConfig(provider: RealtimeProvider.gemini, apiKey: 'g'),
+        );
+        var asked = false;
+        await backend.start(
+          RealtimeStart(
+            speaker: () async {
+              asked = true;
+              return 'Ana';
+            },
+          ),
+        );
+        // Direct to Gemini, the setup never waits for the speaker.
+        expect(asked, isFalse);
+        backend.speaker('Ana');
+        expect(socket.sent, hasLength(1));
+        socket.server({'setupComplete': <String, Object?>{}});
+        await pumpEventQueue();
+        socket.sent.clear();
+        backend.speaker('Ana');
+        backend.speaker('Ana');
+        backend.speaker('Bo');
+        expect(socket.sent, [
+          {
+            'clientContent': {
+              'turns': [
+                {
+                  'role': 'user',
+                  'parts': [
+                    {'text': realtimeSpeakerText('Ana')},
+                  ],
+                },
+              ],
+              'turnComplete': false,
+            },
+          },
+          {
+            'clientContent': {
+              'turns': [
+                {
+                  'role': 'user',
+                  'parts': [
+                    {'text': realtimeSpeakerText('Bo')},
+                  ],
+                },
+              ],
+              'turnComplete': false,
+            },
+          },
+        ]);
+        await backend.close();
+      },
+    );
 
     test('the key in a header, the model and voice in the setup', () async {
       final backend = make(
@@ -2100,6 +2309,68 @@ void main() {
       });
     });
 
+    test(
+      'Gemini\'s voice activity is the user talking, long before the transcript (#1543)',
+      () {
+        fakeAsync((async) {
+          final backend = make(
+            const RealtimeConfig(provider: RealtimeProvider.gemini),
+          );
+          unawaited(backend.start(const RealtimeStart()));
+          async.flushMicrotasks();
+          socket.server({'setupComplete': <String, Object?>{}});
+          async.flushMicrotasks();
+          events.clear();
+          socket.server({
+            'voiceActivity': {'type': 'ACTIVITY_START', 'audioOffset': '8.2s'},
+          });
+          async.flushMicrotasks();
+          expect(events.single, isA<RealtimeSpeechStarted>());
+          // A transcript going quiet means nothing while Gemini hears speech.
+          socket.server({
+            'serverContent': {
+              'inputTranscription': {'text': 'When will'},
+            },
+          });
+          async.elapse(GeminiLiveBackend.speechQuiet * 2);
+          expect(events.whereType<RealtimeSpeechStopped>(), isEmpty);
+          socket.server({
+            'voiceActivity': {'type': 'ACTIVITY_END', 'audioOffset': '11.5s'},
+          });
+          async.flushMicrotasks();
+          expect(events.whereType<RealtimeSpeechStopped>(), isEmpty);
+          async.elapse(GeminiLiveBackend.speechQuiet);
+          expect(events.last, isA<RealtimeSpeechStopped>());
+          expect(events.whereType<RealtimeSpeechStarted>(), hasLength(1));
+
+          // A start with no end counts as over in the end.
+          events.clear();
+          socket.server({
+            'voiceActivity': {'type': 'ACTIVITY_START'},
+          });
+          async.elapse(GeminiLiveBackend.activityLimit);
+          expect(events.first, isA<RealtimeSpeechStarted>());
+          expect(events.last, isA<RealtimeSpeechStopped>());
+
+          // A start while an answer is open is Gemini's to handle.
+          socket.server({
+            'serverContent': {
+              'outputTranscription': {'text': 'It will'},
+            },
+          });
+          async.flushMicrotasks();
+          events.clear();
+          socket.server({
+            'voiceActivity': {'type': 'ACTIVITY_START'},
+          });
+          async.flushMicrotasks();
+          expect(events.whereType<RealtimeSpeechStarted>(), isEmpty);
+          unawaited(backend.close());
+          async.flushMicrotasks();
+        });
+      },
+    );
+
     test('tools run with the call\'s arguments and answer by id', () async {
       final backend = await ready();
       events.clear();
@@ -2146,6 +2417,86 @@ void main() {
           'response': {'result': '{"success": true}'},
         },
       ]);
+      await backend.close();
+    });
+
+    test('the calls of one message are answered in one message', () async {
+      final backend = await ready();
+      events.clear();
+      tools.gates = [Completer<void>(), Completer<void>()];
+      socket.server({
+        'toolCall': {
+          'functionCalls': [
+            {
+              'id': 'c1',
+              'name': 'intent__HassTurnOn',
+              'args': {'name': 'sofa'},
+            },
+            {
+              'id': 'c2',
+              'name': 'intent__HassTurnOn',
+              'args': {'name': 'island'},
+            },
+          ],
+        },
+      });
+      await pumpEventQueue();
+      List<Map> sent() => [
+        for (final m in socket.sent)
+          if (m['toolResponse'] case final Map r) r,
+      ];
+      // Gemini starts a turn for every message it gets: the first output
+      // waits for the second.
+      tools.gates![0].complete();
+      await pumpEventQueue();
+      expect(
+        events.whereType<RealtimeToolActivity>().where((e) => e.done),
+        hasLength(1),
+      );
+      expect(sent(), isEmpty);
+      tools.gates![1].complete();
+      await pumpEventQueue();
+      expect(sent(), [
+        {
+          'functionResponses': [
+            {
+              'id': 'c1',
+              'name': 'intent__HassTurnOn',
+              'response': {'result': '{"success": true}'},
+            },
+            {
+              'id': 'c2',
+              'name': 'intent__HassTurnOn',
+              'response': {'result': '{"success": true}'},
+            },
+          ],
+        },
+      ]);
+      await backend.close();
+    });
+
+    test('ending the conversation goes with the other outputs', () async {
+      final backend = await ready();
+      events.clear();
+      socket.server({
+        'toolCall': {
+          'functionCalls': [
+            {'id': 'c1', 'name': 'intent__HassTurnOn'},
+            {'id': 'e', 'name': LocalToolbox.endConversation},
+          ],
+        },
+      });
+      await pumpEventQueue();
+      final responses = [
+        for (final m in socket.sent)
+          if (m['toolResponse'] case final Map r) r['functionResponses'],
+      ];
+      expect(responses, hasLength(1));
+      expect(
+        [for (final r in responses.single as List) (r as Map)['id']],
+        ['c1', 'e'],
+      );
+      expect(events.whereType<RealtimeEndRequested>(), hasLength(1));
       await backend.close();
     });
 
@@ -2268,37 +2619,84 @@ void main() {
       return h.match!.turns.single;
     }
 
-    test('the provider hears only what Ground Control sends back, and the session ends the turn', () {
+    test(
+      'the provider hears only what Ground Control sends back, and the session ends the turn',
+      () {
+        fakeAsync((time) {
+          final h = _Harness(time, match: _Match());
+          final turn = connect(h);
+          expect(h.match!.follow, isTrue);
+          // Talk right after the wake word doesn't apply to a realtime
+          // conversation: its audio never starts inside the wake word.
+          expect(h.match!.seamless, isFalse);
+          // The wake word started it, not a line from Home Assistant.
+          expect(h.match!.asked, isFalse);
+          expect(h.backend.started?.manualTurns, isTrue);
+          h.mic.speak();
+          h.mic.speak();
+          time.flushMicrotasks();
+          // The microphone went to Ground Control, not the provider.
+          expect(turn.fed, 2);
+          expect(h.backend.audio, isEmpty);
+          turn.onEvent({'type': 'turn_start', 't': 1.0});
+          turn.user();
+          turn.user();
+          time.flushMicrotasks();
+          expect(h.backend.audio, hasLength(2));
+          // 16 kHz in, the provider's 24 kHz out (one sample carries over).
+          expect(h.backend.audio.first.length, closeTo(1920 * 2, 4));
+          expect(h.view.phase, AssistPhase.listening);
+          turn.onEvent({'type': 'turn_end', 't': 2.0});
+          time.flushMicrotasks();
+          expect(h.backend.endTurns, 1);
+          expect(h.view.phase, AssistPhase.thinking);
+          // Provider speech events mean nothing while Ground Control follows.
+          h.backend.emit(const RealtimeSpeechStarted());
+          time.flushMicrotasks();
+          expect(h.view.phase, AssistPhase.thinking);
+          h.session.cancel();
+          time.flushMicrotasks();
+          expect(turn.ended, isTrue);
+        });
+      },
+    );
+
+    test('Ground Control is told when the answer plays, what was said and '
+        'why the conversation closed', () {
       fakeAsync((time) {
         final h = _Harness(time, match: _Match());
         final turn = connect(h);
-        expect(h.match!.follow, isTrue);
-        expect(h.backend.started?.manualTurns, isTrue);
-        h.mic.speak();
-        h.mic.speak();
+        h.backend.emit(const RealtimeUserText('What time is it?'));
+        h.answer('a1');
+        time.elapse(const Duration(milliseconds: 400));
+        expect(
+          [for (final s in turn.signals) s.$1],
+          ['transcript', 'response_start', 'answer_start'],
+        );
+        expect(turn.signals[0].$2, {'text': 'What time is it?'});
+        // The user talks over it: it stops, and how much of it played.
+        turn.onEvent({'type': 'turn_start', 't': 3.0});
         time.flushMicrotasks();
-        // The microphone went to Ground Control, not the provider.
-        expect(turn.fed, 2);
-        expect(h.backend.audio, isEmpty);
-        turn.onEvent({'type': 'turn_start', 't': 1.0});
-        turn.user();
-        turn.user();
-        time.flushMicrotasks();
-        expect(h.backend.audio, hasLength(2));
-        // 16 kHz in, the provider's 24 kHz out (one sample carries over).
-        expect(h.backend.audio.first.length, closeTo(1920 * 2, 4));
-        expect(h.view.phase, AssistPhase.listening);
-        turn.onEvent({'type': 'turn_end', 't': 2.0});
-        time.flushMicrotasks();
-        expect(h.backend.endTurns, 1);
-        expect(h.view.phase, AssistPhase.thinking);
-        // Provider speech events mean nothing while Ground Control follows.
-        h.backend.emit(const RealtimeSpeechStarted());
-        time.flushMicrotasks();
-        expect(h.view.phase, AssistPhase.thinking);
+        time.elapse(const Duration(milliseconds: 200));
+        final cut = turn.signals.last;
+        expect(cut.$1, 'answer_end');
+        expect(cut.$2['reason'], 'interrupted');
+        expect(cut.$2['heard_ms'], isA<int>());
+        // An answer that plays to its end says so.
+        h.backend.emit(const RealtimeResponseDone());
+        h.answer('a2');
+        time.elapse(const Duration(milliseconds: 400));
+        expect(turn.signals.last.$1, 'answer_start');
+        // The player has played all of it.
+        h.player.frames = 24000;
+        time.elapse(const Duration(seconds: 2));
+        expect(turn.signals.last.$1, 'answer_end');
+        expect(turn.signals.last.$2, {'reason': 'finished'});
+        expect(turn.reason, isNull);
         h.session.cancel();
         time.flushMicrotasks();
         expect(turn.ended, isTrue);
+        expect(turn.reason, 'stopped');
       });
     });
 
@@ -2329,12 +2727,117 @@ void main() {
         final h = _Harness(time, match: _Match());
         final turn = connect(h);
         expect(h.speakers, [null]);
-        turn.onEvent({'type': 'speaker', 'name': 'Ana', 'color': '#56814F', 'score': 0.7});
+        turn.onEvent({
+          'type': 'speaker',
+          'name': 'Ana',
+          'color': '#56814F',
+          'person': 'person.ana',
+          'score': 0.7,
+        });
         time.flushMicrotasks();
         expect(h.backend.speakers, ['Ana']);
         expect(h.speakers.last?['name'], 'Ana');
         expect(h.view.speaker, 'Ana');
         expect(h.view.speakerColor, '#56814F');
+        expect(h.view.speakerPerson, 'person.ana');
+        h.session.cancel();
+        time.flushMicrotasks();
+      });
+    });
+
+    test(
+      'a speaker matched on the wake word reaches the provider once it is ready',
+      () {
+        fakeAsync((time) {
+          final h = _Harness(time, match: _Match());
+          unawaited(h.session.wake('Hey Jarvis'));
+          time.flushMicrotasks();
+          final turn = h.match!.turns.single;
+          // Ground Control knows the voice from the wake word, before the
+          // connection is up.
+          turn.onEvent({'type': 'speaker', 'name': 'Ana', 'score': 0.5});
+          turn.onEvent({'type': 'turn_start', 't': 0.2});
+          turn.user();
+          turn.onEvent({'type': 'turn_end', 't': 0.9});
+          time.flushMicrotasks();
+          expect(h.backend.speakers, isEmpty);
+          h.backend.emit(const RealtimeReady());
+          time.flushMicrotasks();
+          // The name goes out before the question it belongs to.
+          expect(h.backend.sent, ['speaker Ana', 'audio']);
+          expect(h.backend.endTurns, 1);
+          h.session.cancel();
+          time.flushMicrotasks();
+        });
+      },
+    );
+
+    test('a setup gets the speaker matched on the wake word', () {
+      fakeAsync((time) {
+        final h = _Harness(time, match: _Match());
+        unawaited(h.session.wake('Hey Jarvis'));
+        time.flushMicrotasks();
+        final turn = h.match!.turns.single;
+        turn.ready = false;
+        String? speaker;
+        unawaited(h.backend.started!.speaker!().then((s) => speaker = s));
+        // Ground Control has not answered the start: the setup waits.
+        time.elapse(const Duration(milliseconds: 700));
+        expect(speaker, isNull);
+        turn.ready = true;
+        time.elapse(const Duration(milliseconds: 100));
+        expect(speaker, isNull);
+        turn.onEvent({'type': 'speaker', 'name': 'Ana', 'score': 0.5});
+        time.flushMicrotasks();
+        expect(speaker, 'Ana');
+        h.session.cancel();
+        time.flushMicrotasks();
+      });
+    });
+
+    test('a speaker known before the setup is given at once', () {
+      fakeAsync((time) {
+        final h = _Harness(time, match: _Match());
+        unawaited(h.session.wake('Hey Jarvis'));
+        time.flushMicrotasks();
+        h.match!.turns.single.onEvent({'type': 'speaker', 'name': 'Ana'});
+        String? speaker;
+        unawaited(h.backend.started!.speaker!().then((s) => speaker = s));
+        time.flushMicrotasks();
+        expect(speaker, 'Ana');
+        h.session.cancel();
+        time.flushMicrotasks();
+      });
+    });
+
+    test('no match on the wake word: the setup goes on without a name', () {
+      fakeAsync((time) {
+        final h = _Harness(time, match: _Match());
+        unawaited(h.session.wake('Hey Jarvis'));
+        time.flushMicrotasks();
+        String? speaker;
+        unawaited(h.backend.started!.speaker!().then((s) => speaker = s));
+        // Ground Control is ready from the start here.
+        time.elapse(RealtimeSession.speakerGrace);
+        expect(speaker, isNull);
+        time.elapse(const Duration(milliseconds: 100));
+        expect(speaker, '');
+        h.session.cancel();
+        time.flushMicrotasks();
+      });
+    });
+
+    test('Ground Control never answering ends the wait for the speaker', () {
+      fakeAsync((time) {
+        final h = _Harness(time, match: _Match());
+        unawaited(h.session.wake('Hey Jarvis'));
+        time.flushMicrotasks();
+        h.match!.turns.single.ready = false;
+        String? speaker;
+        unawaited(h.backend.started!.speaker!().then((s) => speaker = s));
+        time.elapse(RealtimeSession.matchReadyWait);
+        time.flushMicrotasks();
+        expect(speaker, '');
         h.session.cancel();
         time.flushMicrotasks();
       });
@@ -2355,26 +2858,94 @@ void main() {
       });
     });
 
-    test('Ground Control not answering in time: the conversation runs as without it', () {
+    test(
+      'a command over before the provider is ready is ended once its audio is out',
+      () {
+        fakeAsync((time) {
+          // A short command right after the wake word, with a connection that
+          // takes longer than the command: the end of the turn waited for the
+          // audio, or the answer only came after the user talked again.
+          final h = _Harness(time, match: _Match());
+          unawaited(h.session.wake('Hey Jarvis'));
+          time.flushMicrotasks();
+          time.elapse(const Duration(milliseconds: 600));
+          final turn = h.match!.turns.single;
+          turn.onEvent({'type': 'turn_start', 't': 0.2});
+          turn.user();
+          turn.user();
+          turn.onEvent({'type': 'turn_end', 't': 0.9});
+          time.flushMicrotasks();
+          // Not connected yet: nothing went out and the turn isn't ended.
+          expect(h.backend.audio, isEmpty);
+          expect(h.backend.endTurns, 0);
+          expect(h.view.phase, AssistPhase.thinking);
+          h.backend.emit(const RealtimeReady());
+          time.flushMicrotasks();
+          // The audio first, then the end of the turn, once.
+          expect(h.backend.audio, hasLength(2));
+          expect(h.backend.endTurns, 1);
+          expect(h.view.phase, AssistPhase.thinking);
+          // The next turn is ended as it comes.
+          turn.onEvent({'type': 'turn_start', 't': 5.0});
+          turn.user();
+          turn.onEvent({'type': 'turn_end', 't': 6.0});
+          time.flushMicrotasks();
+          expect(h.backend.endTurns, 2);
+          h.session.cancel();
+          time.flushMicrotasks();
+        });
+      },
+    );
+
+    test('talking on while the provider connects is one turn', () {
       fakeAsync((time) {
-        final match = _Match();
-        final h = _Harness(time, match: match);
+        final h = _Harness(time, match: _Match());
         unawaited(h.session.wake('Hey Jarvis'));
         time.flushMicrotasks();
-        match.turns.single.ready = false;
-        time.elapse(RealtimeSession.matchReadyWait);
+        time.elapse(const Duration(milliseconds: 600));
+        final turn = h.match!.turns.single;
+        turn.onEvent({'type': 'turn_start', 't': 0.2});
+        turn.user();
+        turn.onEvent({'type': 'turn_end', 't': 0.9});
+        turn.onEvent({'type': 'turn_start', 't': 1.8});
+        turn.user();
+        time.flushMicrotasks();
         h.backend.emit(const RealtimeReady());
         time.flushMicrotasks();
-        // The provider was asked for manual turns while the chime played,
-        // and gets its own speech detection back.
-        expect(h.backend.autoTurnsCalls, 1);
-        h.mic.speak();
+        // Both parts are out and the user is still talking: nothing is ended yet.
+        expect(h.backend.audio, hasLength(2));
+        expect(h.backend.endTurns, 0);
+        turn.onEvent({'type': 'turn_end', 't': 2.6});
         time.flushMicrotasks();
-        expect(h.backend.audio, isNotEmpty);
+        expect(h.backend.endTurns, 1);
         h.session.cancel();
         time.flushMicrotasks();
       });
     });
+
+    test(
+      'Ground Control not answering in time: the conversation runs as without it',
+      () {
+        fakeAsync((time) {
+          final match = _Match();
+          final h = _Harness(time, match: match);
+          unawaited(h.session.wake('Hey Jarvis'));
+          time.flushMicrotasks();
+          match.turns.single.ready = false;
+          time.elapse(RealtimeSession.matchReadyWait);
+          h.backend.emit(const RealtimeReady());
+          time.flushMicrotasks();
+          // The provider was asked for manual turns while the chime played,
+          // and gets its own speech detection back.
+          expect(h.backend.autoTurnsCalls, 1);
+          h.mic.speak();
+          time.flushMicrotasks();
+          expect(h.backend.audio, isNotEmpty);
+          h.session.cancel();
+          time.flushMicrotasks();
+        });
+      },
+    );
 
     test('a voice that is not enrolled ends the conversation', () {
       fakeAsync((time) {
@@ -2624,6 +3195,69 @@ void main() {
       });
     });
 
+    test('the stop word is not taken a second and a half into each answer', () {
+      fakeAsync((time) {
+        final h = _Harness(time);
+        h.wakeAndConnect();
+        expect(h.session.stopWordHeld, isFalse);
+        h.answer('a1', seconds: 4);
+        // It listens from the answer's first sound and is not taken.
+        expect(h.stopArmed.last, isTrue);
+        expect(h.session.stopWordHeld, isTrue);
+        time.elapse(const Duration(milliseconds: 1400));
+        expect(h.session.stopWordHeld, isTrue);
+        time.elapse(const Duration(milliseconds: 200));
+        expect(h.session.stopWordHeld, isFalse);
+        // The answer ends and the user takes a turn.
+        h.player.frames = 24000 * 4;
+        time.elapse(const Duration(seconds: 3));
+        expect(h.session.stopWordHeld, isFalse);
+        // The next answer of the same conversation is held again.
+        h.answer('a2', seconds: 4);
+        expect(h.session.stopWordHeld, isTrue);
+        time.elapse(const Duration(milliseconds: 1400));
+        expect(h.session.stopWordHeld, isTrue);
+        time.elapse(const Duration(milliseconds: 200));
+        expect(h.session.stopWordHeld, isFalse);
+        h.session.cancel();
+        time.flushMicrotasks();
+        expect(h.session.stopWordHeld, isFalse);
+      });
+    });
+
+    test('an opening said by the model is held the same way', () {
+      fakeAsync((time) {
+        final h = _Harness(time);
+        unawaited(h.session.wake('', opening: 'Close the garage?'));
+        time.flushMicrotasks();
+        time.elapse(const Duration(milliseconds: 600));
+        h.backend.emit(const RealtimeReady());
+        time.flushMicrotasks();
+        expect(h.session.stopWordHeld, isFalse);
+        h.answer('o1', seconds: 4);
+        expect(h.session.stopWordHeld, isTrue);
+        time.elapse(const Duration(milliseconds: 1600));
+        expect(h.session.stopWordHeld, isFalse);
+        h.session.cancel();
+        time.flushMicrotasks();
+      });
+    });
+
+    test('an answer the user talked over holds nothing', () {
+      fakeAsync((time) {
+        final h = _Harness(time);
+        h.wakeAndConnect();
+        h.answer('a1', seconds: 4);
+        time.elapse(const Duration(milliseconds: 500));
+        h.player.frames = 12000;
+        h.backend.emit(const RealtimeSpeechStarted());
+        time.flushMicrotasks();
+        expect(h.session.stopWordHeld, isFalse);
+        h.session.cancel();
+        time.flushMicrotasks();
+      });
+    });
+
     test('plays the answer and talking over it cuts it where it was heard', () {
       fakeAsync((time) {
         final h = _Harness(time);
@@ -2719,6 +3353,95 @@ void main() {
         time.flushMicrotasks();
       });
     });
+
+    test(
+      'fastEchoSettle ends settling in the first half-second on locked 200K',
+      () {
+        fakeAsync((time) {
+          final h = _Harness(
+            time,
+            options: const RealtimeOptions(fastEchoSettle: true),
+          );
+          h.backend.clientTurns = true;
+          h.wakeAndConnect();
+          h.answer('a1', seconds: 5);
+          // Before fastSettleAtLeast (350 ms), even quiet chunks keep settling.
+          for (var i = 0; i < 4; i++) {
+            time.elapse(const Duration(milliseconds: 80));
+            h.mic.speak(value: 10);
+          }
+          expect(h.traces, isNot(contains(startsWith('echo settled after'))));
+          // Past 350 ms (400 ms) with >= fastSettledAfter quiet voiced chunks:
+          // settling ends and early user barge-in passes straight through.
+          time.elapse(const Duration(milliseconds: 80));
+          h.mic.speak(value: 10);
+          expect(
+            h.traces,
+            contains(
+              allOf(startsWith('echo settled after'), endsWith(' (fast)')),
+            ),
+          );
+          h.backend.audio.clear();
+          h.mic.speak(value: 2000);
+          expect(
+            RealtimeSession.meanAbs(h.backend.audio.single),
+            closeTo(2000, 2),
+          );
+          h.session.cancel();
+          time.flushMicrotasks();
+        });
+      },
+    );
+
+    test(
+      'fastEchoSettle still holds back the microphone when echo leaks',
+      () {
+        fakeAsync((time) {
+          final h = _Harness(
+            time,
+            options: const RealtimeOptions(fastEchoSettle: true),
+          );
+          h.backend.clientTurns = true;
+          h.wakeAndConnect();
+          h.answer('a1', seconds: 5);
+          // Loud residual echo past 350 ms resets quiet count: stays settling.
+          for (var i = 0; i < 6; i++) {
+            time.elapse(const Duration(milliseconds: 80));
+            h.mic.speak(value: 900);
+          }
+          expect(h.traces, isNot(contains(startsWith('echo settled after'))));
+          h.backend.audio.clear();
+          h.mic.speak(value: 900);
+          expect(h.backend.audio.single.every((b) => b == 0), isTrue);
+          h.session.cancel();
+          time.flushMicrotasks();
+        });
+      },
+    );
+
+    test(
+      'default settling keeps the full one-second floor for AEC3 and others',
+      () {
+        fakeAsync((time) {
+          final h = _Harness(time);
+          h.backend.clientTurns = true;
+          h.wakeAndConnect();
+          h.answer('a1', seconds: 5);
+          // 640 ms of quiet chunks is well past fastSettleAtLeast, yet default
+          // (fastEchoSettle: false) stays settling until settleAtLeast (1 s).
+          for (var i = 0; i < 8; i++) {
+            time.elapse(const Duration(milliseconds: 80));
+            h.mic.speak(value: 10);
+          }
+          expect(h.traces, isNot(contains(startsWith('echo settled after'))));
+          h.backend.audio.clear();
+          h.mic.speak(value: 2000);
+          expect(h.backend.audio.single.every((b) => b == 0), isTrue);
+          h.session.cancel();
+          time.flushMicrotasks();
+        });
+      },
+    );
 
     test('the room\'s noise stands in while the canceller mutes it', () {
       fakeAsync((time) {

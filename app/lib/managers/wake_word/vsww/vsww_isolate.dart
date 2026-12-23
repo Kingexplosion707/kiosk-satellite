@@ -13,6 +13,8 @@ import 'ort_init.dart';
 import 'ort_tensor_io.dart';
 import 'ort_float_runner.dart';
 import 'stream_matcher.dart';
+import 'window_level.dart';
+import '../oww/oww_session_loader.dart';
 import '../wake_msg.dart';
 import '../near_miss.dart';
 import '../pcm16.dart';
@@ -32,6 +34,8 @@ void vswwIsolateEntry(SendPort mainPort) {
       switch (msg['type']) {
         case WakeMsg.init:
           worker.init(msg);
+        case WakeMsg.pause:
+          worker.pauseDetection();
         case WakeMsg.resume:
           worker.resumeDetection(msg['absSample'] as int?);
         case WakeMsg.armStop:
@@ -87,6 +91,9 @@ class _Kw {
 
   OrtFloatRunner? runner;
 
+  /// When the silence veto last logged for this word.
+  int vetoLoggedMs = -(1 << 30);
+
   /// Set when the first-inference output check fails: the session is released
   /// and the model never scored again (removing mid-iteration would break the
   /// scoring loop).
@@ -99,7 +106,17 @@ class _IsolateWorker {
   late final _chunkTelemetry = ChunkTelemetry(_main);
 
   static const _chunkSamples = 1280;
+
+  /// A wake word match is dropped when both the whole window and its
+  /// loudest [_vetoSpanMs] read below this RMS (about -54 dBFS), and a stop
+  /// word match when the whole window does: speech that quiet is far from
+  /// the microphone.
   static const _rmsVeto = 0.002;
+  static const _vetoSpanMs = 500;
+
+  /// How often the veto logs one word's decisions, so a word that matches
+  /// on several windows in a row logs once.
+  static const _vetoLogEveryMs = 2000;
 
   final List<_Kw> _kws = [];
   LogMelExtractor? _extractor;
@@ -165,6 +182,10 @@ class _IsolateWorker {
         _sleepAfterChunks = (gate['sleepAfterChunks'] as num).toInt();
       }
       _nearMisses = msg['nearMisses'] == true;
+      final loader = OwwSessionLoader(
+        onFallback: (error) =>
+            _log('info', 'XNNPACK session unavailable, using CPU: $error'),
+      );
       for (final md in (msg['models'] as List)) {
         final manifest = VswwManifest.fromJson(
           jsonDecode(md['manifestJson'] as String) as Map<String, dynamic>,
@@ -179,18 +200,20 @@ class _IsolateWorker {
           );
           continue;
         }
-        final opts = OrtSessionOptions()
-          ..setIntraOpNumThreads(1)
-          ..setInterOpNumThreads(1);
-        final OrtSession session;
-        try {
-          session = OrtSession.fromBuffer(md['onnx'] as Uint8List, opts);
-        } finally {
-          opts.release();
-        }
-        // The card's Sensitivity setting, already resolved to a multiplier.
+        final rawOnnx = md['onnx'];
+        final onnxBytes = switch (rawOnnx) {
+          TransferableTypedData t => t.materialize().asUint8List(),
+          Uint8List b => b,
+          _ => throw ArgumentError('Invalid ONNX buffer: ${rawOnnx.runtimeType}'),
+        };
+        final session = loader.load(onnxBytes);
+        // Sensitivity setting resolved to a multiplier.
         final scale = (md['confidenceScale'] as num?)?.toDouble() ?? 1.0;
-        final decoder = CtcDecoder(manifest.ctc, confidenceScale: scale);
+        final decoder = CtcDecoder(
+          manifest.ctc,
+          confidenceScale: scale,
+          runtime: manifest.runtime,
+        );
         final isStop = md['stop'] == true;
         _kws.add(
           _Kw(
@@ -403,11 +426,12 @@ class _IsolateWorker {
         combined = streamRes;
       }
 
-      final matched = combined.matched && rms() >= _rmsVeto;
+      final matched = combined.matched && _passesVeto(k, rms(), nowMs);
       final fired = k.gate.update(
         matched: matched,
         matchedConfidence: combined.matchedConfidence,
         targetIndex: combined.targetIndex,
+        targetGroupIndex: combined.targetGroupIndex,
         nowMs: nowMs,
       );
       // What to report: the match on a hit, otherwise the window's closest
@@ -478,6 +502,7 @@ class _IsolateWorker {
       // meter's telemetry must never eat a real wake word.
       if (fired && _tester) continue;
       if (fired) {
+        k.stream.consumeMatch();
         if (k.isStop) {
           _log(
             'info',
@@ -538,6 +563,47 @@ class _IsolateWorker {
     }
   }
 
+  /// Whether a match in a window of RMS [windowRms] is loud enough to keep.
+  ///
+  /// The whole window used to be the only measure, which on a quiet
+  /// microphone dropped a wake word said in a normal voice a few meters
+  /// away: the word fills about half the window and the quiet around it
+  /// pulls the RMS down. The loudest stretch of the window is measured too
+  /// and either one at the veto keeps the match, so every match the window
+  /// alone kept is still kept. A match the window alone would have dropped
+  /// is logged with both levels, kept or not.
+  ///
+  /// The stop word keeps the whole window as its only measure. It matches
+  /// much more loosely than a wake word and listens while the kiosk talks,
+  /// so a quiet stretch of the answer left over by echo cancellation must
+  /// not be enough to end it.
+  bool _passesVeto(_Kw k, double windowRms, int nowMs) {
+    if (windowRms >= _rmsVeto) return true;
+    if (k.isStop) return false;
+    final feature = _feature!;
+    final loudest = loudestRms(
+      _ring!,
+      _head,
+      feature.sampleRate * _vetoSpanMs ~/ 1000,
+      step: feature.hopSamples,
+    );
+    final kept = loudest >= _rmsVeto;
+    if (nowMs - k.vetoLoggedMs >= _vetoLogEveryMs) {
+      k.vetoLoggedMs = nowMs;
+      _log(
+        'info',
+        'silence veto: ${kept ? 'kept' : 'dropped'} a "${k.id}" match '
+            '(loudest $_vetoSpanMs ms ${_dbfs(loudest)}, '
+            'window ${_dbfs(windowRms)}, veto ${_dbfs(_rmsVeto)})',
+      );
+    }
+    return kept;
+  }
+
+  static String _dbfs(double rms) => rms > 0
+      ? '${(20 * math.log(rms) / math.ln10).toStringAsFixed(1)} dBFS'
+      : '-inf dBFS';
+
   /// Absolute sample index where the matched wake word ended.
   ///
   /// This is what makes a one-shot phrase work: the caller can start the audio
@@ -584,6 +650,14 @@ class _IsolateWorker {
       _log('warn', 'inference error for "${k.id}": $e');
       return null;
     }
+  }
+
+  /// Main paused detection with no wake word heard (an intercom call):
+  /// the wake words stop being scored, as after a detection, and an armed
+  /// stop word is all that still runs until [resumeDetection].
+  void pauseDetection() {
+    if (_stopped) return;
+    _detected = true;
   }
 
   /// Re-arm after a voice turn. Keeps the loaded ONNX sessions (resuming must

@@ -41,6 +41,7 @@
   "alarmsSnoozed": "Alarm uitgesteld",
   "alarmsSunriseRunning": "Zonsopgang voor een alarm",
   "alarmsSunriseHint": "Het scherm wordt gedurende {minutes} minuten steeds helderder voordat het alarm afgaat.",
+  "alarmsSunriseHintOneMinute": "Het scherm wordt gedurende 1 minuut steeds helderder voordat het alarm afgaat.",
   "alarmsDeleteFailed": "Kon het alarm niet verwijderen.",
   "alarmsDuplicate": "Er is al een alarm ingesteld om {time}",
   "alarmsEaseIn": "Volume geleidelijk verhogen",
@@ -54,5 +55,7 @@
   "alarmsMusic": "Muziek",
   "alarmsMusicNone": "Geen",
   "alarmsMusicRemove": "Muziek verwijderen",
-  "alarmsMusicHint": "Speelt in plaats van de toon. Als de muziek niet kan spelen, klinkt de toon."
+  "alarmsMusicHint": "Speelt in plaats van de toon. Als de muziek niet kan spelen, klinkt de toon.",
+  "alarmsKeepMusic": "Doorspelen na Stoppen",
+  "alarmsKeepMusicHint": "Laat de muziek doorspelen wanneer je de wekker stopt. Sluimeren en Dempen na stoppen de muziek nog steeds."
 }

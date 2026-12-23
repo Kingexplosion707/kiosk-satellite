@@ -91,6 +91,49 @@ class KioskLock(private val activity: Activity, messenger: BinaryMessenger) {
         }
 
         /**
+         * Whether this process ended a pin it found as it started, kept
+         * until Dart asks, so the app log can say so.
+         */
+        @Volatile private var endedStalePin = false
+
+        /**
+         * End a pin left over from a process that is gone. Called as the
+         * process starts, before it has pinned anything itself.
+         *
+         * A device owner's pin is Android's lock task mode. An update
+         * kills the process, and Android keeps the mode locked to the
+         * dead Activity's empty task. The next Activity opens in a new
+         * task, which Android adds to the mode behind the dead one. The
+         * pin then looks held, and stays that way until the kiosk asks to
+         * unpin: stopLockTask from a task that is not the first one makes
+         * Android finish that task's Activity and keep the mode. Android
+         * starts the kiosk again, the kiosk asks to unpin again, and that
+         * repeats several times a second with a black screen until the
+         * device restarts (issue #1565).
+         *
+         * No call removes a single locked task, so the whole mode ends:
+         * Android drops every locked task when no package is allowed.
+         * A process that is starting has nothing pinned to lose, and the
+         * first apply allows the package again and pins if it should.
+         */
+        fun endStalePin(context: Context) {
+            try {
+                val am = context.getSystemService(ActivityManager::class.java)
+                if (am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_LOCKED) return
+                val dpm = context.getSystemService(DevicePolicyManager::class.java)
+                if (!dpm.isDeviceOwnerApp(context.packageName)) return
+                dpm.setLockTaskPackages(
+                    ComponentName(context, KioskAdminReceiver::class.java),
+                    arrayOf(),
+                )
+                endedStalePin = true
+                Log.w(TAG, "ended a pin left over from before the app restarted")
+            } catch (e: Exception) {
+                Log.w(TAG, "could not end a pin left over from before the app restarted: $e")
+            }
+        }
+
+        /**
          * Show the Activity over the lock screen, or stop. A secured lock
          * screen stays armed underneath: Home, Recents and other apps still
          * ask for the credential. Before Android 8.1 this is a window flag.
@@ -157,6 +200,7 @@ class KioskLock(private val activity: Activity, messenger: BinaryMessenger) {
 
     private var tapCount = 0
     private var lastTapAt = 0L
+    private var lastUserInputAt = 0L
     private var exitHold: Runnable? = null
     private var exitHoldX = 0f
     private var exitHoldY = 0f
@@ -251,6 +295,11 @@ class KioskLock(private val activity: Activity, messenger: BinaryMessenger) {
                             ActivityManager.LOCK_TASK_MODE_NONE
                     )
                 }
+                // Asked once per process, for the app log.
+                "endedStalePin" -> {
+                    result.success(endedStalePin)
+                    endedStalePin = false
+                }
                 "lockShieldText" -> {
                     call.argument<String>("text")?.let { LockShieldOverlay.setText(it) }
                     result.success(null)
@@ -325,6 +374,11 @@ class KioskLock(private val activity: Activity, messenger: BinaryMessenger) {
 
     /** Forwarded from MainActivity.dispatchKeyEvent. True = consumed. */
     fun onKey(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            noteUserInput(force = event.repeatCount == 0)
+        } else if (event.action == KeyEvent.ACTION_UP) {
+            noteUserInput(force = true)
+        }
         if (hangupKey != 0 && event.keyCode == hangupKey) {
             // The whole press is swallowed and fires once, however long
             // the button is held.
@@ -393,6 +447,12 @@ class KioskLock(private val activity: Activity, messenger: BinaryMessenger) {
      * a hold. An early lift keeps the chain, so the next fast tap re-arms.
      */
     fun onTouch(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> noteUserInput(force = true)
+            MotionEvent.ACTION_MOVE -> noteUserInput(force = false)
+        }
         gestures.onTouch(event)
         val needed = gestureTaps
         if (needed <= 0) return
@@ -433,6 +493,18 @@ class KioskLock(private val activity: Activity, messenger: BinaryMessenger) {
     private fun cancelExitHold() {
         exitHold?.let { main.removeCallbacks(it) }
         exitHold = null
+    }
+
+    /**
+     * Tell Dart a hand is at the screen or hardware buttons, throttled to
+     * once per second during a drag or held key and always sent on press and
+     * release so adaptive brightness knows when the hand left.
+     */
+    private fun noteUserInput(force: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastUserInputAt < 1_000L) return
+        lastUserInputAt = now
+        main.post { channel.invokeMethod("userInput", null) }
     }
 
     /**

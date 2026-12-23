@@ -21,6 +21,7 @@ const ICONS = {
   up: 'M13,20H11V8L5.5,13.5L4.08,12.08L12,4.16L19.92,12.08L18.5,13.5L13,8V20Z',
   down: 'M11,4H13V16L18.5,10.5L19.92,11.92L12,19.84L4.08,11.92L5.5,10.5L11,16V4Z',
   hidden: 'M11.83,9L15,12.16C15,12.11 15,12.05 15,12A3,3 0 0,0 12,9C11.94,9 11.89,9 11.83,9M7.53,9.8L9.08,11.35C9.03,11.56 9,11.77 9,12A3,3 0 0,0 12,15C12.22,15 12.44,14.97 12.65,14.92L14.2,16.47C13.53,16.8 12.79,17 12,17A5,5 0 0,1 7,12C7,11.21 7.2,10.47 7.53,9.8M2,4.27L4.28,6.55L4.73,7C3.08,8.3 1.78,10 1,12C2.73,16.39 7,19.5 12,19.5C13.55,19.5 15.03,19.2 16.38,18.66L16.81,19.08L19.73,22L21,20.73L3.27,3M12,7A5,5 0 0,1 17,12C17,12.64 16.87,13.26 16.64,13.82L19.57,16.75C21.07,15.5 22.27,13.86 23,12C21.27,7.61 17,4.5 12,4.5C10.6,4.5 9.26,4.75 8,5.2L10.17,7.35C10.74,7.13 11.35,7 12,7Z',
+  kiosk: 'M3,4H20A2,2 0 0,1 22,6V8H18V6H5V18H14V20H3A2,2 0 0,1 1,18V6A2,2 0 0,1 3,4M17,10H23A1,1 0 0,1 24,11V21A1,1 0 0,1 23,22H17A1,1 0 0,1 16,21V11A1,1 0 0,1 17,10M18,12V19H22V12H18Z',
   drag: 'M9,3H11V5H9V3M13,3H15V5H13V3M9,7H11V9H9V7M13,7H15V9H13V7M9,11H11V13H9V11M13,11H15V13H13V11M9,15H11V17H9V15M13,15H15V17H13V15M9,19H11V21H9V19M13,19H15V21H13V19Z',
 };
 
@@ -106,6 +107,8 @@ async function loadEntities() {
     items: r.data.map((e) => ({
       id: String(e.entity_id),
       name: e.name || e.entity_id,
+      // The device, to tell two entities with the same name apart.
+      context: e.device || null,
       sub: String(e.entity_id),
       subMono: true,
       state: e.state == null ? null : String(e.state),
@@ -121,18 +124,19 @@ async function loadEntities() {
 
 // Home Assistant's services under their domains' titles, for a gesture
 // that calls one. Each row keeps the entity domains the service acts on
-// (entity_domains: null for none, empty for any).
-export function serviceSpec() {
+// (entity_domains: null for none, empty for any). [all] keeps scripts and
+// automations, for a dashboard card's action.
+export function serviceSpec({ all = false } = {}) {
   return {
-    key: 'services',
-    loader: loadServices,
+    key: all ? 'actions' : 'services',
+    loader: () => loadServices(all),
     searchHint: gestureText('Search services'),
     noGroup: '', chips: false, headings: true, byGroupName: true, keep: null,
   };
 }
 
-async function loadServices() {
-  const r = await cmd('haListServices', { icons: true }, { timeoutMs: 20000 });
+async function loadServices(all = false) {
+  const r = await cmd('haListServices', all ? { icons: true, all: true } : { icons: true }, { timeoutMs: 20000 });
   if (!r?.ok || !Array.isArray(r.data)) return null;
   const rows = [...r.data].sort((a, b) => String(a.name).localeCompare(String(b.name)));
   return {
@@ -316,6 +320,24 @@ function highlighted(text, query, cls) {
   return span;
 }
 
+// After a row's name and quieter: what tells it from another row with the
+// same name, as the device of an entity called Temperature.
+function contextSpans(item, query = '') {
+  if (!item?.context) return [];
+  return [el('span', 'dp-sep', ' · '), highlighted(item.context, query, 'ep-context')];
+}
+
+// A pick's name in the Showing column, with its context under it: beside
+// the name, the narrow column would cut it to a letter or two.
+function showingName(item, id) {
+  const name = el('span', 'ep-showing-name', item?.name || id);
+  if (!item?.context) return name;
+  const box = el('span', 'ep-showing-text');
+  name.classList.add('stacked');
+  box.append(name, el('span', 'ep-showing-context', item.context));
+  return box;
+}
+
 // What shows on the right: the state, or Offline for a player that is.
 function itemState(item) {
   return item.state || (item.available === false ? mediaText('Offline') : null);
@@ -335,6 +357,7 @@ function itemRow(item, { picked, multiple, disabled, query, onClick }) {
   b.appendChild(disc(item));
   const text = el('span', 'dp-text');
   const title = highlighted(item.name, query, 'dp-title');
+  title.append(...contextSpans(item, query));
   // An entity Home Assistant hides, marked the way Home Assistant marks it.
   if (item.raw?.hidden === true) {
     const line = el('span', 'ep-title-line');
@@ -377,14 +400,25 @@ function keysOf(item) {
   if (!k) {
     const sub = (item.sub || '').toLowerCase();
     k = { name: item.name.toLowerCase(), sub, tail: sub.split('.').pop(),
-      group: (item.group || '').toLowerCase() };
+      group: (item.group || '').toLowerCase(), context: (item.context || '').toLowerCase() };
     searchKeys.set(item, k);
   }
   return k;
 }
 
+// The kiosk's pinned row as a picker item: a choice of its own that the
+// source does not hold, its id empty, such as This kiosk's player above
+// Home Assistant's media players. [pinned] is { name, sub, icon } as a
+// native dashboard setting row sends it.
+export function pinnedItem(pinned) {
+  if (!pinned) return null;
+  const icons = { 'mdi:tablet-cellphone': ICONS.kiosk, 'mdi:speaker': ICONS.speaker };
+  return { id: '', name: pinned.name, sub: pinned.sub || null, group: '', available: true,
+    iconPath: icons[pinned.icon] || ICONS.generic, raw: {} };
+}
+
 function buildPicker({ title, spec, selected = [], multiple = false, max = null,
-  allowClear = false, onPick, onClear, onDone, onClose }) {
+  allowClear = false, pinned = null, onPick, onClear, onDone, onClose }) {
   const st = {
     list: cachedList(spec.key), failed: false, query: '', chip: null,
     picked: [...selected], wide: true, scrolled: false, limit: PAGE,
@@ -450,14 +484,23 @@ function buildPicker({ title, spec, selected = [], multiple = false, max = null,
     render();
   }
 
+  // The pinned row leads, and a search keeps it while it matches. A chip
+  // narrows the list to the source's rows.
   function entries(items) {
-    let rows = st.chip ? items.filter((i) => i.chip === st.chip) : items;
     const q = st.query.toLowerCase();
+    const lead = pinned && !st.chip && (!q || pinned.name.toLowerCase().includes(q)
+      || (pinned.sub || '').toLowerCase().includes(q)) ? [{ item: pinned }] : [];
+    return [...lead, ...sourceEntries(items, q)];
+  }
+
+  function sourceEntries(items, q) {
+    let rows = st.chip ? items.filter((i) => i.chip === st.chip) : items;
     if (q) {
       const hits = [];
       for (const i of rows) {
         const k = keysOf(i);
-        if (!k.name.includes(q) && !k.sub.includes(q) && !k.group.includes(q)) continue;
+        if (!k.name.includes(q) && !k.sub.includes(q) && !k.group.includes(q)
+          && !k.context.includes(q)) continue;
         const rank = k.name.startsWith(q) || k.tail.startsWith(q) ? 0 : k.name.includes(q) ? 1 : 2;
         hits.push([rank, i]);
       }
@@ -523,7 +566,7 @@ function buildPicker({ title, spec, selected = [], multiple = false, max = null,
       if (spec.ordered === false) {
         row.style.cursor = 'default';
         row.appendChild(disc(item, 'ep-disc small'));
-        row.appendChild(el('span', 'ep-showing-name', item?.name || id));
+        row.appendChild(showingName(item, id));
         showing.appendChild(row);
         return;
       }
@@ -533,7 +576,7 @@ function buildPicker({ title, spec, selected = [], multiple = false, max = null,
       grip.appendChild(svgPath(ICONS.drag, 18));
       row.appendChild(grip);
       row.appendChild(disc(item, 'ep-disc small'));
-      row.appendChild(el('span', 'ep-showing-name', item?.name || id));
+      row.appendChild(showingName(item, id));
       const move = (to) => {
         st.picked.splice(to, 0, st.picked.splice(i, 1)[0]);
         render();
@@ -622,7 +665,8 @@ function buildPicker({ title, spec, selected = [], multiple = false, max = null,
       } else {
         node = el('div', 'dp-list edge-fade');
         let firstPick = null;
-        const lookFor = !st.scrolled && !st.query;
+        // A pinned row stays in sight at the top: it is the way back.
+        const lookFor = !st.scrolled && !st.query && !pinned;
         if (lookFor) {
           const at = list.findIndex((e) => e.item && st.picked.includes(e.item.id));
           if (at >= 0) st.limit = Math.max(st.limit, at + PAGE);
@@ -719,8 +763,10 @@ function openPicker(options, resolveWith) {
 
 // A single pick. Resolves to { id } (id null when Clear was pressed), or
 // null when dismissed.
-export function pickItem({ title, spec, selected = null, allowClear = false }) {
-  return openPicker({ title, spec, selected: selected == null ? [] : [selected], allowClear },
+// [pinned] leads the list and is picked while [selected] is null.
+export function pickItem({ title, spec, selected = null, allowClear = false, pinned = null }) {
+  const pick = selected ?? pinned?.id ?? null;
+  return openPicker({ title, spec, selected: pick == null ? [] : [pick], allowClear, pinned },
     (finish) => ({
       onPick: (id) => finish({ id }),
       onClear: () => finish({ id: null }),
@@ -734,8 +780,9 @@ export function pickItems({ title, spec, selected = [], max = null }) {
     (finish) => ({ onDone: (ids) => finish(ids), onClose: () => finish(null) }));
 }
 
-export function pickEntity({ title, selected = null, domains = [], deviceClass = null, allowClear = false }) {
-  return pickItem({ title, spec: entitySpec({ domains, deviceClass }), selected, allowClear });
+export function pickEntity({ title, selected = null, domains = [], deviceClass = null, allowClear = false,
+  pinned = null }) {
+  return pickItem({ title, spec: entitySpec({ domains, deviceClass }), selected, allowClear, pinned });
 }
 
 /* ------------------------------------------------------------ the value step */
@@ -802,15 +849,18 @@ export function pickEntityValue({ entityId, current = '' }) {
 // shows its id with an error border. Returns { el, setValue }.
 // `emptyIsPick`: the empty value is a pick of its own (this device's
 // Sendspin player), drawn with its item's icon and name once the list has it.
+// `empty`: what the empty value picks, drawn as a pick, for a picker's
+// pinned row that the list does not hold (pinnedItem).
 export function pickField({ spec, value = '', placeholder = null, detail = null,
-  fallbackLabel = null, flagMissing = true, enabled = true, emptyIsPick = false, onClick }) {
+  fallbackLabel = null, flagMissing = true, enabled = true, emptyIsPick = false, empty = null,
+  onClick }) {
   const box = el('button', 'dp-field ep-field');
   box.type = 'button';
   let current = value;
   const paint = () => {
     box.replaceChildren();
     const list = cachedList(spec.key);
-    const item = current || emptyIsPick ? findIn(list, current) : null;
+    const item = !current && empty ? empty : current || emptyIsPick ? findIn(list, current) : null;
     const missing = flagMissing && !!current && !!list && !item;
     box.classList.toggle('missing', missing);
     const lead = el('span', 'dp-field-icon');
@@ -830,7 +880,7 @@ export function pickField({ spec, value = '', placeholder = null, detail = null,
     } else {
       lead.appendChild(svgPath(item.iconPath || ICONS.generic, 20));
       lead.classList.add('primary');
-      text.append(item.name);
+      text.append(item.name, ...contextSpans(item));
       if (detail) text.append(el('span', 'dp-sep', ' · '), el('span', 'dp-field-dash', detail));
       else trailing = itemState(item);
     }

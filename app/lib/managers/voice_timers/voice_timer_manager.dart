@@ -129,9 +129,23 @@ class VoiceTimerManager extends Manager {
   @override
   String get name => 'voice_timers';
 
+  /// The entity native Voice Satellite hands its timers over with. Those
+  /// timers live in the app. Any other entity is the Voice Satellite
+  /// integration in the dashboard page, whose timers go with the page.
+  static const nativeEntity = 'native';
+
   /// This kiosk's timers, then the ones other kiosks share.
   final timers = ValueNotifier<List<VoiceTimer>>(const []);
   final alerts = ValueNotifier<List<VoiceTimer>>(const []);
+
+  /// What the timers give the kiosk state conditions of native dashboards.
+  /// A finished timer rings until it is dismissed, also once Silence after
+  /// has stopped its sound.
+  Set<String> get dashboardStates => {
+    if (timers.value.any((t) => t.active && !t.finished)) 'timer_running',
+    if (timers.value.any((t) => !t.active && !t.finished)) 'timer_paused',
+    if (alerts.value.isNotEmpty) 'timer_ringing',
+  };
 
   /// The full screen timers view is up.
   final visible = ValueNotifier<bool>(false);
@@ -213,6 +227,10 @@ class VoiceTimerManager extends Manager {
   @override
   Future<void> init() async {
     _clearSub = bus.on<VoiceTimersCleared>().listen((_) {
+      // A new page takes none of native Voice Satellite's timers along.
+      // Cleared here, a running timer stayed off the screen until its next
+      // event, which for a lone timer is the finish (issue #1995).
+      if (_entity == nativeEntity) return;
       _clearLocalAlert();
       _entity = '';
       _localTimers = const [];
@@ -242,8 +260,14 @@ class VoiceTimerManager extends Manager {
         _dropAll();
         return;
       }
-      if (e.key == defs.timersShowBeforeEnd.key ||
-          e.key == defs.voiceTimerPills.key) {
+      if (e.key == defs.timersDisplay.key) {
+        // The view that opened by itself goes with the pick that opened it.
+        // One opened by hand or held by Compass stays.
+        if (!_fullScreen && _autoOpened && !compassView.value) {
+          visible.value = false;
+        }
+        _scheduleNear();
+      } else if (e.key == defs.timersShowBeforeEnd.key) {
         _scheduleNear();
       } else if (e.key == defs.timersPauseScreensaver.key) {
         _syncHold();
@@ -434,13 +458,9 @@ class VoiceTimerManager extends Manager {
   }
 
   /// Whether a timer can be started from this kiosk's screen or its remote
-  /// admin: native Voice Satellite starts it through Home Assistant. With
-  /// the integration in the dashboard, timers are started by voice only.
+  /// admin: Voice Satellite starts it through Home Assistant.
   bool get canStart =>
-      enabled &&
-      settings != null &&
-      settings!.get(defs.voiceRuntime) == 'native' &&
-      settings!.get(defs.voiceEnabled);
+      enabled && settings != null && settings!.voiceSatelliteOn;
 
   /// Enable timers: off, the kiosk shows and rings no timers at all
   /// (issue #1508).
@@ -515,8 +535,10 @@ class VoiceTimerManager extends Manager {
     );
   }
 
-  /// What the remote admin's Timers page draws: every timer this kiosk
-  /// shows, the ringing ones first, with the time left as of now.
+  /// What the remote admin's Timers page and the JS API's getTimers draw:
+  /// every timer this kiosk shows, the ringing ones first, with the time
+  /// left as of now. `endsAt` is epoch milliseconds on this kiosk's clock,
+  /// null while a timer is paused or ringing.
   Map<String, Object?> status() {
     final now = _clock();
     Map<String, Object?> row(VoiceTimer t) => {
@@ -528,6 +550,9 @@ class VoiceTimerManager extends Manager {
       'finished': t.finished,
       'origin': t.origin,
       'canEdit': canEdit(t),
+      'endsAt': t.active && !t.finished
+          ? t.startedAt + t.totalSeconds * 1000
+          : null,
     };
     final ringing = {for (final t in alerts.value) t.id};
     return {
@@ -829,8 +854,11 @@ class VoiceTimerManager extends Manager {
     if (had) localAlertChanged.value++;
   }
 
+  /// Show timers as is on Full screen view. On Pills or Audio only the view
+  /// never opens by itself and holds no screensaver.
   bool get _fullScreen =>
-      settings != null && !settings!.get(defs.voiceTimerPills);
+      settings != null &&
+      settings!.get(defs.timersDisplay) == defs.timersDisplayView;
 
   /// The full screen view opens by itself when a timer starts or finishes
   /// and closes again once the last one is gone, unless it was opened by
@@ -883,6 +911,19 @@ class VoiceTimerManager extends Manager {
 
   bool get _showOnStart =>
       settings == null || settings!.get(defs.timersShowOnStart);
+
+  /// A running timer has Show Timers view when near completion's time or
+  /// less left, so the full screen view is there for it. Compass keeps the
+  /// view on screen then (issue #1671).
+  bool get nearCompletion {
+    final settings = this.settings;
+    if (settings == null || !_fullScreen) return false;
+    final lead = settings.get(defs.timersShowBeforeEnd).toInt();
+    final now = _clock();
+    return timers.value.any(
+      (t) => t.active && !t.finished && t.remaining(now) <= lead,
+    );
+  }
 
   /// The screensaver stays away while the view shows a timer that asks for
   /// attention: one that finished, or one inside the near completion

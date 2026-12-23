@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import '../app_container.dart';
 import '../l10n/gesture_messages.dart';
 import '../l10n/messages.dart';
+import '../managers/gestures/gesture_mappings.dart';
+import '../managers/kiosk/kiosk_link.dart';
 import 'dashboard_view_picker.dart';
 import 'entity_picker.dart';
 import 'kit.dart';
@@ -40,6 +42,7 @@ const _actionGroups = <(String, List<(String, String, IconData)>)>[
       ('alarm_next', 'Open the next alarm', Icons.alarm_on_outlined),
       ('timers', 'Open the timers', Icons.timer_outlined),
       ('calendar', 'Open the calendar', Icons.calendar_month_outlined),
+      ('todo', 'Open the to-do lists', Icons.checklist_rounded),
       ('voice_wake', 'Start a voice command', Icons.mic_none_outlined),
       ('voice_stop', 'Stop the voice assistant', Icons.stop_circle_outlined),
       ('voice_mute', 'Mute or unmute Voice Satellite', Icons.mic_off_outlined),
@@ -47,6 +50,8 @@ const _actionGroups = <(String, List<(String, String, IconData)>)>[
       ('screensaver_stop', 'Stop the screensaver', Icons.light_mode_outlined),
       ('hold_mode', 'Toggle hold mode', Icons.pause_circle_outline),
       ('ha_kiosk', 'Toggle HA kiosk mode', Icons.fullscreen),
+      ('profile_switcher', 'Switch user', Icons.switch_account_outlined),
+      ('plugin_view', 'Open a plugin view', Icons.dashboard_customize_outlined),
       ('plugin_action', 'Run a plugin action', Icons.extension_outlined),
     ],
   ),
@@ -73,10 +78,14 @@ const _actionGroups = <(String, List<(String, String, IconData)>)>[
 /// setting: a list of action types, then the chosen type's own dialog. Both
 /// save the action object GesturesManager.runGestureAction runs.
 class GestureActionPicker {
-  GestureActionPicker(this.context, this.c);
+  GestureActionPicker(this.context, this.c, {this.toggle = false});
 
   final BuildContext context;
   final AppContainer c;
+
+  /// Offer Toggle first, for an At a Glance entity that can toggle: it
+  /// acts on that entity, so it has nothing to configure.
+  final bool toggle;
 
   /// The action chooser, then the chosen type's own configuration dialog.
   Future<Map<String, Object?>?> _configurePluginAction() async {
@@ -117,12 +126,66 @@ class GestureActionPicker {
     );
   }
 
+  Future<Map<String, Object?>?> _configurePluginView(
+    Map<String, Object?>? current,
+  ) async {
+    final views = c.pluginViews.enabledViews
+        .where((v) => c.pluginViews.isAvailable(v.id))
+        .toList();
+    return showDialog<Map<String, Object?>>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text(gestureText(context, 'Plugin view')),
+        children: [
+          if (views.isEmpty)
+            Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(
+                gestureText(
+                  context,
+                  'Enable a plugin with views in Plugin Manager first.',
+                ),
+              ),
+            ),
+          for (final view in views)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, <String, Object?>{
+                'type': 'plugin_view',
+                'id': view.id,
+              }),
+              child: ListTile(
+                selected: current?['id'] == view.id,
+                title: Text(view.title),
+                subtitle: Text(view.pluginName),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// The chooser entry [action] was picked from. Go to a dashboard view
+  /// saves an action of its own for a native dashboard.
+  static String _choiceOf(Map<String, Object?> action) =>
+      action['type'] == 'native_dashboard' ? 'navigate' : '${action['type']}';
+
   Future<Map<String, Object?>?> pick(Map<String, Object?>? current) async {
     final type = await showDialog<String>(
       context: context,
       builder: (context) => SimpleDialog(
         title: Text(gestureText(context, 'Action')),
         children: [
+          if (toggle)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, 'toggle'),
+              child: Row(
+                children: [
+                  const Icon(Icons.toggle_on_outlined, size: 20),
+                  const SizedBox(width: 12),
+                  Expanded(child: Text(gestureText(context, 'Toggle'))),
+                ],
+              ),
+            ),
           for (final (group, actions) in _actionGroups) ...[
             Padding(
               padding: const EdgeInsets.fromLTRB(24, 14, 24, 4),
@@ -149,11 +212,13 @@ class GestureActionPicker {
       ),
     );
     if (type == null || !context.mounted) return null;
-    final carried = current != null && '${current['type']}' == type
+    final carried = current != null && _choiceOf(current) == type
         ? current
         : null;
     return switch (type) {
       'plugin_action' => _configurePluginAction(),
+      'plugin_view' => _configurePluginView(carried),
+      'toggle' => {'type': 'toggle'},
       // Actions with nothing to configure skip the second dialog.
       'android_settings' ||
       'refresh' ||
@@ -172,6 +237,7 @@ class GestureActionPicker {
       'alarm_next' ||
       'timers' ||
       'calendar' ||
+      'todo' ||
       'music_library' ||
       'voice_wake' ||
       'voice_stop' ||
@@ -179,7 +245,8 @@ class GestureActionPicker {
       'screensaver' ||
       'screensaver_stop' ||
       'hold_mode' ||
-      'ha_kiosk' => {'type': type},
+      'ha_kiosk' ||
+      'profile_switcher' => {'type': type},
       'navigate' => _configureNavigate(carried),
       'url' => _configureText(
         carried,
@@ -386,14 +453,23 @@ class GestureActionPicker {
   Future<Map<String, Object?>?> _configureNavigate(
     Map<String, Object?>? current,
   ) async {
-    // The dashboard picker every dashboard view setting opens.
+    // The dashboard picker every dashboard view setting opens. A native
+    // dashboard is picked by its ks://dashboard link and saved as the
+    // action that link runs.
     final path = await showDashboardPicker(
       context,
       container: c,
       title: gestureText(context, 'Go to a dashboard view'),
-      selected: '${current?['path'] ?? ''}',
+      selected: current?['type'] == 'native_dashboard'
+          ? 'ks://dashboard/${nativeDashboardActionPath(current!)}'
+          : '${current?['path'] ?? ''}',
+      native: true,
     );
-    return path == null ? null : {'type': 'navigate', 'path': path};
+    if (path == null) return null;
+    final link = kioskLinkAction(path);
+    return link?['type'] == 'native_dashboard'
+        ? link
+        : {'type': 'navigate', 'path': path};
   }
 
   /// The kiosk a Call a kiosk gesture rings: every kiosk the intercom

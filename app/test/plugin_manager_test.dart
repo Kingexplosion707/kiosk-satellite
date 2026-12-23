@@ -80,6 +80,8 @@ void main() {
   late List<MethodCall> calls;
   late List<Map<String, Object?>> installed;
   late bool masterEnabled;
+  // What the host reports for a plugin's storage. Most tests have none.
+  late Map<String, Object?> storage;
 
   Future<void> native(String method, Object? args) async {
     await messenger.handlePlatformMessage(
@@ -131,6 +133,34 @@ void main() {
     expect(plugins.screensavers.value, isEmpty);
     await publish('second');
     expect(plugins.screensavers.value, isEmpty);
+  });
+
+  // Issue #1794: only a native renderer that takes touch can take alarms
+  // over, since it draws the ring's Snooze and Stop itself.
+  test('a screensaver takes alarms over only as a touch view', () async {
+    await native('hostSession', {
+      'id': 'hello-world',
+      'session': 'first',
+      'capabilities': ['screensaver', 'host.control'],
+    });
+    Future<void> publish(Map<String, Object?> renderer) =>
+        native('screensavers', {
+          'id': 'hello-world',
+          'session': 'first',
+          'screensavers': [
+            {'key': 'bedside', 'title': 'Bedside', ...renderer},
+          ],
+        });
+    const mode = 'plugin:hello-world:bedside';
+    await publish({'view': true, 'touch': true, 'alarms': true});
+    expect(plugins.screensaverAlarms(mode), isTrue);
+    await publish({'view': true, 'touch': true});
+    expect(plugins.screensaverAlarms(mode), isFalse);
+    await publish({'view': true, 'touch': false, 'alarms': true});
+    expect(plugins.screensaverAlarms(mode), isFalse);
+    await publish({'html': '<p>Bedside</p>', 'alarms': true});
+    expect(plugins.screensaverAlarms(mode), isFalse);
+    expect(plugins.screensaverAlarms('plugin:hello-world:other'), isFalse);
   });
 
   test(
@@ -742,6 +772,7 @@ void main() {
     plugins = PluginManager(bus, commands, log);
     calls = [];
     masterEnabled = true;
+    storage = {'exists': false, 'bytes': 0, 'files': 0};
     installed = [
       {
         'id': 'hello-world',
@@ -813,6 +844,10 @@ void main() {
         ];
       }
       if (call.method == 'remove') installed = [];
+      if (call.method == 'storage') return storage;
+      if (call.method == 'clearStorage') {
+        return storage = {'exists': true, 'bytes': 0, 'files': 0};
+      }
       if (call.method == 'setupRun') return {'run': 'run-${calls.length}'};
       if (call.method == 'setupCancel' || call.method == 'setupConfirm') {
         return null;
@@ -828,6 +863,38 @@ void main() {
     await bus.dispose();
     await log.dispose();
     messenger.setMockMethodCallHandler(PluginManager.channel, null);
+  });
+
+  test('remote admin reads and clears a plugin\'s storage', () async {
+    storage = {'exists': true, 'bytes': 2048, 'files': 3};
+    final read = await commands.execute('getPluginStorage', {
+      'id': 'hello-world',
+    });
+    expect(read.ok, isTrue);
+    expect(read.data, {'exists': true, 'bytes': 2048, 'files': 3});
+    expect(calls.last.method, 'storage');
+    expect(calls.last.arguments, {'id': 'hello-world'});
+    final cleared = await commands.execute('clearPluginStorage', {
+      'id': 'hello-world',
+    });
+    expect(cleared.ok, isTrue);
+    expect(cleared.data, {'exists': true, 'bytes': 0, 'files': 0});
+    expect(calls.last.method, 'clearStorage');
+    expect(calls.last.arguments, {'id': 'hello-world'});
+  });
+
+  test('a storage call the host refuses fails with its message', () async {
+    messenger.setMockMethodCallHandler(PluginManager.channel, (call) async {
+      throw PlatformException(
+        code: 'plugin_error',
+        message: 'Cannot delete every file. Try again.',
+      );
+    });
+    final result = await commands.execute('clearPluginStorage', {
+      'id': 'hello-world',
+    });
+    expect(result.ok, isFalse);
+    expect(result.error, contains('Cannot delete every file'));
   });
 
   test(
@@ -1267,6 +1334,7 @@ void main() {
     String enter = 'none',
     String exit = 'none',
     int duration = 200,
+    bool opaque = false,
   }) => {
     'key': key,
     'generation': generation,
@@ -1284,6 +1352,7 @@ void main() {
     'enter': enter,
     'exit': exit,
     'duration': duration,
+    'opaque': opaque,
   };
   Future<void> overlays(String token, List<Map<String, Object?>> list) =>
       native('overlays', {
@@ -2423,6 +2492,131 @@ void main() {
     expect(ignoring(0), isFalse);
     expect(ignoring(2), isTrue);
   });
+  testWidgets(
+    'an opaque overlay is shown once its view has drawn and it has entered',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 600);
+      tester.view.devicePixelRatio = 2;
+      addTearDown(tester.view.reset);
+      final created = <int>[];
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views, (
+        call,
+      ) async {
+        final args = call.arguments;
+        if (call.method == 'create') created.add((args as Map)['id'] as int);
+        return switch (call.method) {
+          'create' => 0,
+          'resize' => {
+            'width': (args as Map)['width'],
+            'height': args['height'],
+          },
+          _ => null,
+        };
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          SystemChannels.platform_views,
+          null,
+        ),
+      );
+      const skin = 'plugin:hello-world';
+      final hidden = ValueNotifier(false);
+      addTearDown(hidden.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ValueListenableBuilder<bool>(
+            valueListenable: hidden,
+            builder: (context, hidden, child) => Offstage(
+              offstage: hidden,
+              child: TickerMode(enabled: !hidden, child: child!),
+            ),
+            child: PluginNativeOverlays(
+              plugins: plugins,
+              layer: PluginOverlayLayer.top,
+            ),
+          ),
+        ),
+      );
+      plugins.enabled.value = true;
+      plugins.installed.value = [
+        {
+          'id': 'hello-world',
+          'running': true,
+          'capabilities': ['overlay', 'host.read', 'voice.skin'],
+        },
+      ];
+      await overlaySession('first');
+      Map<String, Object?> full(int generation, {bool opaque = true}) =>
+          overlay(
+            'skin',
+            generation,
+            width: PluginNativeOverlay.fill,
+            height: PluginNativeOverlay.fill,
+            layer: 'top',
+            touchable: false,
+            enter: 'fade',
+            exit: 'fade',
+            opaque: opaque,
+          );
+      Future<void> frames() async {
+        await tester.pump();
+        await tester.pump();
+        await tester.pump();
+      }
+
+      await overlays('first', [full(1)]);
+      await tester.pump();
+      final id = plugins.overlays.value.single.id;
+      expect(plugins.overlays.value.single.opaque, isTrue);
+      expect(created, hasLength(1));
+      // Entered, but the view has not drawn: the dashboard stays.
+      await tester.pump(const Duration(milliseconds: 250));
+      await frames();
+      expect(plugins.opaqueOverlaysShown.value, isEmpty);
+      expect(plugins.voiceSkinCovers(skin), isFalse);
+      // The first frame reaches the screen two frames later.
+      await native('overlayDrawn', {'view': created.single});
+      expect(plugins.opaqueOverlaysShown.value, isEmpty);
+      await frames();
+      expect(plugins.opaqueOverlaysShown.value, {id});
+      expect(plugins.voiceSkinCovers(skin), isTrue);
+      expect(plugins.voiceSkinCovers('plugin:other'), isFalse);
+
+      // The layer steps aside, for a Compass swipe or the dashboard editor.
+      hidden.value = true;
+      await frames();
+      expect(plugins.voiceSkinCovers(skin), isFalse);
+      hidden.value = false;
+      await frames();
+      expect(plugins.voiceSkinCovers(skin), isTrue);
+
+      // A stopped plugin covers nothing.
+      plugins.enabled.value = false;
+      expect(plugins.voiceSkinCovers(skin), isFalse);
+      plugins.enabled.value = true;
+
+      // Hidden: it stops covering as its exit starts, not when it ends.
+      await overlays('first', []);
+      expect(plugins.voiceSkinCovers(skin), isFalse);
+      await tester.pump();
+      expect(find.byType(AndroidView), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 250));
+      await frames();
+      expect(find.byType(AndroidView), findsNothing);
+      expect(plugins.opaqueOverlaysShown.value, isEmpty);
+      expect(plugins.overlayViewsDrawn.value, isEmpty);
+
+      // A see-through overlay never covers, drawn or not.
+      await overlays('first', [full(2, opaque: false)]);
+      await tester.pump();
+      await native('overlayDrawn', {'view': created.last});
+      await tester.pump(const Duration(milliseconds: 250));
+      await frames();
+      expect(plugins.opaqueOverlaysShown.value, isEmpty);
+      expect(plugins.voiceSkinCovers(skin), isFalse);
+      expect(tester.takeException(), isNull);
+    },
+  );
   testWidgets('each layer draws only its own overlays', (tester) async {
     tester.view.physicalSize = const Size(800, 600);
     tester.view.devicePixelRatio = 2;
@@ -2798,6 +2992,53 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('the plugin page shows its storage and clears it after asking', (
+    tester,
+  ) async {
+    Future<void> pump() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PluginDetailPanel(plugins: plugins, id: 'hello-world'),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    // A plugin that keeps no files shows no card.
+    storage = {'exists': true, 'bytes': 0, 'files': 0};
+    await pump();
+    expect(find.text('Plugin files'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+
+    storage = {'exists': true, 'bytes': 3 * 1024 * 1024, 'files': 4};
+    await pump();
+    expect(find.text('Storage'), findsOneWidget);
+    expect(find.text('Plugin files'), findsOneWidget);
+    expect(find.text('3.0 MB'), findsOneWidget);
+
+    // Cancel leaves the files.
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Clear'));
+    await tester.pumpAndSettle();
+    expect(find.text('Clear plugin files?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'clearStorage'), isEmpty);
+
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Clear'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Clear'));
+    await tester.pumpAndSettle();
+    expect(calls.last.method, 'clearStorage');
+    expect(calls.last.arguments, {'id': 'hello-world'});
+    // With nothing left to clear the card goes away.
+    expect(find.text('Plugin files'), findsNothing);
+    expect(find.text('Storage'), findsNothing);
+  });
 
   testWidgets(
     'entity settings use the shared picker and save selection or clear',

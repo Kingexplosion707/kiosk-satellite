@@ -135,7 +135,7 @@ class LedManager extends Manager {
           _update();
         }),
       )
-      ..add(bus.on<VoiceTimersChanged>().listen((e) => _onTimers(e.timers)))
+      ..add(bus.on<TimersStateChanged>().listen((e) => _onTimers(e.status)))
       ..add(
         bus.on<AlarmStateChanged>().listen((e) {
           _alarmPhase = '${e.status['phase'] ?? 'idle'}';
@@ -270,17 +270,25 @@ class LedManager extends Manager {
     return null;
   }
 
-  void _onTimers(List<Map<String, Object?>> timers) {
+  /// Follows the timers this kiosk shows, its own and the ones another
+  /// kiosk shares, so the lights match the Timers view. A shared timer's
+  /// end is already on this kiosk's clock.
+  void _onTimers(Map<String, Object?> status) {
+    final timers = [
+      for (final t in status['timers'] as List? ?? const [])
+        if (t is Map) t,
+    ];
     _timerRinging = timers.any((t) => t['finished'] == true);
     DateTime? soonest;
     var total = 0;
     for (final t in timers) {
-      if (t['is_active'] != true) continue;
-      final ends = DateTime.tryParse('${t['ends_at'] ?? ''}');
-      if (ends == null) continue;
+      if (t['active'] != true || t['finished'] == true) continue;
+      final at = (t['endsAt'] as num?)?.toInt();
+      if (at == null) continue;
+      final ends = DateTime.fromMillisecondsSinceEpoch(at);
       if (soonest == null || ends.isBefore(soonest)) {
         soonest = ends;
-        total = (t['total_seconds'] as num?)?.toInt() ?? 0;
+        total = (t['duration'] as num?)?.toInt() ?? 0;
       }
     }
     _timerEndsAt = soonest;
@@ -289,7 +297,9 @@ class LedManager extends Manager {
   }
 
   void _onSetting(SettingChanged e) {
-    if (e.key == defs.voiceMute.key || e.key == defs.voiceEnabled.key) {
+    if (e.key == defs.voiceMute.key ||
+        e.key == defs.voiceEnabled.key ||
+        e.key == defs.voiceCompanionMode.key) {
       _update();
       return;
     }
@@ -300,9 +310,10 @@ class LedManager extends Manager {
     }
     if (!e.key.startsWith('led.')) return;
     // A color, brightness or effect just picked shows for a moment, so it
-    // can be judged on the lights themselves.
+    // can be judged on the lights themselves. Not when Home Assistant sets
+    // it: an automation dimming the lights at night must not light them up.
     final group = e.key.split('.')[1];
-    final preview = _settings.get(defs.ledEnabled)
+    final preview = _settings.get(defs.ledEnabled) && e.source != 'esphome'
         ? _groupPreview(group)
         : null;
     _previewTimer?.cancel();
@@ -330,8 +341,10 @@ class LedManager extends Manager {
     });
   }
 
+  /// A group's brightness, as a share of the master Brightness.
   double _brightness(defs.SettingDef<num> def) =>
-      (_settings.get(def).toDouble() / 100).clamp(0.0, 1.0);
+      (_settings.get(def).toDouble() / 100).clamp(0.0, 1.0) *
+      (_settings.get(defs.ledBrightness).toDouble() / 100).clamp(0.0, 1.0);
 
   Rgb _color(defs.SettingDef<String> def) =>
       parseRgb(_settings.get(def), fallback: parseRgb(def.defaultValue));
@@ -413,7 +426,7 @@ class LedManager extends Manager {
     }
     if (voiceOn &&
         s.get(defs.ledVoiceMuted) &&
-        s.get(defs.voiceEnabled) &&
+        s.voiceSatelliteOn &&
         s.get(defs.voiceMute)) {
       return LedScene(
         name: 'voice_muted',
@@ -459,17 +472,22 @@ class LedManager extends Manager {
         brightness: _brightness(defs.ledMediaBrightness),
       );
     }
-    if (s.get(defs.ledIdleEnabled)) {
-      return LedScene(
-        name: 'idle',
-        effect: s.get(defs.ledIdleStyle) == 'breathe'
-            ? LedEffect.breathe
-            : LedEffect.solid,
-        color: _color(defs.ledIdleLightColor),
-        brightness: _brightness(defs.ledIdleBrightness),
-      );
-    }
+    if (s.get(defs.ledIdleEnabled)) return _idle('idle');
     return null;
+  }
+
+  /// The Idle group's look.
+  LedScene _idle(String name) {
+    final look =
+        ledIdleLooks[_settings.get(defs.ledIdleStyle)] ??
+        ledIdleLooks['solid']!;
+    return LedScene(
+      name: name,
+      effect: look.effect,
+      color: _color(defs.ledIdleLightColor),
+      palette: look.palette,
+      brightness: _brightness(defs.ledIdleBrightness),
+    );
   }
 
   /// The group's main look, for the preview after one of its settings
@@ -493,6 +511,10 @@ class LedManager extends Manager {
       case 'idle':
         // The idle look is what the lights fall back to anyway.
         return null;
+      case 'brightness':
+        // Whatever the lights show takes the new level by itself. With
+        // them dark, the idle look shows it.
+        return _compute() == null ? _idle('preview_brightness') : null;
       case 'voice':
         if (!s.get(defs.ledVoiceEnabled)) return null;
         return scene(

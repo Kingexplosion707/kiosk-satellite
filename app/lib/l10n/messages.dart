@@ -442,9 +442,15 @@ String settingsPageText(
   'Voice Satellite' => voiceText(context, english),
   // Its rows came from the Voice Match page and kept that catalog.
   'Ground Control' => voiceText(context, english),
+  'Users & Roles' => switch (english) {
+    'This Kiosk' => messageById(l10n(context), 'usersSectionThisKiosk', english),
+    _ => english,
+  },
   'ESPHome' => esphomeText(context, english),
   'Device' => deviceText(context, english),
   'Home Assistant' => haText(context, english),
+  // Its Haptics group is named as the Home Assistant dashboard's is.
+  'Native Dashboards' => haText(context, english),
   'Screen & Audio' => screenAudioText(context, english),
   'Screensaver' => screensaverText(context, english),
   'Camera' => cameraText(context, english),
@@ -454,10 +460,29 @@ String settingsPageText(
   // Its groups are named after the pages of the features they light up.
   'LED Control' => navigationText(context, english),
   'Kiosk' || 'Home' || 'Lockdown' => kioskText(context, english),
+  // Its groups are named as the Calendar page's are.
+  'To-do' => switch (english) {
+    'Display' || 'Kiosk' => navigationText(context, english),
+    'Editing' => l10n(context).calendarEditingSection,
+    'Ground Control Vision Match' => kioskText(context, english),
+    // The hand-built row search finds.
+    'Open To-do' => l10n(context).todoOpenRow,
+    'Show the lists on this kiosk.' => l10n(context).todoOpenRowHint,
+    'Voice To-do' => l10n(context).todoVoiceSection,
+    'Manage to-do lists using Voice Satellite' => l10n(context).todoVoiceManage,
+    'Needs the Kiosk Satellite to-do blueprint and an LLM conversation '
+        'agent in Home Assistant.' =>
+      l10n(context).todoVoiceHint,
+    _ => english,
+  },
   // Its groups reuse the settings rail's group names.
   'Calendar' => switch (english) {
     'Display' || 'Kiosk' => navigationText(context, english),
     'Editing' => l10n(context).calendarEditingSection,
+    // The lists Show to-do lists adds, named as their own page is.
+    'To-do' => l10n(context).todoTitle,
+    // The Kiosk page's name for the group, as every page with one says it.
+    'Ground Control Vision Match' => kioskText(context, english),
     // The hand-built rows search finds.
     'Open calendar' => l10n(context).calendarOpen,
     'Show the calendar on this kiosk.' => l10n(context).calendarOpenHint,
@@ -647,37 +672,6 @@ String voiceVadOption(BuildContext context, String value) => switch (value) {
   'aggressive' => voiceText(context, 'Aggressive'),
   _ => value.isEmpty ? value : value[0].toUpperCase() + value.substring(1),
 };
-
-/// Translate only integration-defined options, never user model names.
-String voiceEntityOption(BuildContext context, String key, String value) {
-  if (key == 'vad_sensitivity') return voiceVadOption(context, value);
-  if (key == 'wake_word_sensitivity' &&
-      const [
-        'Slightly sensitive',
-        'Moderately sensitive',
-        'Very sensitive',
-      ].contains(value)) {
-    return voiceText(context, value);
-  }
-  if (key == 'wake_word_detection') {
-    if (value == 'Disabled' || value == 'On Device') {
-      return voiceText(context, value);
-    }
-    for (final engine in const [
-      'microWakeWord',
-      'openWakeWord',
-      'vsWakeWord',
-    ]) {
-      if (value == 'On Device ($engine)') {
-        return l10n(context).voiceOnDeviceEngine(engine);
-      }
-    }
-  }
-  if (key == 'wake_word_model_2' && value == 'Disabled') {
-    return voiceText(context, value);
-  }
-  return value;
-}
 
 /// Setup instructions and built-in options, excluding Home Assistant names.
 String setupText(BuildContext context, String english) =>

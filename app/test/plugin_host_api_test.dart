@@ -1,3 +1,6 @@
+import 'package:kiosk_satellite/managers/native_dashboards/dashboard_media.dart';
+import 'package:kiosk_satellite/managers/native_dashboards/plugin_cards.dart';
+import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 
@@ -7,11 +10,13 @@ import 'package:kiosk_satellite/core/command_registry.dart';
 import 'package:kiosk_satellite/core/event_bus.dart';
 import 'package:kiosk_satellite/core/events.dart';
 import 'package:kiosk_satellite/core/logging.dart';
+import 'package:kiosk_satellite/managers/calendar/calendar_model.dart';
 import 'package:kiosk_satellite/managers/home_assistant/plugin_ha_socket.dart';
 import 'package:kiosk_satellite/managers/plugins/plugin_host_api.dart';
 import 'package:kiosk_satellite/managers/sendspin/plugin_ma_socket.dart';
 import 'package:kiosk_satellite/managers/settings/definitions.dart' as defs;
 import 'package:kiosk_satellite/managers/settings/settings_manager.dart';
+import 'package:kiosk_satellite/managers/todo/todo_model.dart';
 import 'package:kiosk_satellite/managers/voice/assist_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -90,7 +95,10 @@ void main() {
       }
       final result = await read('getHostApi');
       expect(result['ok'], true);
-      expect((result['data'] as Map)['commands'], PluginHostApi.commandNames);
+      expect((result['data'] as Map)['commands'], [
+        ...PluginHostApi.commandNames,
+        ...PluginHostApi.playerCommandNames,
+      ]);
       expect((result['data'] as Map)['events'], PluginHostApi.eventNames);
       expect(executed, isEmpty);
     },
@@ -108,6 +116,7 @@ void main() {
       expect(catalog['commands'], [
         'getHostApi',
         ...PluginHostApi.controlNames,
+        ...PluginHostApi.playerControlNames,
       ]);
       expect(catalog['events'], isEmpty);
       register('isScreenOn', (_) async => const CommandResult.ok(true));
@@ -129,26 +138,62 @@ void main() {
         'loadDashboard': {'dashboard': 'lovelace'},
         'haNavigate': {'path': 'lovelace/home'},
         'launchApp': {'package': 'com.example.music'},
+        'openPluginView': {
+          'id': 'hello-world/hello-board',
+          'args': ['tasks'],
+        },
         'openKioskLink': {'url': 'ks://alarms'},
         'openAlarms': {'alarm': 'next'},
+        'sayAlarm': {'text': 'Snooze 2, 10 minutes'},
+        'startTimer': {'seconds': '240', 'name': ' Tea '},
+        'controlTimer': {'id': 't1', 'action': 'pause'},
+        'setTimerRemaining': {'id': 't1', 'seconds': '90'},
+      };
+      const alarms = {
+        'snoozeAlarm': 'alarmSnooze',
+        'stopAlarm': 'alarmStop',
+        'skipNextAlarm': 'alarmSkip',
+        'endAlarmSunrise': 'alarmEndSunrise',
+        'sayAlarm': 'alarmSay',
+      };
+      // The timer controls reach their commands with numbers.
+      const timers = <String, Map<String, Object?>>{
+        'startTimer': {'seconds': 240, 'name': 'Tea'},
+        'controlTimer': {'id': 't1', 'action': 'pause'},
+        'setTimerRemaining': {'id': 't1', 'action': 'set', 'seconds': 90},
       };
       String target(String name) => switch (name) {
         'launchApp' => 'pluginLaunchApp',
         'openKioskLink' => 'pluginOpenKioskLink',
-        _ => name,
+        'startTimer' => 'timerStart',
+        'controlTimer' || 'setTimerRemaining' => 'timerControl',
+        _ => alarms[name] ?? name,
       };
+      final expected = <String, List<Map<String, Object?>>>{};
+      final got = <String, List<Map<String, Object?>>>{};
       for (final name in PluginHostApi.controlNames) {
-        register(target(name), (p) async {
-          expect(
-            p,
-            name == 'screenOff' ? {'prompt': false} : arguments[name] ?? {},
-          );
+        (expected[target(name)] ??= []).add(
+          name == 'screenOff'
+              ? {'prompt': false}
+              : timers[name] ??
+                    {
+                      ...?arguments[name],
+                      if (alarms.containsKey(name)) 'source': 'plugin:example',
+                    },
+        );
+      }
+      for (final command in expected.keys) {
+        register(command, (p) async {
+          (got[command] ??= []).add(Map.of(p));
           return const CommandResult.ok({'secret': 'hidden'});
         });
+      }
+      for (final name in PluginHostApi.controlNames) {
         final result = await read(name, params: arguments[name] ?? {});
         expect(result['ok'], true, reason: name);
         expect(result.toString(), isNot(contains('secret')));
       }
+      expect(got, expected);
       expect(executed, PluginHostApi.controlNames.map(target));
       api.close(session);
       expect((await read('stopScreensaver'))['ok'], false);
@@ -230,6 +275,55 @@ void main() {
           {'alarm': 'first'},
           {'alarm': true},
           {'alarm': 'next', 'view': 'list'},
+        ],
+        'snoozeAlarm': [
+          {'minutes': '5'},
+        ],
+        'endAlarmSunrise': [
+          {'minutes': '5'},
+        ],
+        'sayAlarm': [
+          {},
+          {'text': ''},
+          {'text': '   '},
+          {'text': true},
+          {'text': 'x' * 251},
+          {'text': 'Snoozed', 'volume': '50'},
+          {'text': 'Snoozed', 'percent': 20},
+          {'text': 'Snoozed', 'percent': '4'},
+          {'text': 'Snoozed', 'percent': '101'},
+          {'text': 'Snoozed', 'percent': 'loud'},
+          {'text': 'Snoozed', 'pitch': 1},
+        ],
+        'startTimer': [
+          {},
+          {'seconds': 240},
+          {'seconds': '0'},
+          {'seconds': '86400'},
+          {'seconds': '1.5'},
+          {'seconds': 'soon'},
+          {'name': 'Tea'},
+          {'seconds': '240', 'name': true},
+          {'seconds': '240', 'name': 'x' * 41},
+          {'seconds': '240', 'minutes': '4'},
+        ],
+        'controlTimer': [
+          {},
+          {'id': 't1'},
+          {'action': 'pause'},
+          {'id': '', 'action': 'pause'},
+          {'id': 't1', 'action': 'set'},
+          {'id': 't1', 'action': 'add'},
+          {'id': 't1', 'action': true},
+        ],
+        'setTimerRemaining': [
+          {},
+          {'id': 't1'},
+          {'seconds': '90'},
+          {'id': 't1', 'seconds': 90},
+          {'id': 't1', 'seconds': '0'},
+          {'id': 't1', 'seconds': '86400'},
+          {'id': '', 'seconds': '90'},
         ],
         'openKioskLink': [
           {},
@@ -976,14 +1070,15 @@ void main() {
     subscribe('screensaver.state');
     subscribe('device.light');
     bus.publish(const ScreensaverStateChanged(active: true));
-    bus.publish(const LightLevelChanged(lux: 1));
-    bus.publish(const LightLevelChanged(lux: 9));
+    bus.publish(const RoomLightChanged(source: 'sensor', lux: 1));
+    bus.publish(const RoomLightChanged(source: 'sensor', lux: 9));
     bus.publish(const SettingChanged(key: 'secret', value: 'token'));
     bus.publish(const MotionDetected());
     await Future<void>.delayed(const Duration(milliseconds: 180));
     expect(sent, hasLength(2));
     final light = sent.firstWhere((e) => e['event'] == 'device.light');
     expect((light['payload'] as Map)['lux'], 9);
+    expect((light['payload'] as Map)['source'], 'sensor');
     expect((light['payload'] as Map)['time'], isA<String>());
     expect(
       sent.every((e) => e['id'] == 'example' && e['session'] == 'one'),
@@ -991,7 +1086,7 @@ void main() {
     );
     sent.clear();
     subscribe('device.light', subscribed: false);
-    bus.publish(const LightLevelChanged(lux: 20));
+    bus.publish(const RoomLightChanged(source: 'sensor', lux: 20));
     bus.publish(const ScreensaverStateChanged(active: false));
     await Future<void>.delayed(Duration.zero);
     api.close(session);
@@ -1017,6 +1112,7 @@ void main() {
       expect(result['data'], {
         'enabled': true,
         'state': 'responding',
+        'companion': false,
         'skinSelected': false,
         'overlay': 'hidden',
       });
@@ -1028,6 +1124,7 @@ void main() {
       expect(sent, hasLength(1));
       expect(sent.single['event'], 'voice.state');
       expect((sent.single['payload'] as Map)['state'], 'processing');
+      expect((sent.single['payload'] as Map)['companion'], false);
     },
   );
 
@@ -1706,12 +1803,356 @@ void main() {
     });
   });
 
+  test('a plugin reads what its cards are set to', () async {
+    PluginCard card(String plugin, String key) => PluginCard.fromManifest(
+      plugin,
+      {
+        'key': key,
+        'name': 'List',
+        'settings': [
+          {
+            'key': 'entity',
+            'type': 'entity',
+            'name': 'Entity',
+            'domains': ['todo'],
+          },
+          {'key': 'done', 'type': 'switch', 'name': 'Done', 'default': false},
+          {'key': 'title', 'type': 'text', 'name': 'Title'},
+        ],
+      },
+      const {'type': 'text', 'text': 'x'},
+    )!;
+    final list = card('example', 'list'), meter = card('example', 'meter');
+    final theirs = card('other', 'list');
+    dashboardPluginCards.replaceAll({
+      list.type: list,
+      meter.type: meter,
+      theirs.type: theirs,
+    });
+    addTearDown(() {
+      dashboardPluginCards.replaceAll(const {});
+      pluginCardPresence.setCards(const {});
+    });
+    // No card on a dashboard yet: each of its cards has none to name.
+    expect((await read('getCardSettings'))['data'], {
+      'cards': {'list': <Object?>[], 'meter': <Object?>[]},
+    });
+    subscribe('cards.settings');
+    pluginCardPresence.setCards({
+      list.type: [
+        {
+          'type': list.type,
+          'entity': 'todo.chores',
+          'title': 'Chores',
+          // What belongs to the dashboard is none of the plugin's.
+          'grid_options': {'columns': 12, 'rows': 'auto'},
+          'tap_action': {'action': 'none'},
+          'visibility': [
+            {'condition': 'state', 'entity': 'person.sam', 'state': 'home'},
+          ],
+        },
+        {'type': list.type, 'entity': 'todo.shopping', 'done': true},
+      ],
+      theirs.type: [
+        {'type': theirs.type, 'entity': 'todo.secret'},
+      ],
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 180));
+    // The event names no settings: the plugin reads them again.
+    expect(sent.single['event'], 'cards.settings');
+    expect((sent.single['payload'] as Map).keys, ['time']);
+    expect((await read('getCardSettings'))['data'], {
+      'cards': {
+        // Each setting as the card's template reads it, defaults included.
+        'list': [
+          {'entity': 'todo.chores', 'done': false, 'title': 'Chores'},
+          {'entity': 'todo.shopping', 'done': true},
+        ],
+        'meter': <Object?>[],
+      },
+    });
+    sent.clear();
+    // The same cards again, and another plugin's card set to something
+    // else, are no news.
+    pluginCardPresence.setCards({
+      list.type: [
+        {'type': list.type, 'entity': 'todo.chores', 'title': 'Chores'},
+        {'type': list.type, 'entity': 'todo.shopping', 'done': true},
+      ],
+      theirs.type: [
+        {'type': theirs.type, 'entity': 'todo.other'},
+      ],
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 180));
+    expect(sent, isEmpty);
+    // A card set to another list is.
+    pluginCardPresence.setCards({
+      list.type: [
+        {'type': list.type, 'entity': 'todo.garden', 'title': 'Chores'},
+        {'type': list.type, 'entity': 'todo.shopping', 'done': true},
+      ],
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 180));
+    expect(sent.single['event'], 'cards.settings');
+    final cards =
+        ((await read('getCardSettings'))['data'] as Map)['cards'] as Map;
+    expect((cards['list'] as List).first, {
+      'entity': 'todo.garden',
+      'done': false,
+      'title': 'Chores',
+    });
+    // The counts follow the same cards.
+    expect(((await read('getCardState'))['data'] as Map)['placed'], 2);
+  });
+
+  test('a plugin hears where its cards are', () async {
+    final holder = Object(), other = Object();
+    addTearDown(() {
+      pluginCardPresence
+        ..shown(holder, 'plugin:example/meter', false)
+        ..shown(other, 'plugin:example/meter', false)
+        ..setCards(const {});
+    });
+    expect((await read('getCardState'))['data'], {
+      'placed': 0,
+      'shown': 0,
+      'cards': <String, Object?>{},
+    });
+    subscribe('dashboard.cards');
+    // On a dashboard, then on screen twice, then off it again.
+    pluginCardPresence.setCards({
+      'plugin:example/meter': [{}, {}],
+      'plugin:other/clock': [{}],
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 180));
+    expect(sent.single['event'], 'dashboard.cards');
+    expect((sent.single['payload'] as Map)['placed'], 2);
+    expect((sent.single['payload'] as Map)['shown'], 0);
+    sent.clear();
+    pluginCardPresence
+      ..shown(holder, 'plugin:example/meter', true)
+      ..shown(other, 'plugin:example/meter', true);
+    await Future<void>.delayed(const Duration(milliseconds: 180));
+    expect((sent.single['payload'] as Map)['cards'], {
+      'meter': {'placed': 2, 'shown': 2},
+    });
+    sent.clear();
+    // Another plugin's cards are none of its business.
+    pluginCardPresence.setCards({
+      'plugin:example/meter': [{}, {}],
+      'plugin:other/clock': [{}, {}, {}],
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 180));
+    expect(sent, isEmpty);
+    pluginCardPresence
+      ..shown(holder, 'plugin:example/meter', false)
+      ..shown(other, 'plugin:example/meter', false);
+    await Future<void>.delayed(const Duration(milliseconds: 180));
+    expect((sent.single['payload'] as Map)['shown'], 0);
+    expect((await read('getCardState'))['data'], {
+      'placed': 2,
+      'shown': 0,
+      'cards': {
+        'meter': {'placed': 2, 'shown': 0},
+      },
+    });
+  });
+
+  group('Now playing and the queue', () {
+    late _Player player;
+
+    setUp(() async {
+      await api.dispose();
+      player = _Player();
+      api = PluginHostApi(
+        commands,
+        bus,
+        (event) async => sent.add(event),
+        player: player,
+      );
+      api.open({
+        ...session,
+        'capabilities': ['host.read', 'host.control'],
+      });
+    });
+
+    test('getNowPlaying reads what plays, without the artwork URL', () async {
+      var now = (await read('getNowPlaying'))['data'] as Map;
+      expect(now['active'], isFalse);
+      expect(now['title'], isNull);
+      expect(now['playerName'], isNull);
+      final at = DateTime.now().millisecondsSinceEpoch;
+      player.nowPlaying.value = {
+        'title': 'Teardrop',
+        'artist': 'Massive Attack',
+        'artworkUrl': 'https://ha.local/api/media_player_proxy/x?token=secret',
+        'playing': false,
+        'positionMs': 60000,
+        'durationMs': 330000,
+        'receivedAt': at,
+        'supportedCommands': ['play', 'pause', 'volume'],
+      };
+      now = (await read('getNowPlaying'))['data'] as Map;
+      expect(now, {
+        'active': true,
+        'playing': false,
+        'title': 'Teardrop',
+        'artist': 'Massive Attack',
+        'album': null,
+        'artwork': true,
+        'positionMs': 60000,
+        'durationMs': 330000,
+        'volume': 40,
+        'muted': false,
+        'playerName': 'Living room',
+        'commands': ['play', 'pause', 'volume'],
+      });
+      expect(jsonEncode(now), isNot(contains('secret')));
+      // The artwork itself, by the bytes.
+      final art = (await read('getPlayerArtwork'))['data'] as Map;
+      expect(base64Decode(art['data'] as String), [1, 2, 3]);
+      expect(player.artworkAsked.single, contains('token=secret'));
+    });
+
+    test('player.state fires on a change, not on each report', () async {
+      subscribe('player.state');
+      final at = DateTime.now().millisecondsSinceEpoch;
+      Map<String, Object?> track(int position, int receivedAt) => {
+        'title': 'Teardrop',
+        'playing': true,
+        'positionMs': position,
+        'durationMs': 330000,
+        'receivedAt': receivedAt,
+      };
+      player.nowPlaying.value = track(60000, at);
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(sent.single['event'], 'player.state');
+      expect((sent.single['payload'] as Map)['title'], 'Teardrop');
+      sent.clear();
+      // A report a second on that matches the time passing sends nothing.
+      player.nowPlaying.value = track(61000, at + 1000);
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(sent, isEmpty);
+      // A seek does.
+      player.nowPlaying.value = track(200000, at + 1000);
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(sent.single['event'], 'player.state');
+      sent.clear();
+      // So does a pause.
+      player.nowPlaying.value = {...track(200000, at), 'playing': false};
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect((sent.single['payload'] as Map)['playing'], isFalse);
+    });
+
+    test('the queue is read, held while followed and played from', () async {
+      player.queue.value = [
+        {'id': 'a', 'title': 'Before', 'played': true},
+        {
+          'id': 'b',
+          'title': 'Teardrop',
+          'artist': 'Massive Attack',
+          'durationMs': 330000,
+          'artworkUrl': 'https://ma.local/b.jpg',
+          'current': true,
+        },
+        {'id': 'c', 'title': 'Angel', 'artist': ''},
+      ];
+      player.queueUpNext.value = 1;
+      final queue = (await read('getPlayerQueue'))['data'] as Map;
+      expect(queue['available'], isTrue);
+      expect(queue['upNext'], 1);
+      expect(queue['items'], [
+        {
+          'id': 'b',
+          'title': 'Teardrop',
+          'artist': 'Massive Attack',
+          'durationMs': 330000,
+          'current': true,
+          'artwork': true,
+        },
+        {
+          'id': 'c',
+          'title': 'Angel',
+          'artist': null,
+          'durationMs': null,
+          'current': false,
+          'artwork': false,
+        },
+      ]);
+      final art = await read('getPlayerArtwork', params: {'id': 'b'});
+      expect(art['ok'], isTrue);
+      expect(player.artworkAsked.last, 'https://ma.local/b.jpg');
+      expect(
+        (await read('getPlayerArtwork', params: {'id': 'c'}))['ok'],
+        false,
+      );
+      // Following the queue holds it fetched until the plugin lets go.
+      subscribe('player.queue');
+      expect(player.holders, hasLength(1));
+      player.queueUpNext.value = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(sent.single['event'], 'player.queue');
+      expect((sent.single['payload'] as Map)['upNext'], 0);
+      subscribe('player.queue', subscribed: false);
+      expect(player.holders, isEmpty);
+      subscribe('player.queue');
+      api.close(session);
+      expect(player.holders, isEmpty);
+    });
+
+    test('the player controls need host.control and a player', () async {
+      api.open({
+        'id': 'reader',
+        'session': 'r',
+        'capabilities': ['host.read'],
+      });
+      final denied = await api.execute({
+        'id': 'reader',
+        'session': 'r',
+        'command': 'playQueueItem',
+        'arguments': {'id': 'c'},
+      });
+      expect(denied['ok'], isFalse);
+      expect((await read('playQueueItem', params: {'id': 'c'}))['ok'], true);
+      expect(player.played, ['c']);
+      // Nothing plays: no volume to set or mute to flip.
+      expect(
+        (await read('setPlayerVolume', params: {'percent': '30'}))['ok'],
+        isFalse,
+      );
+      player.nowPlaying.value = {'title': 'Angel', 'playing': true};
+      expect(
+        (await read('setPlayerVolume', params: {'percent': '30'}))['ok'],
+        isTrue,
+      );
+      expect(player.volumes, [30]);
+      expect(
+        (await read('setPlayerVolume', params: {'percent': '130'}))['ok'],
+        isFalse,
+      );
+      expect(
+        (await read('setPlayerMuted', params: {'muted': true}))['ok'],
+        isTrue,
+      );
+      expect(player.muted, isTrue);
+      await read('setPlayerMuted', params: {'muted': false});
+      expect(player.muted, isFalse);
+      // Each call sets the state asked for, whatever the player reported.
+      expect(player.mutes, [true, false]);
+    });
+  });
+
   group('Navigation view (issue #1366)', () {
     test('getNavigationView reads the view on screen', () async {
       expect((await read('getNavigationView'))['data'], {
         'mode': 'classic',
         'view': 'dashboard',
         'id': null,
+        'dialog': null,
+        'nowPlayingLayout': null,
+        'nowPlayingPanel': null,
+        'nowPlayingSide': null,
+        'nowPlayingControls': null,
       });
       bus.publish(
         const NavigationViewChanged(mode: 'compass', view: 'camera', id: 'a1'),
@@ -1721,6 +2162,11 @@ void main() {
         'mode': 'compass',
         'view': 'camera',
         'id': 'a1',
+        'dialog': null,
+        'nowPlayingLayout': null,
+        'nowPlayingPanel': null,
+        'nowPlayingSide': null,
+        'nowPlayingControls': null,
       });
       expect(executed, isEmpty);
     });
@@ -1728,16 +2174,60 @@ void main() {
     test('navigation.view follows the view', () async {
       subscribe('navigation.view');
       bus.publish(
-        const NavigationViewChanged(mode: 'classic', view: 'calendar'),
+        const NavigationViewChanged(
+          mode: 'classic',
+          view: 'dashboard',
+          dialog: 'popup',
+        ),
       );
       await Future<void>.delayed(const Duration(milliseconds: 180));
       expect(sent.single['event'], 'navigation.view');
       expect(sent.single['payload'], {
         'mode': 'classic',
-        'view': 'calendar',
+        'view': 'dashboard',
         'id': null,
+        'dialog': 'popup',
+        'nowPlayingLayout': null,
+        'nowPlayingPanel': null,
+        'nowPlayingSide': null,
+        'nowPlayingControls': null,
         'time': (sent.single['payload'] as Map)['time'],
       });
+    });
+
+    // How Now Playing is drawn (issue #1893).
+    test('navigation.view carries how Now Playing is drawn', () async {
+      subscribe('navigation.view');
+      const layout = NowPlayingLayout(
+        layout: 'vertical',
+        panel: 'lyrics',
+        side: 'bottom',
+        controls: true,
+      );
+      bus.publish(
+        const NavigationViewChanged(
+          mode: 'compass',
+          view: 'now_playing',
+          nowPlaying: layout,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      const drawn = {
+        'mode': 'compass',
+        'view': 'now_playing',
+        'id': null,
+        'dialog': null,
+        'nowPlayingLayout': 'vertical',
+        'nowPlayingPanel': 'lyrics',
+        'nowPlayingSide': 'bottom',
+        'nowPlayingControls': true,
+      };
+      expect(sent.single['event'], 'navigation.view');
+      expect(sent.single['payload'], {
+        ...drawn,
+        'time': (sent.single['payload'] as Map)['time'],
+      });
+      expect((await read('getNavigationView'))['data'], drawn);
     });
   });
 
@@ -1745,6 +2235,7 @@ void main() {
     late SettingsManager settings;
     late ValueNotifier<AssistView> view;
     late ValueNotifier<double> level;
+    String? companionState;
 
     const answering = AssistView(
       phase: AssistPhase.speaking,
@@ -1760,11 +2251,17 @@ void main() {
       await settings.init();
       view = ValueNotifier(AssistView.hidden);
       level = ValueNotifier(0);
+      companionState = null;
       api = PluginHostApi(
         commands,
         bus,
         (event) async => sent.add(event),
-        voice: PluginVoiceFeed(view: view, level: level, settings: settings),
+        voice: PluginVoiceFeed(
+          view: view,
+          level: level,
+          settings: settings,
+          companionState: () => companionState,
+        ),
       );
       api.open({
         ...session,
@@ -1888,6 +2385,7 @@ void main() {
       expect((await read('getVoiceState'))['data'], {
         'enabled': true,
         'state': 'idle',
+        'companion': false,
         'skinSelected': false,
         'overlay': 'hidden',
       });
@@ -1983,6 +2481,66 @@ void main() {
       expect(sent, isEmpty);
     });
 
+    test('voice.state follows the turn a companion screen shows '
+        '(issue #2112)', () async {
+      // Its own Voice Satellite is off and idle throughout.
+      register(
+        'voiceStatus',
+        (_) async =>
+            const CommandResult.ok({'enabled': false, 'state': 'idle'}),
+      );
+      Future<Map> state() async => (await read('getVoiceState'))['data'] as Map;
+      companionState = 'idle';
+      expect(await state(), {
+        'enabled': false,
+        'state': 'idle',
+        'companion': true,
+        'skinSelected': false,
+        'overlay': 'hidden',
+      });
+      subscribe('voice.state');
+      subscribe('voice.overlay');
+
+      companionState = 'listening';
+      view.value = const AssistView(phase: AssistPhase.listening);
+      await settle();
+      // The overlay first, as with a turn of the kiosk's own.
+      expect(sent.map((e) => e['event']), ['voice.overlay', 'voice.state']);
+      expect(sent.last['payload'], containsPair('state', 'listening'));
+      expect(sent.last['payload'], containsPair('companion', true));
+      expect(await state(), containsPair('state', 'listening'));
+      sent.clear();
+
+      // The words change, the state does not: no event.
+      view.value = const AssistView(
+        phase: AssistPhase.listening,
+        command: 'turn on',
+      );
+      await settle();
+      expect(sent, isEmpty);
+
+      for (final (next, phase) in [
+        ('processing', AssistPhase.thinking),
+        ('responding', AssistPhase.speaking),
+      ]) {
+        companionState = next;
+        view.value = AssistView(phase: phase);
+        await settle();
+        expect(sent.single['event'], 'voice.state');
+        expect(sent.single['payload'], containsPair('state', next));
+        sent.clear();
+      }
+
+      // Companion screen mode turned off mid turn: the turn ends here.
+      companionState = null;
+      view.value = AssistView.hidden;
+      await settle();
+      expect(sent.map((e) => e['event']), ['voice.overlay', 'voice.state']);
+      expect(sent.last['payload'], containsPair('state', 'idle'));
+      expect(sent.last['payload'], containsPair('companion', false));
+      expect(await state(), containsPair('companion', false));
+    });
+
     test('a plugin hears when the overlay shows, idle or not', () async {
       register(
         'voiceStatus',
@@ -2006,6 +2564,513 @@ void main() {
     });
   });
 
+  group('Alarms (issue #1585)', () {
+    final status = {
+      'phase': 'ringing',
+      'ids': ['a1'],
+      'labels': ['', 'Work'],
+      'at': '2026-11-24T12:00:00.000Z',
+      'snoozedUntil': null,
+      'takeover': 'clock',
+      'next': {'id': 'a1', 'at': '2026-11-25T12:00:00.000Z'},
+      'alarms': [
+        {'id': 'a1', 'time': '07:00', 'label': 'Work'},
+      ],
+      'visible': false,
+    };
+
+    test('getAlarmState reads the phase and times, not the list', () async {
+      register('alarmsStatus', (_) async => CommandResult.ok(status));
+      final result = await read('getAlarmState');
+      expect(result['ok'], true);
+      expect(result['data'], {
+        'phase': 'ringing',
+        'label': 'Work',
+        'at': '2026-11-24T12:00:00.000Z',
+        'snoozedUntil': null,
+        'next': '2026-11-25T12:00:00.000Z',
+      });
+    });
+
+    test('alarm.state follows the phase, once per change', () async {
+      subscribe('alarm.state');
+      bus.publish(AlarmStateChanged(status));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(sent.single['event'], 'alarm.state');
+      expect((sent.single['payload'] as Map)['phase'], 'ringing');
+      sent.clear();
+      // An edit to the list alone changes nothing a plugin sees.
+      bus.publish(AlarmStateChanged({...status, 'alarms': const []}));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(sent, isEmpty);
+      bus.publish(
+        AlarmStateChanged({
+          ...status,
+          'phase': 'snoozed',
+          'snoozedUntil': '2026-11-24T12:10:00.000Z',
+        }),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      final payload = Map.of(sent.single['payload'] as Map)..remove('time');
+      expect(payload, {
+        'phase': 'snoozed',
+        'label': 'Work',
+        'at': '2026-11-24T12:00:00.000Z',
+        'snoozedUntil': '2026-11-24T12:10:00.000Z',
+        'next': '2026-11-25T12:00:00.000Z',
+      });
+    });
+
+    test('sayAlarm passes a quieter percent through', () async {
+      api.open({
+        ...session,
+        'capabilities': ['host.control'],
+      });
+      Map<String, Object?>? got;
+      register('alarmSay', (p) async {
+        got = Map.of(p);
+        return const CommandResult.ok();
+      });
+      final result = await read(
+        'sayAlarm',
+        params: {'text': 'Snooze 2', 'percent': '20'},
+      );
+      expect(result['ok'], true);
+      expect(got, {
+        'text': 'Snooze 2',
+        'percent': '20',
+        'source': 'plugin:example',
+      });
+    });
+
+    test('alarm controls say why nothing happened', () async {
+      api.open({
+        ...session,
+        'capabilities': ['host.control'],
+      });
+      register(
+        'alarmSnooze',
+        (_) async => const CommandResult.fail('no alarm is ringing'),
+      );
+      final result = await read('snoozeAlarm');
+      expect(result, {'ok': false, 'error': 'no alarm is ringing'});
+      // Reads stay out of reach without host.read.
+      register('alarmsStatus', (_) async => CommandResult.ok(status));
+      expect((await read('getAlarmState'))['ok'], false);
+    });
+  });
+
+  group('Calendars (issue #1899)', () {
+    late ValueNotifier<List<CalendarSource>> calendars;
+    late ValueNotifier<Set<String>> hidden;
+
+    setUp(() async {
+      await api.dispose();
+      calendars = ValueNotifier(const [
+        CalendarSource(
+          entity: 'calendar.sam',
+          name: 'Sam',
+          color: '192,97,58',
+          person: 'person.sam',
+        ),
+        CalendarSource(
+          entity: 'calendar.home',
+          name: 'Home',
+          color: '72,130,132',
+        ),
+        CalendarSource(
+          entity: 'calendar.work',
+          name: 'Work',
+          color: '76,111,165',
+          on: false,
+        ),
+      ]);
+      hidden = ValueNotifier(const {'calendar.home'});
+      api = PluginHostApi(
+        commands,
+        bus,
+        (event) async => sent.add(event),
+        calendar: PluginCalendarFeed(calendars: calendars, hidden: hidden),
+      );
+      api.open({
+        ...session,
+        'capabilities': ['host.read'],
+      });
+    });
+
+    test('getCalendars reads the ones that are on, in order', () async {
+      expect((await read('getCalendars'))['data'], {
+        'calendars': [
+          {
+            'entity': 'calendar.sam',
+            'name': 'Sam',
+            'color': '#c0613a',
+            'person': 'person.sam',
+            'hidden': false,
+          },
+          {
+            'entity': 'calendar.home',
+            'name': 'Home',
+            'color': '#488284',
+            'person': null,
+            'hidden': true,
+          },
+        ],
+      });
+      final api = (await read('getHostApi'))['data'] as Map;
+      expect(api['commands'], contains('getCalendars'));
+      expect(api['events'], contains('calendars.state'));
+    });
+
+    test('calendars.state follows the list and the chips, once', () async {
+      subscribe('calendars.state');
+      hidden.value = const {};
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(sent.single['event'], 'calendars.state');
+      final list = (sent.single['payload'] as Map)['calendars'] as List;
+      expect(list.map((c) => (c as Map)['hidden']), [false, false]);
+      sent.clear();
+      // The same list again sends nothing.
+      hidden.value = <String>{};
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(sent, isEmpty);
+      // A new color does.
+      calendars.value = [
+        calendars.value.first.copyWith(color: '0,0,0'),
+        ...calendars.value.skip(1),
+      ];
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      final first =
+          ((sent.single['payload'] as Map)['calendars'] as List).first as Map;
+      expect(first['color'], '#000000');
+    });
+
+    test('without the calendars the read fails', () async {
+      await api.dispose();
+      api = PluginHostApi(commands, bus, (event) async => sent.add(event));
+      api.open({
+        ...session,
+        'capabilities': ['host.read'],
+      });
+      expect((await read('getCalendars'))['ok'], isFalse);
+    });
+  });
+
+  group('To-do lists', () {
+    late ValueNotifier<List<TodoList>> lists;
+    late Set<Object> following;
+    var reads = 0;
+
+    setUp(() async {
+      await api.dispose();
+      reads = 0;
+      following = {};
+      lists = ValueNotifier(const [
+        TodoList(
+          entity: 'todo.leo',
+          name: 'Leo',
+          color: '76,111,165',
+          person: 'person.leo',
+          open: 3,
+        ),
+        TodoList(
+          entity: 'todo.groceries',
+          name: 'Groceries',
+          color: '72,130,132',
+          icon: 'mdi:cart-outline',
+          hiddenHere: true,
+          open: 9,
+        ),
+        TodoList(
+          entity: 'todo.work',
+          name: 'Work',
+          color: '192,97,58',
+          on: false,
+        ),
+        // Saved in Settings and gone from Home Assistant.
+        TodoList(
+          entity: 'todo.old',
+          name: 'Old',
+          color: '168,122,31',
+          known: false,
+        ),
+      ]);
+      api = PluginHostApi(
+        commands,
+        bus,
+        (event) async => sent.add(event),
+        todo: PluginTodoFeed(
+          lists: lists,
+          read: () async {
+            reads++;
+            return lists.value;
+          },
+          follow: following.add,
+          unfollow: following.remove,
+        ),
+      );
+      api.open({
+        ...session,
+        'capabilities': ['host.read'],
+      });
+    });
+
+    test('getTodoLists reads the ones that are on, in order', () async {
+      expect((await read('getTodoLists'))['data'], {
+        'lists': [
+          {
+            'entity': 'todo.leo',
+            'name': 'Leo',
+            'color': '#4c6fa5',
+            'icon': 'mdi:format-list-checks',
+            'person': 'person.leo',
+            'hidden': false,
+            'open': 3,
+          },
+          {
+            'entity': 'todo.groceries',
+            'name': 'Groceries',
+            'color': '#488284',
+            'icon': 'mdi:cart-outline',
+            'person': null,
+            'hidden': true,
+            'open': 9,
+          },
+        ],
+      });
+      // Read from Home Assistant for the call.
+      expect(reads, 1);
+      final api = (await read('getHostApi'))['data'] as Map;
+      expect(api['commands'], contains('getTodoLists'));
+      expect(api['events'], contains('todo.state'));
+    });
+
+    test('todo.state follows the lists and their counts, once', () async {
+      // The lists stay read from Home Assistant while a plugin follows.
+      expect(following, isEmpty);
+      subscribe('todo.state');
+      expect(following, hasLength(1));
+      TodoList leo({int open = 3, String color = '76,111,165'}) => TodoList(
+        entity: 'todo.leo',
+        name: 'Leo',
+        color: color,
+        person: 'person.leo',
+        open: open,
+      );
+      lists.value = [leo(open: 2), ...lists.value.skip(1)];
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(sent.single['event'], 'todo.state');
+      final list = (sent.single['payload'] as Map)['lists'] as List;
+      expect(list.map((l) => (l as Map)['open']), [2, 9]);
+      sent.clear();
+      // The same lists again send nothing.
+      lists.value = [leo(open: 2), ...lists.value.skip(1)];
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(sent, isEmpty);
+      // A new color does.
+      lists.value = [leo(open: 2, color: '0,0,0'), ...lists.value.skip(1)];
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      final first =
+          ((sent.single['payload'] as Map)['lists'] as List).first as Map;
+      expect(first['color'], '#000000');
+      // A plugin that stops following lets go of the lists.
+      subscribe('todo.state', subscribed: false);
+      expect(following, isEmpty);
+    });
+
+    test('a closed plugin lets go of the lists', () async {
+      subscribe('todo.state');
+      expect(following, hasLength(1));
+      api.close(session);
+      expect(following, isEmpty);
+    });
+
+    test('without the lists the read fails', () async {
+      await api.dispose();
+      api = PluginHostApi(commands, bus, (event) async => sent.add(event));
+      api.open({
+        ...session,
+        'capabilities': ['host.read'],
+      });
+      expect((await read('getTodoLists'))['ok'], isFalse);
+    });
+  });
+
+  group('Timers (issue #1814)', () {
+    Map<String, Object?> status({
+      int now = 1000,
+      int remaining = 240,
+      bool active = true,
+      bool canStart = true,
+    }) => {
+      'canStart': canStart,
+      'now': now,
+      'internal': 'hidden',
+      'timers': [
+        {
+          'id': 'shared:k2/t9',
+          'name': 'Oven',
+          'remaining': 0,
+          'duration': 600,
+          'active': false,
+          'finished': true,
+          'origin': 'Kitchen',
+          'canEdit': false,
+          'endsAt': null,
+        },
+        {
+          'id': 't1',
+          'name': 'Tea',
+          'remaining': remaining,
+          'duration': 300,
+          'active': active,
+          'finished': false,
+          'origin': '',
+          'canEdit': true,
+          'endsAt': active ? 241000 : null,
+          'source': 'hidden',
+        },
+        'not a timer',
+      ],
+    };
+    final seen = {
+      'canStart': true,
+      'now': 1000,
+      'timers': [
+        {
+          'id': 'shared:k2/t9',
+          'name': 'Oven',
+          'remaining': 0,
+          'duration': 600,
+          'active': false,
+          'finished': true,
+          'origin': 'Kitchen',
+          'canEdit': false,
+          'endsAt': null,
+        },
+        {
+          'id': 't1',
+          'name': 'Tea',
+          'remaining': 240,
+          'duration': 300,
+          'active': true,
+          'finished': false,
+          'origin': '',
+          'canEdit': true,
+          'endsAt': 241000,
+        },
+      ],
+    };
+
+    test('getTimers reads own and shared timers, field by field', () async {
+      register('timersStatus', (_) async => CommandResult.ok(status()));
+      final result = await read('getTimers');
+      expect(result, {'ok': true, 'data': seen});
+      expect(executed, ['timersStatus']);
+    });
+
+    test('timers.state carries the list, once per change', () async {
+      subscribe('timers.state');
+      bus.publish(TimersStateChanged(status()));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(sent.single['event'], 'timers.state');
+      expect(Map.of(sent.single['payload'] as Map)..remove('time'), seen);
+      sent.clear();
+      // A running timer's time left moves on its own, as the clock does.
+      bus.publish(TimersStateChanged(status(now: 6000, remaining: 235)));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(sent, isEmpty);
+      // A pause changes what a plugin draws.
+      bus.publish(
+        TimersStateChanged(status(now: 6000, remaining: 235, active: false)),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      final paused = ((sent.single['payload'] as Map)['timers'] as List)[1];
+      expect((paused as Map)['active'], false);
+      expect(paused['endsAt'], isNull);
+      expect(paused['remaining'], 235);
+      sent.clear();
+      // A paused timer's time left changes only when someone sets it.
+      bus.publish(
+        TimersStateChanged(status(now: 9000, remaining: 90, active: false)),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(
+        (((sent.single['payload'] as Map)['timers'] as List)[1]
+            as Map)['remaining'],
+        90,
+      );
+      sent.clear();
+      bus.publish(
+        TimersStateChanged(
+          status(now: 9000, remaining: 90, active: false, canStart: false),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect((sent.single['payload'] as Map)['canStart'], false);
+    });
+
+    test('timers.state stays with sessions that read', () async {
+      api.open({
+        ...session,
+        'capabilities': ['host.control'],
+      });
+      subscribe('timers.state');
+      bus.publish(TimersStateChanged(status()));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(sent, isEmpty);
+      register('timersStatus', (_) async => CommandResult.ok(status()));
+      expect((await read('getTimers'))['ok'], false);
+      expect(executed, isEmpty);
+    });
+
+    test('timer controls say why nothing happened', () async {
+      api.open({
+        ...session,
+        'capabilities': ['host.control'],
+      });
+      var error = 'no such timer';
+      register('timerControl', (_) async => CommandResult.fail(error));
+      register('timerStart', (_) async => CommandResult.fail(error));
+      expect(
+        await read('controlTimer', params: {'id': 'gone', 'action': 'cancel'}),
+        {'ok': false, 'error': 'no such timer'},
+      );
+      error = 'this timer cannot be changed';
+      expect(
+        await read('setTimerRemaining', params: {'id': 't1', 'seconds': '60'}),
+        {'ok': false, 'error': 'this timer cannot be changed'},
+      );
+      error = 'Voice Satellite is off';
+      expect(await read('startTimer', params: {'seconds': '60'}), {
+        'ok': false,
+        'error': 'Voice Satellite is off',
+      });
+      // Home Assistant's own words for a timer it refused stay on the kiosk.
+      error = 'Sorry, I am not aware of any device called Kitchen';
+      final refused = await read('startTimer', params: {'seconds': '60'});
+      expect(refused['ok'], false);
+      expect(refused['error'], isNot(contains('Kitchen')));
+    });
+
+    test('startTimer leaves an empty name out', () async {
+      api.open({
+        ...session,
+        'capabilities': ['host.control'],
+      });
+      Map<String, Object?>? got;
+      register('timerStart', (p) async {
+        got = Map.of(p);
+        return const CommandResult.ok();
+      });
+      expect(
+        await read('startTimer', params: {'seconds': ' 60 ', 'name': ' '}),
+        {'ok': true},
+      );
+      expect(got, {'seconds': 60});
+    });
+  });
+
   test('native and Flutter event contracts match', () {
     final source = File(
       'android/app/src/main/kotlin/me/jxl/kiosk_satellite/plugins/PluginHostPolicy.kt',
@@ -2017,7 +3082,387 @@ void main() {
       ...PluginHostApi.eventNames,
       ...PluginHostApi.noiseEventNames,
       ...PluginHostApi.voiceTextEventNames,
+      ...PluginHostApi.visionMatchEventNames,
+      ...PluginHostApi.voiceMatchEventNames,
     });
+  });
+
+  group('Vision Match and Voice Match', () {
+    const ana = {
+      'id': 'a1',
+      'name': 'Ana',
+      'color': '#3366ff',
+      'person': 'person.ana',
+      'personName': 'Ana Larrea',
+      'user': 'u-ana',
+      'score': 0.82,
+    };
+    const leo = {
+      'id': 'l1',
+      'name': 'Leo',
+      'color': null,
+      'person': '',
+      'personName': '',
+      'user': null,
+      'score': 0.7,
+    };
+    const vision = {
+      'enabled': true,
+      'atKiosk': ana,
+      'people': [ana, leo],
+      'present': true,
+      'looking': true,
+    };
+    const voice = {
+      'enabled': true,
+      'show': true,
+      'showPicture': true,
+      'state': 'recognized',
+      'speaker': {...ana, 'by': 'voice', 'picture': true},
+    };
+
+    Map<String, Object?> voiceState = voice;
+
+    Future<void> settle([int ms = 150]) =>
+        Future<void>.delayed(Duration(milliseconds: ms));
+
+    setUp(() {
+      register('visionMatchState', (_) async => const CommandResult.ok(vision));
+      voiceState = voice;
+      register('voiceMatchState', (_) async => CommandResult.ok(voiceState));
+    });
+
+    test('each needs its own capability', () async {
+      final plain = (await read('getHostApi'))['data'] as Map;
+      for (final name in ['getVisionMatch', 'getVoiceMatch']) {
+        expect(plain['commands'], isNot(contains(name)));
+        expect((await read(name))['ok'], false);
+      }
+      expect(
+        plain['events'],
+        isNot(anyOf(contains('vision.match'), contains('voice.match'))),
+      );
+      subscribe('vision.match');
+      subscribe('vision.arrival');
+      subscribe('voice.match');
+      bus.publish(const VisionMatchChanged(vision));
+      bus.publish(const VoiceMatchChanged(voice));
+      bus.publish(
+        const FaceArrivalReported(
+          type: 'arrived',
+          name: 'Ana',
+          person: 'person.ana',
+          who: ana,
+        ),
+      );
+      await settle();
+      expect(sent, isEmpty);
+
+      api.open({
+        ...session,
+        'capabilities': ['host.read', 'vision.match'],
+      });
+      var catalog = (await read('getHostApi'))['data'] as Map;
+      expect(catalog['capabilities'], ['host.read', 'vision.match']);
+      expect(catalog['commands'], contains('getVisionMatch'));
+      expect(catalog['commands'], isNot(contains('getVoiceMatch')));
+      expect(
+        catalog['events'],
+        containsAll(['vision.match', 'vision.arrival']),
+      );
+      expect(catalog['events'], isNot(contains('voice.match')));
+      expect((await read('getVisionMatch'))['data'], vision);
+      expect((await read('getVoiceMatch'))['ok'], false);
+
+      api.open({
+        ...session,
+        'capabilities': ['host.read', 'voice.match'],
+      });
+      catalog = (await read('getHostApi'))['data'] as Map;
+      expect(catalog['capabilities'], ['host.read', 'voice.match']);
+      expect(catalog['events'], contains('voice.match'));
+      expect((await read('getVoiceMatch'))['data'], voice);
+      expect((await read('getVisionMatch'))['ok'], false);
+
+      // Without host.read the capabilities open nothing.
+      api.open({
+        ...session,
+        'capabilities': ['host.control', 'vision.match', 'voice.match'],
+      });
+      expect((await read('getVisionMatch'))['ok'], false);
+      expect((await read('getVoiceMatch'))['ok'], false);
+    });
+
+    test('the picture of the speaker comes as bytes with their id', () async {
+      final asked = <Object?>[];
+      Object? picture = {'type': 'image/png', 'data': 'QUJD'};
+      register('usersPersonPicture', (p) async {
+        asked.add(p['person']);
+        return picture == null
+            ? const CommandResult.fail('no picture')
+            : CommandResult.ok(picture);
+      });
+      // Not without the capability.
+      expect((await read('getSpeakerPicture'))['ok'], false);
+      api.open({
+        ...session,
+        'capabilities': ['host.read', 'voice.match'],
+      });
+      expect((await read('getSpeakerPicture'))['data'], {
+        'id': ana['id'],
+        'data': 'QUJD',
+      });
+      expect(asked, [ana['person']]);
+      picture = null;
+      expect((await read('getSpeakerPicture'))['ok'], false);
+    });
+
+    test('nobody recognized or no picture gives none', () async {
+      api.open({
+        ...session,
+        'capabilities': ['host.read', 'voice.match'],
+      });
+      register('usersPersonPicture', (_) async => fail('not asked'));
+      for (final speaker in [
+        null,
+        {...ana, 'by': 'voice', 'picture': false},
+      ]) {
+        voiceState = {...voice, 'speaker': speaker};
+        expect((await read('getSpeakerPicture'))['ok'], false);
+      }
+    });
+
+    test('face.recognition opens nothing anymore', () async {
+      api.open({
+        ...session,
+        'capabilities': ['host.read', 'face.recognition'],
+      });
+      final catalog = (await read('getHostApi'))['data'] as Map;
+      expect(catalog['capabilities'], ['host.read']);
+      expect((await read('getFaceRecognition'))['ok'], false);
+      expect((await read('getVisionMatch'))['ok'], false);
+    });
+
+    test('changes, speakers and arrivals reach a subscribed plugin, each '
+        'arrival on its own', () async {
+      api.open({
+        ...session,
+        'capabilities': ['host.read', 'vision.match', 'voice.match'],
+      });
+      subscribe('vision.match');
+      subscribe('vision.arrival');
+      subscribe('voice.match');
+      bus.publish(const VisionMatchChanged(vision));
+      bus.publish(const VoiceMatchChanged(voice));
+      bus.publish(
+        const FaceArrivalReported(
+          type: 'arrived',
+          name: 'Ana',
+          person: 'person.ana',
+          who: ana,
+        ),
+      );
+      bus.publish(
+        const FaceArrivalReported(
+          type: 'left',
+          name: 'Leo',
+          person: '',
+          who: leo,
+        ),
+      );
+      await settle();
+      final state = sent.firstWhere((e) => e['event'] == 'vision.match');
+      expect((state['payload'] as Map)['atKiosk'], ana);
+      expect((state['payload'] as Map)['people'], hasLength(2));
+      final speaker = sent.firstWhere((e) => e['event'] == 'voice.match');
+      expect((speaker['payload'] as Map)['speaker'], {
+        ...ana,
+        'by': 'voice',
+        'picture': true,
+      });
+      final arrivals = [
+        for (final e in sent)
+          if (e['event'] == 'vision.arrival') e['payload'] as Map,
+      ];
+      expect(arrivals.map((a) => a['event']), ['arrived', 'left']);
+      expect(arrivals.first['who'], ana);
+      expect(arrivals.last['who'], leo);
+    });
+
+    test('only the documented fields go out', () {
+      final state = PluginHostApi.visionMatch({
+        ...vision,
+        'secret': 'x',
+        'atKiosk': {...ana, 'color': 'red', 'score': 3, 'frames': 'no'},
+        'people': [
+          for (var i = 0; i < 20; i++)
+            {'name': 'P$i', 'person': 'person.p$i', 'id': 'x$i'},
+        ],
+        'present': 'yes',
+      })!;
+      expect(state.keys, [
+        'enabled',
+        'atKiosk',
+        'people',
+        'present',
+        'looking',
+      ]);
+      expect(state['atKiosk'], {...ana, 'color': null, 'score': 1.0});
+      expect(state['present'], isNull);
+      expect(state['people'], hasLength(PluginHostApi.maxPeopleInView));
+      expect((state['people'] as List).first, {
+        'id': 'x0',
+        'name': 'P0',
+        'color': null,
+        'person': 'person.p0',
+        'personName': '',
+        'user': null,
+        'score': null,
+      });
+      expect(PluginHostApi.visionMatch('nope'), isNull);
+    });
+
+    test('a voice nobody enrolled and unknown values are plain', () {
+      final state = PluginHostApi.voiceMatch({
+        'enabled': true,
+        'show': 'yes',
+        'state': 'shouting',
+        'speaker': {'name': '', 'score': 0.31, 'by': 'magic', 'extra': 1},
+      })!;
+      expect(state, {
+        'enabled': true,
+        'show': false,
+        'showPicture': false,
+        'state': 'none',
+        'speaker': {
+          'id': null,
+          'name': '',
+          'color': null,
+          'person': '',
+          'personName': '',
+          'user': null,
+          'score': 0.31,
+          'by': null,
+          'picture': false,
+        },
+      });
+      expect(PluginHostApi.voiceMatch({'state': 'matching'}), {
+        'enabled': false,
+        'show': false,
+        'showPicture': false,
+        'state': 'matching',
+        'speaker': null,
+      });
+      expect(PluginHostApi.voiceMatch(null), isNull);
+    });
+  });
+
+  test('exposes getActiveUser, user.state and privacy-filtered calendar/to-do feeds', () async {
+    var activeSnap = <String, Object?>{
+      'id': 'guest',
+      'name': 'Guest',
+      'isGuest': true,
+      'role': {'id': 'guest', 'name': 'Guest', 'permissions': const {}},
+    };
+    register('getActiveUser', (_) async => CommandResult.ok(activeSnap));
+
+    final initial = await read('getActiveUser');
+    expect(initial['ok'], isTrue);
+    expect((initial['data'] as Map)['id'], 'guest');
+
+    subscribe('user.state');
+    activeSnap = {
+      'id': 'u_xavier',
+      'name': 'Xavier',
+      'isGuest': false,
+      'role': {'id': 'admin', 'name': 'Admin', 'permissions': const {}},
+    };
+    bus.publish(
+      const ActiveUserChanged(
+        userId: 'u_xavier',
+        name: 'Xavier',
+        roleId: 'admin',
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 140));
+    final userEvent = sent.lastWhere((e) => e['event'] == 'user.state');
+    expect((userEvent['payload'] as Map)['id'], 'u_xavier');
+
+    // Privacy filter hides other users' calendars and to-do lists from PluginHostApi.
+    final calNotifier = ValueNotifier<List<CalendarSource>>(const [
+      CalendarSource(
+        entity: 'calendar.family',
+        name: 'Family',
+        color: '59,130,246',
+      ),
+      CalendarSource(
+        entity: 'calendar.maya',
+        name: 'Maya',
+        color: '236,72,153',
+      ),
+    ]);
+    final hiddenNotifier = ValueNotifier<Set<String>>(const {});
+    const todoEntries = [
+      TodoList(
+        entity: 'todo.shopping',
+        name: 'Shopping',
+        color: '59,130,246',
+        open: 3,
+      ),
+      TodoList(
+        entity: 'todo.maya',
+        name: 'Maya Tasks',
+        color: '236,72,153',
+        open: 5,
+      ),
+    ];
+    final todoNotifier = ValueNotifier<List<TodoList>>(todoEntries);
+    final filteredApi = PluginHostApi(
+      commands,
+      bus,
+      (event) async => sent.add(event),
+      calendar: PluginCalendarFeed(
+        calendars: calNotifier,
+        hidden: hiddenNotifier,
+        filter: (c) => c.entity != 'calendar.maya',
+      ),
+      todo: PluginTodoFeed(
+        lists: todoNotifier,
+        read: () async => todoEntries,
+        follow: (_) {},
+        unfollow: (_) {},
+        filter: (l) => l.entity != 'todo.maya',
+      ),
+    );
+    filteredApi.open({
+      ...session,
+      'capabilities': ['host.read'],
+    });
+    final cals = await filteredApi.execute({
+      'id': 'example',
+      'session': 'one',
+      'command': 'getCalendars',
+      'arguments': const {},
+    });
+    expect(
+      ((cals['data'] as Map)['calendars'] as List)
+          .map((c) => (c as Map)['entity'])
+          .toList(),
+      ['calendar.family'],
+    );
+    final todos = await filteredApi.execute({
+      'id': 'example',
+      'session': 'one',
+      'command': 'getTodoLists',
+      'arguments': const {},
+    });
+    expect(
+      ((todos['data'] as Map)['lists'] as List)
+          .map((l) => (l as Map)['entity'])
+          .toList(),
+      ['todo.shopping'],
+    );
+    await filteredApi.dispose();
   });
 }
 
@@ -2094,4 +3539,64 @@ class _FakeMa extends MaPluginSocket {
 
   @override
   void release(String owner) => released.add(owner);
+}
+
+class _Player implements DashboardMedia {
+  @override
+  final ValueNotifier<Map<String, Object?>?> nowPlaying = ValueNotifier(null);
+  @override
+  String get playerName => 'Living room';
+  @override
+  bool get volumeAvailable => true;
+  @override
+  int? get volumeLevel => 40;
+  @override
+  Future<void> control(String command) async {}
+  final volumes = <int>[];
+  @override
+  Future<void> setVolume(int percent) async => volumes.add(percent);
+  @override
+  bool muted = false;
+  @override
+  Future<void> toggleMute() async => muted = !muted;
+  final mutes = <bool>[];
+  @override
+  Future<void> setMuted(bool on) async {
+    mutes.add(on);
+    muted = on;
+  }
+
+  final artworkAsked = <String>[];
+  @override
+  Future<Uint8List?> artwork(String url) async {
+    artworkAsked.add(url);
+    return Uint8List.fromList([1, 2, 3]);
+  }
+
+  @override
+  bool get libraryAvailable => true;
+  @override
+  Future<void> showNowPlaying() async {}
+  @override
+  final ValueNotifier<List<Map<String, Object?>>> queue = ValueNotifier(
+    const [],
+  );
+  @override
+  final ValueNotifier<int> queueUpNext = ValueNotifier(0);
+  final holders = <Object>{};
+  @override
+  void holdQueue(Object holder) => holders.add(holder);
+  @override
+  void releaseQueue(Object holder) => holders.remove(holder);
+  @override
+  bool get queueAvailable => true;
+  @override
+  Future<({List<Map<String, Object?>> items, int upNext})> readQueue() async =>
+      (items: queue.value, upNext: queueUpNext.value);
+  final played = <String>[];
+  @override
+  Future<bool> playQueueItem(String id) async {
+    played.add(id);
+    return true;
+  }
 }

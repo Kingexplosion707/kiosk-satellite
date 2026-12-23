@@ -8,7 +8,7 @@ import { updatePluginCharts } from './plugin-charts.js';
 import { updatePluginReadings } from './plugin-readings.js';
 import { currentPath, showTab, subpageEntry } from './tabs.js';
 import { dashboardField } from './dashboard_picker.js';
-import { actionField, cameraViewSpec, fieldVisible, iconField, listSetting, numberControl } from './plugin_lists.js';
+import { actionField, cameraViewSpec, entityDomains, fieldVisible, iconField, listSetting, numberControl } from './plugin_lists.js';
 import { choiceControl, refreshPluginSetup, setupButtonRow } from './plugin_setup.js';
 import { copyBox, hintRow, introRow, messageBox, modalShell, showToast, swatch } from './widgets.js';
 import { SUBPAGE_ICONS, subpageIcon } from './icons.js';
@@ -16,6 +16,10 @@ import { marked } from './vendor-marked.js';
 import DOMPurify from './vendor-purify.js';
 
 const introText = 'Plugins add additional community developed features to Kiosk Satellite.';
+// Shown on the review of a plugin that declares device.owner. Mirrors pluginDeviceOwnerNotice in plugin_settings.dart.
+// A plugin without an entry class has no code to trust.
+const noCodeNotice = 'This plugin has no code and runs nothing on its own. It only adds files to Kiosk Satellite, such as dashboard skins and cards.';
+const deviceOwnerNotice = "This plugin can change Android settings through Kiosk Satellite's device owner access.";
 const trustNotice = 'Plugins run code inside Kiosk Satellite and can access app data and granted Android permissions. A faulty or malicious plugin can expose private information or stop the app from working. Only install plugins from authors you trust.';
 let busy = false;
 const maxZipBytes = 4 * 1024 * 1024;
@@ -142,6 +146,8 @@ const REVIEW_ICONS = {
   listed: 'M9 12l2 2 4-4M12 3l2.4 1.8 3 .2.9 2.9 2.2 2-1 2.9 1 2.9-2.2 2-.9 2.9-3 .2L12 21l-2.4-1.8-3-.2-.9-2.9-2.2-2 1-2.9-1-2.9 2.2-2 .9-2.9 3-.2z',
   warn: 'M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z',
   error: 'M12 8v4M12 16h.01M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z',
+  owner: 'M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6zM9.5 12l1.8 1.8 3.5-3.6',
+  files: 'M3 7l9-4 9 4-9 4zM3 7v10l9 4 9-4V7M12 11v10',
 };
 
 function reviewChip(icon, text, { tone, title } = {}) {
@@ -214,7 +220,9 @@ function confirmPreview(preview) {
       footer.append(compatibilityNotice);
       document.addEventListener('ks-settings-cached', renderError);
     }
-    footer.append(reviewNotice('warn', pluginText(trustNotice), 'warn'));
+    if (plugin.capabilities?.includes('device.owner')) footer.append(reviewNotice('owner', pluginText(deviceOwnerNotice), 'warn device-owner'));
+    if (preview.dataOnly === true) footer.append(reviewNotice('files', pluginText(noCodeNotice), 'info no-code'));
+    else footer.append(reviewNotice('warn', pluginText(trustNotice), 'warn'));
     modal.card.insertBefore(footer, modal.foot);
     footer.append(modal.foot);
 
@@ -561,13 +569,74 @@ function info(title, description = '') {
   return node;
 }
 
+const formatBytes = (bytes) => bytes < 1024 ? `${bytes} B`
+  : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB`
+  : bytes < 1073741824 ? `${(bytes / 1048576).toFixed(1)} MB`
+  : `${(bytes / 1073741824).toFixed(2)} GB`;
+
+// The last storage each plugin reported, so a page drawn again shows it
+// before the next read.
+const storageShown = new Map();
+
+// The files a plugin keeps in its own storage with a button to clear
+// them, the device's PluginStorageCard. Hidden while the plugin keeps
+// none. read() runs while the page is open.
+function storageSection(plugin) {
+  const row = element('div', undefined, 'row');
+  row.dataset.searchId = `plugin:${plugin.id}:storage`;
+  const text = info(pluginText('Plugin files'), ' ');
+  const usage = text.querySelector('.desc');
+  const button = element('button', pluginText('Clear'), 'btn-ghost'); button.type = 'button';
+  row.append(text, button);
+  const card = element('div', undefined, 'card'); card.append(row);
+  const nodes = [heading(pluginText('Storage')), card,
+    element('div', pluginText('Files the plugin downloaded or saved on this kiosk. Uninstalling the plugin deletes them.'), 'group-note')];
+  for (const node of nodes) node.hidden = true;
+  let busy = false;
+  let files = 0;
+  // A read that started before a clear must not show the files again.
+  let revision = 0;
+  const show = (storage) => {
+    storageShown.set(plugin.id, storage);
+    files = storage.files || 0;
+    for (const node of nodes) node.hidden = !files;
+    usage.textContent = formatBytes(storage.bytes || 0);
+    button.disabled = busy;
+  };
+  const read = async () => {
+    if (busy) return;
+    const current = revision;
+    try {
+      const storage = await pluginCommand('getPluginStorage', { id: plugin.id });
+      if (!busy && current === revision) show(storage);
+    } catch (_) {
+      if (!busy && current === revision) usage.textContent = pluginText('Could not read storage.');
+    }
+  };
+  button.onclick = async () => {
+    const clear = pluginText('Clear');
+    if (await messageBox({ title: pluginText('Clear plugin files?'),
+      message: pluginText("This deletes the plugin's files. A running plugin restarts without them."),
+      buttons: [pluginText('Cancel'), clear] }) !== clear) return;
+    revision++;
+    busy = true;
+    button.disabled = true;
+    button.textContent = pluginText('Clearing...');
+    try { show(await pluginCommand('clearPluginStorage', { id: plugin.id })); }
+    catch (_) { showToast({ title: pluginText('Plugin files'), message: pluginText('Could not clear the files.'), kind: 'error' }); }
+    finally { busy = false; button.textContent = pluginText('Clear'); button.disabled = false; }
+  };
+  if (storageShown.has(plugin.id)) show(storageShown.get(plugin.id));
+  return { nodes, read };
+}
+
 function actionOptionsDialog(plugin, action, options) {
   return new Promise((resolve) => {
     const shell = modalShell({ title: action.title, onDismiss: () => { shell.close(); resolve(null); } });
     shell.body.append(hintRow(pluginText('To assign a gesture, open Gestures and choose Run a plugin action.')));
     const selected = { drawer: options.drawer === true, homeAssistant: options.homeAssistant === true };
     for (const [key, title, description] of [
-      ['drawer', pluginText('Show in kiosk drawer'), pluginText('Also available while locked if the kiosk drawer is allowed.')],
+      ['drawer', pluginText('Show in Quick Controls'), pluginText('Also available while locked if Quick Controls is allowed.')],
       ['homeAssistant', pluginText('Expose to Home Assistant'), pluginText('Adds a button to the kiosk ESPHome device. Requires ESPHome and native entities.')],
     ]) {
       const row = element('div', undefined, 'row'); row.append(info(title, description));
@@ -638,9 +707,7 @@ function settingRow(plugin, setting, value, save) {
     // declares one and listing hidden entities when it asks; Clear
     // empties the setting.
     let current = value ?? setting.default ?? '';
-    const domains = Array.isArray(setting.domain) ? setting.domain.map(String)
-      : (setting.domain ? [String(setting.domain)] : []);
-    const spec = entitySpec({ domains, includeHidden: setting.includeHidden === true });
+    const spec = entitySpec({ domains: entityDomains(setting), includeHidden: setting.includeHidden === true });
     const field = pickField({
       spec, value: current,
       onClick: async () => {
@@ -1095,7 +1162,7 @@ function render(root, state) {
         const row = element('div', undefined, 'row'); row.append(info(action.title));
         row.dataset.searchId = `plugin:${plugin.id}:action:${action.id}`;
         const options = plugin.actionOptions?.[action.id] || {};
-        row.replaceChildren(info(action.title, [pluginText('Gestures'), options.drawer && pluginText('Kiosk drawer'), options.homeAssistant && pluginText('Home Assistant')].filter(Boolean).join(' · ')));
+        row.replaceChildren(info(action.title, [pluginText('Gestures'), options.drawer && pluginText('Quick Controls'), options.homeAssistant && pluginText('Home Assistant')].filter(Boolean).join(' · ')));
         const button = iconButton(t("pluginConfigureName", {name: action.title}), 'm9 5 7 7-7 7');
         button.onclick = () => run(async () => {
           const selected = await actionOptionsDialog(plugin, action, options);
@@ -1105,6 +1172,8 @@ function render(root, state) {
       }
       page.append(heading(pluginText('Actions')), actions);
     }
+    page.pluginStorage = storageSection(plugin);
+    page.append(...page.pluginStorage.nodes);
     root.append(page);
   }
   if (currentPath.split('/')[0] === 'plugins') {
@@ -1194,9 +1263,18 @@ function checkInPluginPage() {
   if (shownPluginPage && shownPluginPage !== shown) {
     cmd('setPluginPageOpen', { id: shownPluginPage, viewer: pageViewer, open: false }).catch(() => {});
   }
+  const opened = shown && shown !== shownPluginPage;
   shownPluginPage = shown;
-  if (shown) cmd('setPluginPageOpen', { id: shown, viewer: pageViewer }, { timeoutMs: 5000 }).catch(() => {});
+  if (!shown) return;
+  cmd('setPluginPageOpen', { id: shown, viewer: pageViewer }, { timeoutMs: 5000 }).catch(() => {});
+  // A plugin can be downloading while its page is open.
+  const now = Date.now();
+  if (opened || now - storageReadAt >= 5000) {
+    storageReadAt = now;
+    document.querySelector(`#tab-plugins > .subpage[data-subpage="${CSS.escape(shown)}"]`)?.pluginStorage?.read();
+  }
 }
+let storageReadAt = 0;
 setInterval(checkInPluginPage, 2000);
 document.addEventListener('ks-route', checkInPluginPage);
 document.addEventListener('visibilitychange', checkInPluginPage);

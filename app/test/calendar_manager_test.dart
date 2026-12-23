@@ -6,6 +6,8 @@ import 'package:kiosk_satellite/core/event_bus.dart';
 import 'package:kiosk_satellite/core/logging.dart';
 import 'package:kiosk_satellite/managers/calendar/calendar_edits.dart';
 import 'package:kiosk_satellite/managers/calendar/calendar_manager.dart';
+import 'package:kiosk_satellite/managers/calendar/calendar_model.dart';
+import 'package:kiosk_satellite/managers/calendar/calendar_requests.dart';
 import 'package:kiosk_satellite/managers/settings/definitions.dart' as defs;
 import 'package:kiosk_satellite/managers/settings/settings_manager.dart';
 import 'package:kiosk_satellite/managers/voice/ha_socket.dart';
@@ -26,6 +28,13 @@ class _FakeSocket extends HaSocket {
   /// Each calendar's supported_features, as its state carries them.
   final features = <String, int>{};
   int ended = 0;
+
+  /// The forecast types asked for, in order, the entries each one sends
+  /// and whether the weather entity has no daily forecast.
+  final forecastTypes = <String>[];
+  final forecasts = <String, List<Map<String, Object?>>>{};
+  bool noDaily = false;
+  bool noTwiceDaily = false;
 
   @override
   bool get connected => true;
@@ -55,6 +64,21 @@ class _FakeSocket extends HaSocket {
               },
           },
         }),
+      );
+      return () async {};
+    }
+    if (command['type'] == 'weather/subscribe_forecast') {
+      final type = '${command['forecast_type']}';
+      forecastTypes.add(type);
+      if ((noDaily && type == 'daily') ||
+          (noTwiceDaily && type == 'twice_daily')) {
+        throw HaError(
+          'The weather entity does not support forecast type: $type',
+          code: 'forecast_not_supported',
+        );
+      }
+      Future.microtask(
+        () => onEvent({'type': type, 'forecast': forecasts[type] ?? const []}),
       );
       return () async {};
     }
@@ -164,6 +188,50 @@ void main() {
     calendar.unwatch(holder);
   });
 
+  test('a calendar marked Read only takes nothing from this kiosk', () async {
+    await build();
+    await calendar.saveCalendars([
+      for (final c in calendar.calendars.value)
+        c.entity == 'calendar.leo' ? c.copyWith(readOnly: true) : c,
+    ]);
+    await settle();
+    expect(calendar.source('calendar.leo')!.readOnly, isTrue);
+    for (final feature in [calendarCreates, calendarUpdates, calendarDeletes]) {
+      expect(calendar.calendarAllows('calendar.leo', feature), isFalse);
+      expect(calendar.calendarAllows('calendar.sam', feature), isTrue);
+    }
+    // Its integration still takes them: the switch is this kiosk's.
+    expect(calendar.integrationAllows('calendar.leo', calendarCreates), isTrue);
+    final draft = CalendarDraft(
+      summary: 'Dentist',
+      start: DateTime(2026, 10, 22, 16),
+      end: DateTime(2026, 10, 22, 17),
+      allDay: false,
+    );
+    final event = CalendarEvent(
+      summary: 'Dentist',
+      start: draft.start,
+      end: draft.end,
+      allDay: false,
+      calendars: const ['calendar.leo'],
+      uid: 'a',
+    );
+    // The backstop under the screen and voice: nothing is sent.
+    await expectLater(
+      calendar.createEvent('calendar.leo', draft),
+      throwsStateError,
+    );
+    await expectLater(
+      calendar.updateEvent('calendar.leo', event, draft),
+      throwsStateError,
+    );
+    await expectLater(
+      calendar.deleteEvent('calendar.leo', event, 'this'),
+      throwsStateError,
+    );
+    expect(socket.requests, isEmpty);
+  });
+
   test('each calendar that is on gets a subscription for the span', () async {
     await build();
     socket.events['calendar.leo'] = [soccer];
@@ -200,6 +268,85 @@ void main() {
     await settle();
     expect(socket.ended, 2);
     expect(calendar.snapshot.value.link, CalendarLink.idle);
+  });
+
+  test('the weather comes from the daily forecast', () async {
+    await build();
+    await settings.set(defs.calendarWeatherEntity, 'weather.home');
+    socket.forecasts['daily'] = [
+      {
+        'datetime': '2026-10-19T00:00:00+00:00',
+        'condition': 'sunny',
+        'temperature': 68,
+        'templow': 54,
+      },
+    ];
+    final holder = Object();
+    calendar.watch(holder, DateTime(2026, 10, 18), DateTime(2026, 10, 25));
+    await settle();
+    expect(socket.forecastTypes, ['daily']);
+    final day = calendar.forecast.value[DateTime(2026, 10, 19)]!;
+    expect(day.high, 68);
+    expect(day.low, 54);
+    calendar.unwatch(holder);
+  });
+
+  test('an entity with no daily forecast gives its twice daily one', () async {
+    await build();
+    await settings.set(defs.calendarWeatherEntity, 'weather.knyc');
+    socket.noDaily = true;
+    String at(int hour) =>
+        DateTime(2026, 10, 19, hour).toUtc().toIso8601String();
+    socket.forecasts['twice_daily'] = [
+      {
+        'datetime': at(6),
+        'is_daytime': true,
+        'condition': 'sunny',
+        'temperature': 68,
+      },
+      {
+        'datetime': at(18),
+        'is_daytime': false,
+        'condition': 'clear-night',
+        'temperature': 54,
+      },
+    ];
+    final holder = Object();
+    calendar.watch(holder, DateTime(2026, 10, 18), DateTime(2026, 10, 25));
+    await settle();
+    expect(socket.forecastTypes, ['daily', 'twice_daily']);
+    final day = calendar.forecast.value[DateTime(2026, 10, 19)]!;
+    expect(day.condition, 'sunny');
+    expect(day.high, 68);
+    expect(day.low, 54);
+    expect(calendar.forecast.value, hasLength(1));
+    calendar.unwatch(holder);
+  });
+
+  test('an entity with only an hourly forecast gives it as days', () async {
+    await build();
+    await settings.set(defs.calendarWeatherEntity, 'weather.openweathermap');
+    socket
+      ..noDaily = true
+      ..noTwiceDaily = true;
+    String at(int hour) =>
+        DateTime(2026, 10, 19, hour).toUtc().toIso8601String();
+    socket.forecasts['hourly'] = [
+      {'datetime': at(9), 'condition': 'sunny', 'temperature': 61},
+      {'datetime': at(12), 'condition': 'sunny', 'temperature': 68},
+      {'datetime': at(15), 'condition': 'rainy', 'temperature': 66},
+      {'datetime': at(21), 'condition': 'clear-night', 'temperature': 54},
+    ];
+    final holder = Object();
+    calendar.watch(holder, DateTime(2026, 10, 18), DateTime(2026, 10, 25));
+    await settle();
+    expect(socket.forecastTypes, ['daily', 'twice_daily', 'hourly']);
+    final day = calendar.forecast.value[DateTime(2026, 10, 19)]!;
+    expect(day.condition, 'sunny');
+    expect(day.high, 68);
+    expect(day.low, 54);
+    expect(calendar.forecast.value, hasLength(1));
+    calendar.unwatch(holder);
   });
 
   test('a span inside the subscribed one needs no new subscription', () async {

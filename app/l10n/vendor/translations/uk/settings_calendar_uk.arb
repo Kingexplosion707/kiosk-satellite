@@ -6,6 +6,10 @@
   "settingCalendarWeekStartAppLanguageDescription": "Відповідає мові застосунку, якщо не вибрано інше.",
   "settingCalendarWeatherEntityTitle": "Погода",
   "settingCalendarWeatherEntityDescription": "Додає прогноз до кожного дня.",
+  "settingCalendarShowTodoTitle": "Показувати списки справ",
+  "settingCalendarShowTodoDescription": "Додає списки справ до календаря.",
+  "settingCalendarTodoListsTitle": "Списки",
+  "settingCalendarTodoListsDescription": "Списки справ, які показує календар.",
   "settingCalendarAllowEditTitle": "Дозволити додавати й редагувати події",
   "settingCalendarAllowEditDescription": "Додає до календаря кнопки Нова подія та Редагувати.",
   "settingCalendarAllowDeleteTitle": "Дозволити видаляти події",
@@ -23,5 +27,7 @@
   "calendarIdle2Minutes": "2 хвилини",
   "settingsMenuCalendar": "Календар",
   "settingsMenuCalendarSummary": "Сімейні календарі з Home Assistant",
-  "fleetTheCalendarsHiddenWithTheirChips": "календарі, приховані своїми позначками"
+  "fleetTheCalendarsHiddenWithTheirChips": "календарі, приховані своїми позначками",
+  "settingCalendarFaceFocusTitle": "Виділяти того, хто в кіоску",
+  "settingCalendarFaceFocusDescription": "Обводить значок людини в кіоску, ставить її колонку першою в поданні День і вибирає її календар для нових подій."
 }

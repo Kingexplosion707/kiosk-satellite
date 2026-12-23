@@ -28,7 +28,7 @@ export async function updateNoCameraNotice() {
   if (!anchor) return;
   const input = anchor.querySelector('.switch input');
   if (input) { input.checked = false; input.disabled = true; }
-  for (const key of ['camera.device', 'camera.snapshot_resolution',
+  for (const key of ['camera.device', 'camera.rotation', 'camera.snapshot_resolution',
     'camera.disable_detection_snapshots', 'camera.snapshots',
     'camera.snapshot_interval', 'motion.sensor',
     'motion.sensor_off_delay', 'motion.fps', 'motion.sensitivity',
@@ -116,6 +116,36 @@ export async function updateCameraGrantNotice() {
   });
   row.appendChild(btn);
   anchor.insertAdjacentElement('afterend', row);
+}
+
+export async function updateCameraAnalysisNotice() {
+  const tab = document.getElementById('tab-camera');
+  if (!tab) return;
+  tab.querySelector('.camera-analysis-notice')?.remove();
+  if (state.cameraPresent === false) return;
+  const anchor = tab.querySelector('[data-key="camera.enabled"]');
+  if (!anchor) return;
+  const refresh = async () => {
+    tab.querySelector('.camera-analysis-notice')?.remove();
+    const cameraEnabled = (state.settings || [])
+      .find((s) => s.key === 'camera.enabled');
+    if (!cameraEnabled || cameraEnabled.value !== true) return;
+    let failed = false;
+    try {
+      const res = await (await api('/api/commands/getCameraAnalysisStatus', {
+        method: 'POST', body: '{}' })).json();
+      failed = !!(res.data || {}).failed;
+    } catch (_) { return; }
+    if (!failed || !anchor.isConnected) return;
+    const row = hintRow(
+      cameraText('No frames received from the selected camera. Motion, face and hand detection are paused.'),
+      { warn: true, className: 'camera-analysis-notice' },
+    );
+    const after = tab.querySelector('.camera-grant-notice') || anchor;
+    after.insertAdjacentElement('afterend', row);
+  };
+  await refresh();
+  watchUpdates(['camera-analysis'], refresh, { owner: anchor });
 }
 
 /* Latest snapshot preview (remote admin only): the newest frame the device
@@ -431,6 +461,16 @@ export async function updateAdaptiveBrightnessRows({ reprobe = false } = {}) {
   }
 }
 
+/* Whether adaptive brightness follows a Home Assistant entity, which
+   then stands in for the device sensor everywhere (issue #1636). Mirrors
+   followsLightEntity in adaptive_light_manager.dart. */
+function followsLightEntity() {
+  const byKey = Object.fromEntries((state.settings || []).map((s) => [s.key, s]));
+  return byKey['screen.adaptive_brightness']?.value === true
+    && byKey['screen.adaptive_use_entity']?.value === true
+    && String(byKey['screen.adaptive_light_entity']?.value ?? '').trim() !== '';
+}
+
 /* The sensor is asked about once per page load; the adaptive brightness
    rows and the Clock screensaver's Night mode share the answer, and a
    shared in-flight promise keeps the two from asking twice at once. */
@@ -454,12 +494,14 @@ function probeLightSensor() {
 
 /* Night mode on the Clock screensaver page (issue #391), mirroring the
    device: on a device without an ambient light sensor the switch renders
-   off and disabled with the reason. With one, the generic rows already
-   say everything. Idempotent, like the adaptive rows above. */
+   off and disabled with the reason, unless adaptive brightness follows a
+   Home Assistant entity, which Night mode then reads too (issue #1636).
+   Otherwise the generic rows already say everything. Idempotent, like the
+   adaptive rows above. */
 export async function updateClockNightRows() {
   await probeLightSensor();
   for (const stale of document.querySelectorAll('.clock-night-note')) stale.remove();
-  if (state.lightSensor !== false) return;
+  if (state.lightSensor !== false || followsLightEntity()) return;
   const row = document.querySelector('[data-key="screensaver.clock_night"]');
   if (!row) return;
   const input = row.querySelector('.switch input');

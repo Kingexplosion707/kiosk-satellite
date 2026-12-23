@@ -25,8 +25,11 @@ A core rule applies to all media sources: both the floating player card and the 
 | Player source | This device | Selects what the floating player and Now Playing view display and control: a player on this device, or an external player from Home Assistant, Music Assistant, or a Sonos household. Selecting an external source takes the local Sendspin player offline, unless the source is a Music Assistant group with this device in it. |
 | Player | Sendspin Player | With "This device" as the source: **Sendspin Player**, the native Sendspin player, **AirPlay**, an iPhone, iPad or Mac playing to the device (see [AirPlay](#airplay)), **Local Media Session**, whichever other app plays on the device (see [Local Media Session](#local-media-session)), or a player a plugin offers (see [Plugin players](#plugin-players)). For external sources, this dropdown populates with players available from that specific provider. |
 | Duck volume during voice interactions | 10% | Lowers the selected player to this percentage of its current volume during voice interactions and intercom calls, then restores its previous volume. Applies to every source with volume control. Capped at 10% so the microphone still hears you over the music. |
-| Volume buttons control the player | Off | Routes the device's hardware volume buttons to the followed player, either only while the Now Playing view is on screen or whenever the player is playing. With "This device" as the source and the Sendspin player picked, the buttons control the Music Assistant group while this device plays in one and **Adjust the group volume** is on, so each room keeps its balance. Playing alone, the buttons keep changing the device's own volume. Not shown for the Local Media Session or the AirPlay receiver. The mute button mutes the player or the group. While the Now Playing view is up, a press shows its volume slider for a moment. Lockdown and "Disable volume buttons" under Kiosk still leave the buttons dead. |
+| Adjust the group volume | On | While the followed Music Assistant player plays in a group, the Now Playing volume slider and mute button control the whole group, the way Music Assistant's own group slider does. So do the volume buttons with **Volume buttons control the player** on. Each speaker keeps its balance with the others, and the slider shows the group's level, which is the loudest speaker's. It applies whether the followed speaker leads the group or was joined to another speaker. Off, they control only the followed speaker. Each speaker keeps its own slider in the chip's group menu. Shown only with Music Assistant as the source. |
+| Volume buttons control the player | Off | Routes the device's hardware volume buttons to the followed player, either only while the Now Playing view is on screen or whenever the player is playing. With "This device" as the source and the Sendspin player picked, the buttons control the Music Assistant group while this device plays in one and **Adjust the group volume** is on, so each room keeps its balance. Playing alone, the buttons keep changing the device's own volume. For a followed Music Assistant player in a group, the buttons control the group while its own **Adjust the group volume** is on. Not shown for the Local Media Session or the AirPlay receiver. The mute button mutes the player or the group. While the Now Playing view is up, a press shows its volume slider for a moment. Lockdown and "Disable volume buttons" under Kiosk still leave the buttons dead. |
 | Volume button step | 5% | How far one press of a volume button moves the followed player, from 1% to 10%. Shown only while the buttons are routed to the player. A sensitive amplifier or a bedroom at night wants a smaller step. |
+| Show TV and line-in | Off | Shows the floating player and Now Playing while the followed speaker plays its TV (HDMI ARC or optical), line-in or phono input, named as such with the volume control. Off, the speaker reads as idle while one plays, so a soundbar under a television leaves the screensaver in place. It applies to a Sonos followed directly, to a Music Assistant player such as a Sonos soundbar or a WiiM streamer and to a Sonos followed through Home Assistant. Music Assistant's own streams to the same speaker always show. Shown only with an external source. |
+| Show Bluetooth | On | Shows the floating player and Now Playing while the followed speaker plays its Bluetooth input. Off, the speaker reads as idle while it does. Turn it off if the kiosk is paired over Bluetooth with the speaker it follows. Every sound the kiosk plays, a tap sound included, otherwise starts the speaker's Bluetooth input and brings up the player. Shown only with an external source. |
 | Album art cache | Automatic | Shows the disk space used by queue thumbnails and offers a Clear button. Covers are resized to at most 256 pixels and stored across app restarts, with a 100 MB limit. Older entries are evicted automatically. Clearing also removes thumbnails from memory. |
 | Expose ESPHome entities | Off | Adds **Media play**, **Media pause**, **Media next** and **Media previous** buttons and **Media state**, **Media title**, **Media artist** and **Media source** sensors to the kiosk's [ESPHome](esphome.md#controls) device. They act on whichever player the page follows: the Sendspin player, an external player or the Local Media Session. Turning it on or off re-registers the device. |
 
@@ -42,8 +45,10 @@ Configures the kiosk as a synchronized Music Assistant audio player. These setti
 | Audio sync offset | 0 ms | Adjusts audio timing in milliseconds. Use negative values if local output lags behind other speakers in a group (e.g., when outputting to Bluetooth). Applies live. |
 | Adjust the group volume | on | While this device plays in a Music Assistant group, the Now Playing volume slider and mute button control the whole group, the way Music Assistant's own group slider does. So do the volume buttons with **Volume buttons control the player** on. Each room keeps its balance with the others. Off, they control only this device. Needs the Music Assistant page's server address and token. |
 | Control the device volume | off | Music Assistant sets the device's own volume, the one the hardware volume buttons change, instead of the media volume. The two then stay in step, and a button press shows up in Music Assistant. The media volume stays where you set it, so set it to 100% for the full range. The device volume also sets how loud the assistant, alarms and the intercom play, so turning music down in Music Assistant turns them down too. The Now Playing slider and mute button change the device volume as well. Mute from Music Assistant still mutes only the music. |
+| Pairing token | auto-generated | Read-only `SP:` token for pairing this player with a Sendspin server. Tap the box to copy it and paste it into **Reconfigure Player** in Music Assistant. |
+| Require pairing | off | Admits playback only from paired Sendspin servers. Pair the player in Music Assistant before turning this on. Stays per device in Fleet Management and applies live. |
 
-Music Assistant includes native Sendspin support enabled by default, and players register automatically upon connection without requiring server side setup.
+Music Assistant includes native Sendspin support enabled by default, and players register automatically upon connection without requiring server side setup. Full configuration backups include the player's cryptographic identity and pairing records, so importing a backup with **Adopt device identity** enabled restores the same player and pairing in Music Assistant. Importing as a clone leaves them out so the second device generates its own player identity.
 
 ### Audio synchronization
 
@@ -67,18 +72,24 @@ Shown while **AirPlay** is the picked player. See [AirPlay](#airplay).
 
 ### Music Assistant
 
-The Sendspin protocol transmits audio data along with basic track name, artist, and album metadata. Extended information—including synchronized lyrics, queue management, player lists, and kiosk menu shortcuts—is fetched separately from Music Assistant's REST API.
+Audio and basic track, artist and album metadata arrive over Sendspin. The Music Library, synchronized lyrics, queue management, speaker groups, audio quality details and the Quick Controls shortcut use Music Assistant's WebSocket API.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
 | Server address | empty | The web interface address of the Music Assistant server (typically HTTPS on port 8095). Self-signed SSL certificates are accepted. |
-| Auth token | empty | A long-lived access token generated in Music Assistant under **Settings > Users**. Read-only permissions suffice for lyrics, while menu shortcuts browse using the privileges of the token owner. |
+| Auth token | empty | A long-lived access token generated in Music Assistant under **Settings > Users**. Use a token from an **Admin** user. |
 | Validate connection | button | Authenticates against the server API to verify credentials and port settings. |
-| Show TV and line-in | off | The floating player and Now Playing while a followed Music Assistant player, such as a Sonos soundbar or a WiiM streamer, plays its TV (HDMI ARC or optical), line-in or phono input, named as such with stop and volume. Off, the room reads as idle while one plays, so a soundbar under a television leaves the screensaver in place. Music Assistant's own streams to the same speaker always show. |
-| Show in the kiosk menu | on | Opens [Device > User Interface > Drawer menu items](drawer-menu.md), where the Music Assistant entry is turned on or off. |
-| Open directly to Now Playing | off | Opens Music Assistant's full-screen player from the drawer shortcut or the Open Music Assistant gesture. |
+| Show in Quick Controls | on | Opens [Quick Controls items](drawer-menu.md), where the Music Assistant entry is turned on or off. |
+| Open directly to Now Playing | off | Opens Music Assistant's full-screen player from the Quick Controls shortcut or the Open Music Assistant gesture. | |
 | Close after inactivity | 0s | Inactivity timer (in seconds) before the opened Music Assistant web overlay automatically closes and returns to the dashboard. Setting this to `0s` keeps the view open until closed manually. |
 | Hide the close button | off | Removes the floating close button from the Music Assistant web overlay, avoiding visual overlap with the page's native controls. The physical back button and inactivity timer still close the view. |
+
+Use a token from an **Admin** account in Music Assistant. Lower roles and restricted accounts come with tradeoffs:
+
+- **Guest role:** Guest tokens are read-only. Lyrics and queue display still work, but starting playback from the Music Library, controlling remote Music Assistant players, editing or clearing the queue, grouping speakers, moving music between speakers and toggling favorites all fail.
+- **Player filters on User or custom roles:** Player filters do not apply to Admin tokens. If you use a non-admin account with allowed players configured, any speaker left out of that filter disappears from the Music Library speaker picker, the Media Player picker, Speaker Groups and Move targets. If the kiosk's own Sendspin player (or the group it plays in) is left out of the filter, Music Library playback on this device fails with `no_speaker` and queue, lyrics and audio quality details from Music Assistant are unavailable on Now Playing. Replacing or merging a player in Music Assistant also creates a new player ID that stays blocked until you add it to the user's allowed players.
+- **Personal music providers and Discover layout:** Non-admin accounts only include shared music providers and providers granted to that account. Personal providers and private playlists owned by another user stay hidden in the Music Library, Search and Browse. Discover also shows that account's row layout instead of your main account's.
+- **Music Assistant web shortcut:** Opening **Music Assistant** from Quick Controls signs in with the active user's personal Music Assistant token (under [Users & Roles](users.md)) or this main token when none is set, so provider settings, player configuration and Sendspin pairings are unavailable with a non-admin token.
 
 ### Sonos
 
@@ -87,7 +98,6 @@ Configures direct integration with local Sonos hardware.
 | Setting | Default | Notes |
 | --- | --- | --- |
 | Adjust the group volume | on | Controls whether the Now Playing volume slider adjusts the entire Sonos group volume or only the local room volume. |
-| Show TV and line-in | off | The floating player and Now Playing while the followed room plays its TV (HDMI ARC or optical) or line-in input, named as such with the volume control. Off, the room reads as idle while one plays, so a soundbar under a television leaves the screensaver in place. |
 | Speakers | list | Displays discovered Sonos rooms, each with its address and its id (the serial an automation can follow the room by), and a **Forget** option to clear household pairings. **Search** discovers speakers on the local subnet via SSDP. **Add by address** allows manually targeting a speaker IP on a different VLAN. |
 
 ### Floating Player
@@ -98,7 +108,7 @@ Configures direct integration with local Sonos hardware.
 | Player size | Compact | **Compact** provides a display-only card; **Large** adds touch-friendly previous, play/pause, and next transport controls. |
 | Hide the paused player after | 3 min | Timeout duration before a paused card and Now Playing view automatically hide from the screen. |
 | Keep playing when dismissed | off | When disabled, swiping the floating card away stops audio playback. When enabled, swiping hides the card while audio continues playing in the background. |
-| Show in the kiosk menu | off | Opens [Device > User Interface > Drawer menu items](drawer-menu.md), where the Floating Player entry shows or hides the floating card. The entry stays hidden if nothing is playing or queued. |
+| Show in Quick Controls | off | Opens [Quick Controls items](drawer-menu.md), where the Floating Player entry shows or hides the floating card. The entry stays hidden if nothing is playing or queued. |
 
 ### Now Playing
 
@@ -116,7 +126,7 @@ Configures direct integration with local Sonos hardware.
 | Dismiss "Now Playing" on motion | off | When disabled, motion events will not dismiss the standalone music display. Ignored while Now Playing is shown alongside a screensaver. Shared layouts follow the screensaver's detection settings. |
 | After dismissing | Default | The dashboard view to show after Now Playing is dismissed. **Default** follows **Return to home dashboard view**. **Last view** goes back to the view the kiosk showed when the screensaver started. **Chosen view** opens the view picked in **Dashboard view**. |
 | Dashboard view | none | Shown with **Chosen view**. The view to open after Now Playing is dismissed, picked from your Home Assistant dashboards. |
-| Show in the kiosk menu | off | Opens [Device > User Interface > Drawer menu items](drawer-menu.md), where the Now Playing entry opens the full screen view. It stays hidden if no media is playing or queued. |
+| Show in Quick Controls | off | Opens [Quick Controls items](drawer-menu.md), where the Now Playing entry opens the full screen view. It stays hidden if no media is playing or queued. |
 | Show album art in the queue | on | A cover on every row of the queue panel, the server's or the speaker's own thumbnail, fetched as the rows come into view. Off, the rows tighten back up. |
 | Show speaker selection pill | on | Floats in the top left corner without reserving space. Appears for 5 seconds after a touch or navigation key press, then fades out. Names the player and opens the speaker group menu. Off, the view shows neither. |
 | Filter the speaker selection pill | all speakers | Shown with the pill on and a source that has a group menu. Pick the speakers the menu offers to join the group. Speakers already in the group always show so they can be taken out. Leave it empty to offer every speaker. See [Speaker groups](#speaker-groups). |
@@ -126,10 +136,12 @@ Configures direct integration with local Sonos hardware.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| "Now Playing" instead of the screensaver | off | Enables the full screen media view as an idle screensaver replacement during active playback. |
+| Show Now Playing on the screensaver | off | Shows Now Playing on the screensaver while media plays, full screen or alongside it when Show alongside screensaver is on. Off, Now Playing still opens from the floating player, Quick Controls, Compass, gestures and the Show Now Playing command. |
 | Show alongside screensaver | off | Keeps the screensaver on the left and Now Playing on the right. Portrait screens stack the two views. Small screens keep the full screen player. |
 | Fill the screen | Always | Overrides photo filling while sharing the display with Now Playing. Default follows each screensaver's setting. Off, Smart and Always use the same rules as the photo screensavers. |
 | Override screensaver brightness | off | Uses normal brightness while Now Playing is shown alongside a screensaver, overriding its brightness and any scheduled brightness. |
+| Hide album art | off | Shows only the track details and controls while Now Playing is shown alongside a screensaver. The blurred backdrop stays. |
+| Hide lyrics | off | Removes the lyrics button and the lyrics while Now Playing is shown alongside a screensaver. The full screen view keeps both. |
 
 ### Audio quality
 
@@ -215,17 +227,17 @@ While the plugin is off, stopped or still starting, the pick stays and the playe
 
 ## The Music Assistant Shortcut
 
-When a server address is configured, a **Music Assistant** entry appears in the kiosk drawer menu. Clicking this opens Music Assistant's web interface directly over the dashboard inside an overlay. Users can browse libraries, search, manage queues, and trigger playback without unloading the underlying dashboard or interrupting Voice Satellite background listening.
+When a server address is configured, a **Music Assistant** entry appears in [Quick Controls](drawer-menu.md). Tapping this opens Music Assistant's web interface directly over the dashboard inside an overlay. Users can browse libraries, search, manage queues and trigger playback without unloading the underlying dashboard or interrupting Voice Satellite background listening.
 
 The web interface automatically pre-selects the active player assigned in app settings.
 
-Enable **Open directly to Now Playing** under **Media Player > Music Assistant** to open Music Assistant's full-screen player immediately. The **Open Music Assistant** gesture uses the same preference and works even with Music Assistant unchecked in [Drawer menu items](drawer-menu.md). When no player is assigned, Music Assistant uses its last selected player.
+Enable **Open directly to Now Playing** under **Media Player > Music Assistant** to open Music Assistant's full-screen player immediately. The **Open Music Assistant** gesture uses the same preference and works even with Music Assistant unchecked in [Quick Controls items](drawer-menu.md). When no player is assigned, Music Assistant uses its last selected player.
 
 * **Close after inactivity**: Automatically closes the web overlay after a set period of touch inactivity, returning the display to the dashboard. Scrolling and tapping reset the timer.
 * **Hide the close button**: Removes the overlay's top-right close button to prevent visual interference with Music Assistant's native interface elements.
-* **Automatic Authentication**: The long-lived access token configured in settings is passed to the web interface as it loads, bypassing login screens.
+* **Automatic Authentication**: The active user's personal Music Assistant token (under [Users & Roles](users.md)) or the main token configured in settings is passed to the web interface as it loads, bypassing login screens.
 
-In Kiosk Mode, access to this shortcut is controlled via the **Allowed Actions** menu permissions.
+For non-admin users and locked **Guest** sessions, access to this shortcut is controlled via the **Music Assistant** permission under **Media & Music** on each role in [Users & Roles](users.md).
 
 ## The Floating Player
 
@@ -239,11 +251,11 @@ Card behavior:
 * **Voice Interactions**: The card hides automatically during active voice interactions and reappears when the interaction ends.
 * **Track Transitions**: Retains the previous track artwork briefly during stream buffering to eliminate visual flickering.
 
-In Kiosk Mode, visibility controls for the card follow the **Floating Player** setting under Allowed Actions.
+For non-admin users and locked **Guest** sessions, media controls follow the **Media & Music** permission on each role under [Users & Roles](users.md).
 
 ## Full Screen Now Playing
 
-When enabled, the full screen "Now Playing" view activates during active playback as an idle screensaver replacement. It features blurred, full screen album artwork in the background, sharp centered artwork, and prominent title and artist typography. Track changes cross-fade smoothly.
+With **Show Now Playing on the screensaver** on, Now Playing shows on the screensaver while media plays, taking the full screen by default or sharing it when **Show alongside screensaver** is on. With it off, the regular screensaver runs and Now Playing opens only when you open it. The view features blurred, full screen album artwork in the background, sharp centered artwork and prominent title and artist typography. Track changes cross-fade smoothly.
 
 **Show alongside screensaver**, under **Settings > Media Player > Now Playing > Screensaver**, lets you keep photos, clocks or other screensaver content visible while music plays. In landscape, the screensaver takes about two thirds of the display and Now Playing fills the right panel. In portrait, the screensaver fills the top half and the player fills the bottom half. Screens smaller than 700 logical pixels along the split direction keep the full screen player. The Home Assistant Dashboard and Dim screensavers keep the dashboard visible beside Now Playing and lay its cards out in the space the player leaves. Dim keeps its configured dim level.
 
@@ -253,9 +265,13 @@ When enabled, the full screen "Now Playing" view activates during active playbac
 - **Horizontal** puts the artwork in the left half and track details above the transport controls in the right half. The title, artist and album name appear on separate lines. With the queue and lyrics closed, the details and controls are centered together on the right. Opening either panel moves track details beneath the artwork and places the controls at the bottom right, leaving the space above them for the queue or lyrics.
 - **Album art only** shows just the artwork, centered and as large as the screen allows. Tap the screen or press a key to dim the view and bring up the title, artist and album name, the transport controls and the close button. The controls dock to the bottom of the screen with the details right above them, and everything fades out again 5 seconds after the last touch, like the speaker pill. Opening the queue or lyrics switches to the Vertical layout until the panel closes.
 
+Album covers are shown as squares in every layout. Artwork that is clearly wider or taller than square, such as a still from a TV episode or a movie poster from a player that follows Plex or an Apple TV, keeps its own shape so none of the picture is cropped. Artwork up to 1.3 times wider than tall, or the other way around, still gets the square crop.
+
+A narrow player panel has little room to spare. **Hide album art** in the same group leaves the cover out so the track details and controls get the space. **Hide lyrics** removes the lyrics button and the lyrics from the panel. Both apply only while Now Playing shares the display.
+
 **Fill the screen** in the same group defaults to **Always**, so photos fill the smaller panel. Choose **Default** to follow each photo screensaver's saved fill setting or select **Off** or **Smart** for a shared override. The override applies only while Now Playing shares the display and leaves each screensaver's saved setting unchanged.
 
-Each [scheduled screensaver](screensavers.md#schedule) also has a **Show Now Playing next to the screensaver** override. **Default** follows the global layout setting, **On** requests the shared layout when Now Playing is enabled and **Off** hides Now Playing during those hours. Use **Off** for a nighttime screensaver to keep its brightness and prevent automatic launches when music starts. Playback continues normally.
+Each [scheduled screensaver](screensavers.md#schedule) also has a **Show Now Playing next to the screensaver** override. **Default** follows the global layout setting, **On** requests the shared layout when Now Playing is shown and **Off** hides Now Playing during those hours. Use **Off** for a nighttime screensaver to keep its brightness and prevent automatic launches when music starts. Playback continues normally.
 
 **Text scale** and **Button scale** under **Now Playing > User Interface** adjust text and controls independently in 5% steps, from 50% to 200%. Both default to 100% and update the view immediately in every layout mode and alongside a screensaver. Text scale affects the title, artist, album, lyrics and queue text. Button scale affects playback buttons, the progress bar and its time labels. Shared screensaver layouts start with full-size controls at 100% Button scale. When space is tight, artwork and spacing shrink and controls fit the available panel.
 
@@ -263,20 +279,20 @@ Artwork, track text and controls adapt to the player panel. Narrow panels put pl
 
 When the views share the display, tap the screensaver panel to dismiss them. Slideshow edge taps still change photos when enabled. The player panel has no close button and ignores double-tap dismissal, regardless of that setting. The screensaver's configured motion, face, person and proximity dismissal rules also apply. Shared layouts respect screensaver brightness, including the active schedule's override. Enable **Override screensaver brightness** in **Now Playing > Screensaver** to use normal brightness instead. The toggle is off by default and applies immediately. Dismissing the shared view restores normal brightness.
 
-**After dismissing** in **Now Playing > User Interface** decides which dashboard view you see after Now Playing goes away. With **Return to home dashboard view** on, the kiosk normally goes home as soon as the screensaver starts, so dismissing Now Playing shows the home view. **Last view** returns to the view the kiosk showed when the screensaver started, such as a music view where someone just started a playlist. **Chosen view** always opens one view, which helps when playback starts from another kiosk, the Music Assistant app or a voice command. Both apply whenever the session ends on Now Playing, even if it started as another screensaver. They also apply when Now Playing opened because music started and then closes because the music stopped. A session that ends on a regular screensaver keeps the usual return to the home view.
+**After dismissing** in **Now Playing > User Interface** decides which dashboard view you see after Now Playing goes away. With **Return to home dashboard view** on, the dashboard goes back to the home view once that timeout runs out behind the screensaver, so dismissing Now Playing after that shows the home view. **Last view** returns to the view the kiosk showed when the screensaver started, such as a music view where someone just started a playlist. **Chosen view** always opens one view, which helps when playback starts from another kiosk, the Music Assistant app or a voice command. Both apply whenever the session ends on Now Playing, even if it started as another screensaver. They also apply when Now Playing opened because music started and then closes because the music stopped. A session that ends on a regular screensaver keeps the usual return to the home view.
 
 When **Launch Now Playing when music starts playing** is enabled, the view opens immediately upon track start rather than waiting for the idle timeout. Pausing playback returns the display to the standard screensaver once the pause timeout expires.
 
-Opening Now Playing yourself works like opening any other view. This covers the floating player, the kiosk menu, a [Compass](navigation.md) swipe, a gesture and the Show Now Playing command. The view opens while the dashboard plays media or holds off the screensaver and while Hold Mode is on. Hold Mode then keeps it on screen. A voice turn, a ringing timer or alarm and an intercom call still come first.
+Opening Now Playing yourself works like opening any other view. This covers the floating player, Quick Controls, a [Compass](navigation.md) swipe, a gesture and the Show Now Playing command. The view opens while the dashboard plays media or holds off the screensaver and while Hold Mode is on. Hold Mode then keeps it on screen. A voice turn, a ringing timer or alarm and an intercom call still come first.
 
 As the center view of a [Compass](navigation.md) layout, Now Playing has no close button and a tap, a double tap or a key press does not close it, since the center would only open it again. Motion, face, person and proximity detection do not close it either, so **Dismiss "Now Playing" on motion** has no effect there. Back opens Quick Controls.
 
 ### Media Controls
 
-When **Show media controls** is enabled, transport buttons, a progress bar, and secondary toggles appear over the artwork:
+When **Show media controls** is enabled, transport buttons, a progress bar, and secondary toggles appear over the artwork. A toggle that is on is white and one that is off is dimmed.
 
 * **Transport & Progress**: Displays previous, play/pause, and next buttons alongside elapsed and total track time. On supported players, dragging the progress bar thumb seeks within the track. A radio station shows the buttons alone, since a live stream has no track position.
-* **Left Toggles**: Volume, favorite and shuffle. Toggling volume replaces the progress bar with a volume slider and a mute button. With **Volume buttons control the player** on, the device's hardware volume buttons move the same slider. On Sonos devices, adjusting volume updates the entire group volume when group volume adjustment is enabled. The same goes for this device's own player in a Music Assistant group: with **Adjust the group volume** on, the slider and the mute button control the whole group while it is grouped, and the slider shows the group's level, which is the loudest member's. Ungrouped, they control this device again. The heart marks the playing track as a favorite, filled while it is one: in Music Assistant's library for this device's own player and a followed Music Assistant player, and in the household's My Sonos for a Sonos followed directly, where a station or a track is added the way the Sonos app's own heart adds it. A Home Assistant player shows no heart.
+* **Left Toggles**: Volume, favorite and shuffle. Toggling volume replaces the progress bar with a volume slider and a mute button. With **Volume buttons control the player** on, the device's hardware volume buttons move the same slider. On Sonos devices, adjusting volume updates the entire group volume when group volume adjustment is enabled. The same goes for this device's own player in a Music Assistant group: with **Adjust the group volume** on, the slider and the mute button control the whole group while it is grouped, and the slider shows the group's level, which is the loudest member's. Ungrouped, they control this device again. A followed Music Assistant player that plays in a group has its own **Adjust the group volume** switch on the Media Player page, with the same effect. The heart marks the playing track as a favorite, filled while it is one: in Music Assistant's library for this device's own player and a followed Music Assistant player, and in the household's My Sonos for a Sonos followed directly, where a station or a track is added the way the Sonos app's own heart adds it. A Home Assistant player shows no heart.
 * **Right Toggles**: Repeat, synchronized lyrics and the queue panel. Repeat cycles off, all and one on every source that reports it, lit while on and wearing the numbered glyph on one. Side-by-side or stacked layouts adapt dynamically based on screen orientation. The queue panel displays past tracks, the current track, and upcoming items, each with its cover while **Show album art in the queue** is on, allowing direct track jumping by tapping any row.
 * **Dismissal**: On the standalone Now Playing view with media controls enabled, tapping the background does not dismiss the view; users must tap the top-right close button, use a double tap gesture (if **Double tap to dismiss** is on), or press the physical back button.
 
@@ -286,6 +302,8 @@ The chip in the top left corner names the player the view shows. Where the sourc
 
 For Music Assistant players, every player in the group also gets a volume slider: the leader under the title and each member under its row. Each slider sets that player's own volume, so one room can play louder than the rest. A Sonos followed directly shows no per-room sliders.
 
+**Move music to** sits under the list while the view shows this device's own player or a followed Music Assistant player with something in the queue. It opens the players outside the group. Tap one and the queue continues there from the same point. The kiosk keeps following the player it followed, which has nothing left to play, so the view closes. The arrow at the top goes back to the group. A group changes who plays along, while a move sends the music somewhere else. See [Moving music](music-library.md#moving-music) for why the followed player stays and what a move does to groups.
+
 | Source | Who can join |
 | --- | --- |
 | This device | Other players Music Assistant can sync with it, over the Music Assistant connection, so the Music Assistant page's server address and token are needed. |
@@ -293,7 +311,7 @@ For Music Assistant players, every player in the group also gets a volume slider
 | Sonos, direct | Every other room of the household, over the speakers' own interface. |
 | Home Assistant media player | No menu: grouping stays with the integration behind the entity. |
 
-**Filter the speaker selection pill** limits which players the menu offers, for example to keep bedroom speakers out of a kitchen tablet's menu. The picker lists Music Assistant players and Sonos rooms together, under a heading for each, with **All**, **Music Assistant** and **Sonos** chips to show one source at a time. Without any Sonos speakers set up it is a plain list of Music Assistant players. Each pick counts only for its own source: Music Assistant picks filter the menu for this device and for a followed Music Assistant player, Sonos picks filter it for a Sonos room followed directly. A Sonos speaker that Music Assistant drives appears under both, so pick it under the source the kiosk follows it through. The filter is per kiosk and never synced by Fleet Management.
+**Filter the speaker selection pill** limits which players the menu offers, both to join the group and to move the music to, for example to keep bedroom speakers out of a kitchen tablet's menu. The picker lists Music Assistant players and Sonos rooms together, under a heading for each, with **All**, **Music Assistant** and **Sonos** chips to show one source at a time. Without any Sonos speakers set up it is a plain list of Music Assistant players. Each pick counts only for its own source: Music Assistant picks filter the menu for this device and for a followed Music Assistant player, Sonos picks filter it for a Sonos room followed directly. A Sonos speaker that Music Assistant drives appears under both, so pick it under the source the kiosk follows it through. The filter is per kiosk and never synced by Fleet Management.
 
 ### Lyrics
 
@@ -307,7 +325,7 @@ The **Lyrics timing** setting applies a global offset (defaulting to +0.3 second
 
 The selected media player works with the voice assistant:
 
-* **Audio Ducking**: Music drops to the configured percentage during voice turns, announcements, questions, timers and intercom calls. It returns to its previous volume after the last interaction ends. Local Sendspin and AirPlay playback use audio gain without changing the system volume. Music Assistant, Home Assistant and Sonos use temporary volume commands to the selected player. Changing players restores the previous player before closing its connection.
+* **Audio Ducking**: Music drops to the configured percentage during voice turns, announcements, questions, timers and intercom calls. It returns to its previous volume after the last interaction ends. Local Sendspin and AirPlay playback use audio gain without changing the system volume. Music Assistant, Home Assistant and Sonos use temporary volume commands to the selected player. Changing players restores the previous player before closing its connection. A [companion screen](voice-satellite.md#companion-screens) leaves a speaker to the kiosk it shows when both follow it.
 * **Stop Command**: Saying the wake word followed by "stop" silences active music or alerts.
 * **Screensaver Management**: Active audio playback suppresses standard screensavers. Dashboard view rotation and home return timers continue operating in the background unless Hold Mode is engaged.
 

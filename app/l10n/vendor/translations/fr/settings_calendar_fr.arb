@@ -6,6 +6,10 @@
   "settingCalendarWeekStartAppLanguageDescription": "Suit la langue de l'application, sauf choix contraire.",
   "settingCalendarWeatherEntityTitle": "Météo",
   "settingCalendarWeatherEntityDescription": "Ajoute la prévision à chaque jour.",
+  "settingCalendarShowTodoTitle": "Afficher les listes de tâches",
+  "settingCalendarShowTodoDescription": "Ajoute les listes de tâches au calendrier.",
+  "settingCalendarTodoListsTitle": "Listes",
+  "settingCalendarTodoListsDescription": "Les listes de tâches affichées dans le calendrier.",
   "settingCalendarAllowEditTitle": "Autoriser l’ajout et la modification d’événements",
   "settingCalendarAllowEditDescription": "Ajoute Nouvel événement et Modifier au calendrier.",
   "settingCalendarAllowDeleteTitle": "Autoriser la suppression d’événements",
@@ -23,5 +27,7 @@
   "calendarIdle2Minutes": "2 minutes",
   "settingsMenuCalendar": "Calendrier",
   "settingsMenuCalendarSummary": "Calendriers familiaux de Home Assistant",
-  "fleetTheCalendarsHiddenWithTheirChips": "les calendriers masqués par leurs pastilles"
+  "fleetTheCalendarsHiddenWithTheirChips": "les calendriers masqués par leurs pastilles",
+  "settingCalendarFaceFocusTitle": "Mettre en avant la personne au kiosque",
+  "settingCalendarFaceFocusDescription": "Entoure la puce de la personne au kiosque, place sa colonne en premier dans Jour et choisit son calendrier pour les nouveaux événements."
 }

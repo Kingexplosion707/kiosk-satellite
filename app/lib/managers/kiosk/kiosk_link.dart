@@ -47,7 +47,7 @@ Map<String, Object?>? kioskLinkAction(String url) {
   // ks://intercom/<kiosk id>/video is the only link with a second part
   // (issue #1350). It is its own action type, not a flag on intercom_call,
   // so a gesture mapping or a plugin's action setting can never carry it:
-  // only the dashboard WebView runs it, and only for a tap.
+  // only a dashboard runs it, and only for a tap.
   if (name == 'intercom' && args.length == 2) {
     return args[1]!.toLowerCase() == 'video'
         ? {'type': 'intercom_video_call', 'kioskId': arg}
@@ -71,6 +71,34 @@ Map<String, Object?>? kioskLinkAction(String url) {
       'pluginId': arg,
       'command': args[1],
       if (extra.isNotEmpty) 'args': extra,
+    };
+  }
+  // ks://view/<plugin id>/<view key>[/<arg1>...] opens a plugin's
+  // full-screen view, passing any extra path segments as view args.
+  if (name == 'view') {
+    if (args.length == 1 && arg == 'close') {
+      return const {'type': 'plugin_view', 'mode': 'hide'};
+    }
+    if (args.length < 2) return null;
+    final extra = args.skip(2).cast<String>().toList();
+    if (extra.length > maxPluginLinkArgs ||
+        extra.any((a) => a.length > maxPluginLinkArgLength)) {
+      return null;
+    }
+    return {
+      'type': 'plugin_view',
+      'id': '${arg!}/${args[1]!}',
+      if (extra.isNotEmpty) 'args': extra,
+    };
+  }
+  // ks://dashboard/<path> and ks://dashboard/<path>/<view> open a native
+  // dashboard. Paths are lowercase, so both parts are lowercased.
+  if (name == 'dashboard') {
+    if (args.isEmpty || args.length > 2) return null;
+    return {
+      'type': 'native_dashboard',
+      'path': arg!.toLowerCase(),
+      if (args.length == 2) 'view': args[1]!.toLowerCase(),
     };
   }
   if (args.length > 1) return null;
@@ -124,8 +152,16 @@ Map<String, Object?>? kioskLinkAction(String url) {
         'schedule' => {'type': 'calendar', 'view': arg},
         _ => null,
       };
+    case 'todo':
+      // The view, or one of its lists: today, upcoming or a to-do entity.
+      return arg == null ? const {'type': 'todo'} : {'type': 'todo', 'list': arg};
     case 'music-library':
       return arg == null ? const {'type': 'music_library'} : null;
+    case 'profile':
+    case 'users':
+      return arg == null
+          ? const {'type': 'profile_switcher'}
+          : {'type': 'profile_switcher', 'userId': arg};
     case 'voice':
       // A dashboard's own push to talk and mute buttons (discussion
       // #1179), with no per-kiosk entity ids to write into the view.

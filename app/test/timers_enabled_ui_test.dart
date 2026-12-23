@@ -16,7 +16,6 @@ void main() {
     SharedPreferences.setMockInitialValues({
       'ks.ha.url': 'http://ha.local:8123',
       'ks.ha.token': 'token',
-      'ks.voice.runtime': 'native',
       'ks.voice.enabled': true,
     });
     final container = AppContainer();
@@ -40,15 +39,17 @@ void main() {
   ) async {
     final container = await open(tester);
     expect(find.text('Enable timers'), findsOneWidget);
-    expect(find.text('Share timers'), findsOneWidget);
-    expect(find.text('Timer sound'), findsOneWidget);
+    expect(find.text('Shared timers'), findsOneWidget);
+    // The pages: the picked choice's under Show timers as, and When a
+    // timer ends.
+    final viewPage = find.text(subpageHints['Full screen view']!);
+    expect(viewPage, findsOneWidget);
+    expect(find.text('When a timer ends'), findsOneWidget);
     expect(find.text('Manage timers using Voice Satellite'), findsOneWidget);
     final switchTop = tester.getTopLeft(find.text('Enable timers')).dy;
     expect(
       switchTop,
-      lessThan(
-        tester.getTopLeft(find.text('Show Timers view when a timer starts')).dy,
-      ),
+      lessThan(tester.getTopLeft(find.text('Show timers as')).dy),
     );
 
     await tester.tap(find.text('Enable timers'));
@@ -57,16 +58,19 @@ void main() {
     }
     expect(container.settings.get(timersEnabled), isFalse);
     expect(find.text('Enable timers'), findsOneWidget);
-    expect(find.text('Share timers'), findsNothing);
-    expect(find.text('Timer sound'), findsNothing);
-    expect(find.text('Show Timers view when a timer starts'), findsNothing);
+    expect(find.text('Shared timers'), findsNothing);
+    expect(find.text('Show timers as'), findsNothing);
+    expect(viewPage, findsNothing);
+    expect(find.text('When a timer ends'), findsNothing);
     expect(find.text('Manage timers using Voice Satellite'), findsNothing);
 
     await tester.tap(find.text('Enable timers'));
     for (var i = 0; i < 5; i++) {
       await tester.pump(const Duration(milliseconds: 120));
     }
-    expect(find.text('Share timers'), findsOneWidget);
+    expect(find.text('Shared timers'), findsOneWidget);
+    expect(viewPage, findsOneWidget);
+    expect(find.text('When a timer ends'), findsOneWidget);
     expect(find.text('Manage timers using Voice Satellite'), findsOneWidget);
   });
 

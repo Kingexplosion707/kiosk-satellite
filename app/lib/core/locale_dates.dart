@@ -87,6 +87,27 @@ String fullDate(DateTime date) =>
 String shortDate(DateTime date) =>
     _safe((locale) => DateFormat.MMMEd(locale), date);
 
+/// "8/2" / "2-8" (the Digital clock card's Date format).
+String numericDate(DateTime date) =>
+    _safe((locale) => DateFormat.Md(locale), date);
+
+/// "8/2/2026" / "2-8-2026" (the Digital clock card's Date format).
+String numericFullDate(DateTime date) =>
+    _safe((locale) => DateFormat.yMd(locale), date);
+
+/// [date] in a [pattern] typed by hand, such as `EEE, d MMM`, with the names
+/// in the date locale. Null when the pattern is blank or has a letter no
+/// date can be written with.
+String? patternDate(String pattern, DateTime date) {
+  if (pattern.trim().isEmpty) return null;
+  try {
+    final text = DateFormat(pattern.trim()).format(date);
+    return text.trim().isEmpty ? null : text;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// "Sunday" / "zondag" (the Up next widget's later days).
 String weekdayName(DateTime date) =>
     _safe((locale) => DateFormat.EEEE(locale), date);
@@ -94,6 +115,10 @@ String weekdayName(DateTime date) =>
 /// "Sun" / "zo" (the Weather forecast widget's rows).
 String shortWeekdayName(DateTime date) =>
     _safe((locale) => DateFormat.E(locale), date);
+
+/// "S" / "z" (the Calendar card's week strip).
+String narrowWeekdayName(DateTime date) =>
+    _safe((locale) => DateFormat('EEEEE', locale), date);
 
 /// "August 2, 2026" / "2 augustus 2026" (Immich photo metadata).
 String longDate(DateTime date) =>

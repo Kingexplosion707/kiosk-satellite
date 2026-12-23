@@ -36,6 +36,8 @@
   "calendarOpenHint": "Toon de agenda op deze kiosk.",
   "calendarEditName": "Naam",
   "calendarEditColor": "Kleur",
+  "calendarEditReadOnlyTitle": "Alleen-lezen",
+  "calendarEditReadOnlyDescription": "Afspraken kunnen vanaf deze kiosk niet worden toegevoegd, gewijzigd of verwijderd.",
   "calendarEditPerson": "Persoon",
   "calendarEditPersonHint": "Toont hun foto op de agendalabels.",
   "calendarEditPersonNone": "Geen",
@@ -57,6 +59,10 @@
   "calendarWidgetAllDay": "Afspraken voor de hele dag tonen",
   "calendarWidgetDots": "Gekleurde stippen",
   "calendarWidgetDotsHint": "Markeer afspraken met de kleur van hun agenda in plaats van de foto van de persoon.",
+  "calendarWidgetShowEvents": "Agenda-afspraken tonen",
+  "calendarWidgetShowTodos": "Taken tonen",
+  "calendarWidgetShowTodosHint": "Eén regel met het aantal taken voor vandaag en het aantal dat te laat is.",
+  "calendarWidgetTodoToday": "{count} te doen vandaag",
   "calendarVoiceSection": "Agenda via spraak",
   "calendarVoiceManage": "Agenda beheren met Voice Satellite",
   "calendarVoiceHint": "Vereist de agendablauwdruk van Kiosk Satellite en een LLM-gespreksagent in Home Assistant.",
@@ -96,5 +102,7 @@
   "calendarScopeThis": "Deze afspraak",
   "calendarScopeFollowing": "Deze en volgende afspraken",
   "calendarScopeAll": "Alle afspraken",
-  "calendarEditingSection": "Bewerken"
+  "calendarEditingSection": "Bewerken",
+  "calendarTodoAllLists": "Alle lijsten",
+  "calendarUpNextFor": "Hierna voor {name}"
 }

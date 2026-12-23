@@ -2,20 +2,6 @@
 
 Kiosk Satellite is a Home Assistant Assist satellite on its own, through its ESPHome server. It hears the wake word, streams your command to Home Assistant, plays the answer and draws the overlay itself. Nothing needs to be installed in Home Assistant and no dashboard has to be loaded for voice to work.
 
-## Why native
-
-Voice used to run inside the dashboard's WebView, through the [Voice Satellite integration](https://github.com/jxlarrea/voice-satellite-card-integration). Its engine loaded with the page, streamed the microphone through it and drew the overlay in HTML. On the wall tablets and Echo Shows most kiosks run on, that WebView was the bottleneck.
-
-| | Voice Satellite integration | Native |
-| --- | --- | --- |
-| Needs | The integration from HACS and a dashboard running it | ESPHome on in Kiosk Satellite |
-| Overlay | HTML and CSS in the WebView | Drawn natively on the GPU |
-| Waveform skin on an Echo Show 8 | About 9 fps | 56 fps, the panel's full rate |
-| Ink Blobs on an Echo Show 8 | Does not render | Renders |
-| Screensaver during a turn | Dismissed | Paused under the overlay |
-| Under the overlay | Keeps rendering | Pauses: Weather Mood, slideshows, web pages, camera grids and the dashboard hold |
-| In Home Assistant | A satellite of the integration | A standard Assist satellite, like a Voice PE |
-
 ## Set up
 
 1. On **Settings > ESPHome**, turn on the ESPHome server.
@@ -37,24 +23,8 @@ The **Status** row under the switch says where the satellite stands:
 
 The microphone permission is required. **Keep listening in the background** also needs a permanent notification and **Display over other apps**. The **Required system permissions** group on the page asks for each.
 
-> **Note:** Tool use lines and result panels (weather, stock, images, videos) come from Home Assistant's conversation log, which only an administrator's token can read. With a regular user's token, voice works and those parts do not show.
-
-## Migrate from the Voice Satellite integration
-
-A kiosk that ran the integration keeps running it on the dashboard until you migrate. Nothing migrates on its own.
-
-1. On **Settings > Voice Satellite**, tap **Migrate** on the notice at the top. The remote admin's Overview offers the same.
-2. Pick the integration's satellite this kiosk takes over.
-3. The wizard checks Home Assistant, the kiosk's ESPHome device, the token and the microphone.
-4. Choose the settings to bring over: Voice, Appearance, Conversation, Assistant and Timers.
-5. Review the automations and scripts that still point at the old satellite. The wizard lists them and never changes them.
-6. Tap **Switch now**. The kiosk takes over the Assistant, wake words and Finished speaking detection picks of the old satellite.
-
-Not carried over: custom CSS, the browser's microphone processing and the conversation memory length. Automations that trigger on the integration's `voice_satellite_timer` event move to [`esphome.kiosk_satellite_timer`](#timer-events), which carries the same `event_type`, `timer_id`, `name`, `total_seconds`, `seconds_left` and `is_active` fields. The old satellite stays in Home Assistant, unused. Once no other device uses the integration, uninstall it from HACS.
-
-**Run from the dashboard again**, at the bottom of the page while the integration is still installed, switches back. The settings made here stay for next time.
-
-When Home Assistant runs the integration, onboarding offers the same migration instead of the basic setup. Its selects are set once Home Assistant adds the kiosk.
+> [!NOTE]
+> Tool use lines and result panels (weather, stock, images, videos) come from Home Assistant's conversation log, which only an administrator's token can read. With a regular user's token, voice works and those parts do not show.
 
 ## Settings
 
@@ -63,26 +33,27 @@ When Home Assistant runs the integration, onboarding offers the same migration i
 | Voice Satellite | Mute microphone | Stops listening for the wake word. |
 | | Keep listening in the background | Hears the wake word while another app is in front and comes back on a detection. **Return to the previous app** goes back when the turn ends. |
 | Assistant | Assistant 1 and 2, Finished speaking detection | Home Assistant's selects: the pipeline that answers each wake word and how long a pause ends a command. Every validated realtime provider is one more choice. See [Realtime conversations](#realtime-conversations). |
-| | Talk right after the wake word | Skips the wake sound and keeps what you say right after the wake word. Only for Assist pipelines, not realtime conversations. |
+| | Talk right after the wake word | Skips the wake sound and keeps what you say right after the wake word. Only for Assist pipelines, not realtime conversations. The end of the wake word can reach the assistant with the command. Ground Control's [Trimming](voice-match.md#trimming) leaves it out. |
 | | Follow-up delay, Chime before a follow-up | A pause and a chime before listening for the answer to a question. |
-| | Play sounds on, Play as | Where answers and chimes play. See [below](#play-sounds-on-a-media-player). |
-| Realtime | Providers | A row per provider with its status. **Configure** opens its API key, model, voice and endpoint, plus **Reasoning effort** for OpenAI and Gemini, xAI's **Web Search** and **X Search** switches and Gemini's **Google Search** and **Ignore talk not meant for it** switches, and **Save & Validate** stores them once the provider connects. **Clear** removes them. |
+| | Play sounds on, Play as, Announcement volume | Where answers and chimes play and how loud. See [below](#play-sounds-on-a-media-player). |
+| Realtime | Providers | A row per provider with its status. **Configure** opens its API key, model, voice and endpoint, plus **Reasoning effort** for OpenAI, Gemini and Vercel AI Gateway, xAI's **Web Search** and **X Search** switches and Gemini's **Google Search** and **Ignore talk not meant for it** switches, and **Save & Validate** stores them once the provider connects. **Clear** removes them. |
 | | Instructions, End after silence, Speech speed, Session duration, Talk over answers, Talk over sensitivity | How the conversation behaves, sounds, ends and carries over, for every provider. |
 | | Tools | What the model can control. See [Realtime conversations](#realtime-conversations). |
-| Ground Control Voice Match | Enable Voice Match, Answer, People, Voice not chosen, Leave other voices out, Speaker sensor, Show who is talking, Allow enrollment here | Who is talking, and only the user's voice reaching the assistant. Needs [Ground Control](ground-control.md). See [Voice Match](voice-match.md). |
 | Wake Word | Wake word engine | vsWakeWord (default), microWakeWord or openWakeWord. All models ship with the app. On the Echo Dot (2nd and 3rd gen), Echo Show 5 (1st and 2nd gen) and Echo Show 8 (1st and 2nd gen) images, Amazon's engine also shows up when its files are installed. See [Wake Word](echo-dot.md#wake-word) in the Echo Dot docs. |
 | | Wake word 1 and 2 | Home Assistant's selects. Wake word 2 is answered by Assistant 2. |
 | | Wake word sensitivity, Fine-tune sensitivity, Wake word noise gate | How easily the wake word triggers. **Fine-tune sensitivity** adjusts it in smaller steps on each kiosk, from -10 to +10, and 0 keeps the sensitivity as picked. Raise it if you often have to repeat the wake word and lower it if the kiosk wakes by mistake. The stop word has its own fine-tune below. While the kiosk plays music or another sound of its own with echo cancellation on, the wake word takes half a sensitivity step less, and the app log notes each change. The noise gate skips inference while the room is quiet to save CPU. |
-| | Stop word interruption | Say "stop" to cut off an answer, a timer alert or an announcement. It also closes a result panel. |
+| | Stop word interruption | Say "stop" to cut off an answer, a timer alert or an announcement. It also closes a result panel. A "stop" in the first second and a half of an answer or an announcement is ignored, because the kiosk can take the start of its own voice for it. A timer alert stops at once. |
 | | Fine-tune stop word sensitivity | Shown while **Stop word interruption** is on. Adjusts the stop word sensitivity in smaller steps on each kiosk, from -10 to +10, and 0 keeps the sensitivity as picked. Raise it if you often have to repeat "stop" and lower it if answers stop by mistake. |
 | | Wake Word Arbitration | When several kiosks hear the wake word, only the closest one answers. See [Wake word arbitration](#wake-word-arbitration). |
 | | Custom Models | Your own wake word models. See [Custom wake word models](custom-wake-words.md). |
-| Appearance | Assistant 1 skin | Kiosk Satellite, Default, Google Home, Home Assistant, Alexa, Siri, Retro Terminal, Waveform, Lens Flares, Ink Blobs, Jarvis, KITT, HAL 9000 or Voice Only. Jarvis draws a holographic HUD reactor that turns and pulses with your voice and the answer, and docked it floats above the conversation's text. KITT shows the voice box from Knight Rider's dash, three columns of red blocks that light outward from their middle with your voice and the answer, placed the same way. HAL 9000 shows HAL's eye from 2001: A Space Odyssey, a fisheye lens in a chrome ring whose red light flares with your voice and the answer, also placed the same way. Voice Only shows no text, only the Kiosk Satellite logo with its bars moving to your voice and the answer, for screens too small to read. Installed plugins that offer a [voice skin](https://github.com/jxlarrea/kiosk-satellite-plugins/blob/main/docs/voice-skins.md) follow under their own names. With one picked, the plugin draws the turn and KS shows only results such as images and weather. If the plugin stops, the overlay falls back to the Kiosk Satellite skin. **Preview** shows it for five seconds. |
+| Appearance | Assistant 1 skin | Kiosk Satellite, Aurora, Default, Google Home, Home Assistant, Alexa, Siri, Retro Terminal, Waveform, Lens Flares, Ink Blobs, Jarvis, KITT, HAL 9000 or Voice Only. Jarvis draws a holographic HUD reactor that turns and pulses with your voice and the answer, and docked it floats above the conversation's text. KITT shows the voice box from Knight Rider's dash, three columns of red blocks that light outward from their middle with your voice and the answer, placed the same way. HAL 9000 shows HAL's eye from 2001: A Space Odyssey, a fisheye lens in a chrome ring whose red light flares with your voice and the answer, also placed the same way. Aurora is a soft glow of colors along the bottom edge with a pale arc that rises with your voice and the answer. Docked, the glow fills the bottom of the bubble. It follows the light and dark theme. Voice Only shows no text, only the Kiosk Satellite logo with its bars moving to your voice and the answer, for screens too small to read. Installed plugins that offer a [voice skin](https://github.com/jxlarrea/kiosk-satellite-plugins/blob/main/docs/voice-skins.md) follow under their own names. With one picked, the plugin draws the turn and KS shows only results such as images and weather. If the plugin stops, the overlay falls back to the Kiosk Satellite skin. **Preview** shows it for five seconds. |
 | | Assistant 2 skin | The skin for turns Assistant 2 answers: those wake word 2 starts and a `vs_show` on pipeline 2. Every other turn uses **Assistant 1 skin**, including announcements and conversations Home Assistant starts, because Home Assistant runs those on Assistant 1. Pick a different skin for each to see at a glance which assistant heard you. |
 | | Theme, Background, Text size, Reactive activity bar | Light or dark, how much of the dashboard shows through, the text size and the bar that follows your voice and the answer. |
+| | Show speaker name, Show speaker profile picture | With [Voice Match](voice-match.md#name-and-picture) on, the name and the picture of the person talking before their command. |
 | Conversation | Show what you said, Show the answer, Show tool use, Hide sentiment tags | What the overlay shows. |
 | | Keep the answer on screen, Keep results on screen, Announcement time | How long each stays. Results at 0 stay until dismissed. |
 | Chimes | Play chimes, per-event sounds and volumes | The wake, done, error and announcement sounds, built in or from the sounds folder, each with its own volume under the assistant volume. The timer sound is under **Settings > Timers**. |
+| Companion screens | Enable companion screen mode, Companion screens | Show the voice sessions of another kiosk on this screen, or pick the screens that show this kiosk's. See [Companion screens](#companion-screens). |
 
 The timer settings have their own page, **Settings > Timers**. See [Timer settings](timers.md#timer-settings).
 
@@ -104,17 +75,41 @@ When a kiosk hears the wake word, it broadcasts how loud the wake word reached i
 
 The kiosks talk over UDP on port 2330 and need nothing else turned on: no fleet, intercom or remote admin. Each claim is broadcast, and also sent directly to every kiosk heard from before, since Wi-Fi delivers a direct packet more reliably and to a sleeping device sooner. Kiosks say hello when arbitration starts and every five minutes, so they know each other before the first wake word. They have to be on the same network segment, and an access point that blocks broadcast traffic between wireless clients stops arbitration. When a claim does not arrive, each kiosk answers as it would without arbitration. A louder claim that arrives just after a kiosk's window closed, from a kiosk that detected the wake word later, still ends the first kiosk's turn, so only one of them answers. A muted kiosk does not take part.
 
+## Companion screens
+
+A companion screen shows the voice sessions of another kiosk. Use it to pair a kiosk without a screen, such as an [Echo Dot](echo-dot.md), with a wall panel or a tablet that shows the answers, or to show the sessions of a kitchen tablet on a second screen across the room.
+
+The kiosk you talk to keeps running Voice Satellite as it always does, and keeps showing its sessions if it has a screen. Each companion screen shows the same thing at the same time: the listening bar, what you said, the tool use, the answer, results such as weather and images, announcements and realtime conversations. The sessions use its own **Appearance** and **Conversation** settings, so each screen can use its own skin, theme, text size and overlay mode. How long an answer, a result or an announcement stays is up to the kiosk you talk to. A double tap on the companion screen ends the session on that kiosk, and a result opened there stays up on both.
+
+A companion screen runs no voice assistant of its own. Its wake word stays off and it is not an Assist satellite in Home Assistant. Its microphone stays off too, unless [Adaptive volume](adaptive-volume.md) or a [clap gesture](gestures.md#claps) is on, which use the microphone on any kiosk. Without those, a companion screen works with the microphone permission removed and the Permissions Manager shows it as not needed. Shared timers still show and ring there. See [Shared timers](timers.md#shared-timers).
+
+During a session it shows, a companion screen lowers the music on the player it follows, the same as the kiosk you talk to. If both follow the same Music Assistant player, Home Assistant player or Sonos room, only the kiosk you talk to lowers it. See [Voice Assistant Interplay](sendspin.md#voice-assistant-interplay).
+
+To set it up:
+
+1. On the screen that should show the sessions, open **Voice Satellite > Companion screens** and turn on **Enable companion screen mode**.
+2. On the kiosk you talk to, open **Voice Satellite > Companion screens**, tap **Add a companion screen** and pick the screen. The list shows the kiosks on the network, and only those in companion screen mode can be picked.
+3. Accept the invitation on the companion screen, or under **Voice Satellite > Companion screens** in its remote admin.
+
+A kiosk can have any number of companion screens, and a companion screen shows one kiosk. A device without a screen, such as an Echo Dot, can invite companion screens but cannot be one. The **Status** row on the companion screen's Voice Satellite page says which kiosk it shows and whether it is connected. On the Overview of its remote admin, the Voice Satellite status says **Companion screen** while it is connected. On the kiosk you talk to, **Companion screens** lists each screen with its state. **Remove** there, or **Stop** on the companion screen, ends the pairing. Turn off **Enable companion screen mode** to make the screen a voice satellite again. The pairing is kept for when it is turned back on.
+
+Companion screen settings stay with each kiosk, the switch included. [Fleet Management](fleet.md) never syncs them, and a backup imported onto another kiosk as a second device leaves them out, so the copy starts as a voice satellite with no pairing.
+
+Both kiosks need the remote admin on with a password and **Find other kiosks** on, the same as for [Fleet Management](fleet.md), but they do not need to be in a fleet. The companion screen connects to the remote admin port of the kiosk it shows and connects again when that kiosk restarts or drops off the network. Nothing leaves your network. Neither kiosk needs a key: the invitation carries a random code the companion screen uses from then on, and only the kiosk you talk to can send one.
+
 ## Realtime conversations
 
-A wake word answered by a realtime provider starts a conversation with a speech to speech model instead of a Home Assistant pipeline. The model listens while it talks, so you can interrupt it, and the answers start as soon as you stop speaking. OpenAI, xAI Grok and Google Gemini are supported.
+A wake word answered by a realtime provider starts a conversation with a speech to speech model instead of a Home Assistant pipeline. The model listens while it talks, so you can interrupt it, and the answers start as soon as you stop speaking. OpenAI, xAI Grok, Google Gemini and Vercel AI Gateway are supported.
 
 1. Under **Realtime**, tap **Configure** on the provider you use and paste its **API key**. You can set up more than one.
 2. Tap **Save & Validate**. The kiosk connects once with those settings and saves them only if the provider accepts the connection. Otherwise the dialog stays open and shows the error. The provider's row then reads **Connection validated**, or shows what went wrong with the connection or the Home Assistant tools.
 3. Under **Assistant**, pick the provider (for example **OpenAI Realtime**) for **Assistant 1** or **Assistant 2**. Each wake word can use a different provider or keep its pipeline.
 
-**Model** and **Voice** list what each provider offers. With your key, the kiosk asks the provider for them (OpenAI's and Gemini's realtime models, xAI's voices). Through a relay it shows the ones built in. A provider whose key or endpoint changed outside its dialog, for example through a settings import, reads **Not validated** until you save it again. Until then its wake word answers with its Home Assistant pipeline. To stop using a provider, open its dialog and tap **Clear**. Its key and settings are removed, its row reads **Not configured** and a wake word it answered goes back to its Home Assistant pipeline.
+**Model** and **Voice** list what each provider offers. With your key, the kiosk asks the provider for them (OpenAI's, Gemini's and Vercel AI Gateway's realtime models, xAI's voices). Through a relay it shows the ones built in. A provider whose key or endpoint changed outside its dialog, for example through a settings import, reads **Not validated** until you save it again. Until then its wake word answers with its Home Assistant pipeline. To stop using a provider, open its dialog and tap **Clear**. Its key and settings are removed, its row reads **Not configured** and a wake word it answered goes back to its Home Assistant pipeline.
 
 **Getting a Gemini API key.** Sign in to [Google AI Studio](https://aistudio.google.com/apikey) with a Google account, click **Create API key**, pick or create a Google Cloud project and copy the key into the Gemini provider's **API key**. The free tier covers the Live models with lower rate limits, so you can try realtime conversations without a billing account. Google may use what is sent on the free tier to improve its products. Turn on billing for the project to lift the limits and keep your conversations out of that. **Model** defaults to `gemini-3.8-live`.
+
+**Vercel AI Gateway.** One Vercel key reaches the realtime models of OpenAI, xAI, Google and ElevenLabs, billed to your Vercel credits. Create the key under **AI Gateway > API Keys** in the [Vercel dashboard](https://vercel.com/dashboard) and paste it into the Vercel AI Gateway provider's **API key**. **Model** lists the gateway's realtime models by provider, such as `openai/gpt-realtime-mini` or `google/gemini-3.8-live`, and defaults to `openai/gpt-realtime-2`. **Voice** lists the voices of the model's provider. The OpenAI and Grok models work as they do with those providers directly. The Gemini models work like Gemini (see below) but without **Google Search**, a thinking level or **Ignore talk not meant for it**. With ElevenLabs the provider decides when you finished talking, as it does with Grok. The gateway's GPT-Live models are not listed.
 
 **Controlling your home.** With **Tools** on **Home Assistant**, the model uses Home Assistant's **Model Context Protocol Server** integration. Add it under **Settings > Devices & services** in Home Assistant. The model can use the entities exposed to Assist, and the scripts exposed to Assist become tools too. Timers work as they do with Assist on Home Assistant 2026.10 or later. Older versions leave the timer tools out of realtime conversations. **Custom MCP server** points at another server that speaks Streamable HTTP. **None** leaves the tools to a relay that adds its own.
 
@@ -139,11 +134,11 @@ If a script declares a `ks_device_id` or `ks_device_name` field, the kiosk hides
 
 **OpenAI on Azure.** The bubble shows what you said through a separate transcription model, `gpt-4o-mini-transcribe`. On Azure it needs its own deployment, named exactly that, in the same resource as the realtime model. Without it the model still hears you and answers, but your words never show and the kiosk logs `transcription failed: DeploymentNotFound`.
 
-**On screen.** A conversation docks at the bottom of the screen in a bubble with the current exchange and the skin's bar along its bottom edge. It stays up until the conversation ends, and the dashboard stays visible and usable underneath. The bar drains in the last seconds before **End after silence** ends the conversation. Saying goodbye ends it too, and so does the close button. "Stop" cuts off an answer and keeps the conversation going.
+**On screen.** A conversation docks at the bottom of the screen in a bubble with the current exchange and the skin's bar along its bottom edge, or the glow with the Aurora skin. It stays up until the conversation ends, and the dashboard stays visible and usable underneath. The bar drains in the last seconds before **End after silence** ends the conversation. Saying goodbye ends it too, and so does the close button. "Stop" cuts off an answer and keeps the conversation going.
 
-**Reasoning effort** (OpenAI and Gemini) sets how much the model reasons before it answers. More effort gets harder questions right more often. **Model default** leaves it to the model. With OpenAI it goes from Minimal to Extra high, only the gpt-realtime-2 models support it and Save & Validate fails with "Unsupported option for this model" on the others. With Gemini it goes from Minimal to High: `gemini-3.8-live-extended-thinking` takes Low to High, `gemini-3.1-flash-live-preview` takes all four, and `gemini-3.8-live` refuses it. Save & Validate shows Google's error for a level the model does not take.
+**Reasoning effort** (OpenAI, Gemini and Vercel AI Gateway) sets how much the model reasons before it answers. More effort gets harder questions right more often. **Model default** leaves it to the model. With OpenAI it goes from Minimal to Extra high, only the gpt-realtime-2 models support it and Save & Validate fails with "Unsupported option for this model" on the others. With Gemini it goes from Minimal to High: `gemini-3.8-live-extended-thinking` takes Low to High, `gemini-3.1-flash-live-preview` takes all four, and `gemini-3.8-live` refuses it. Save & Validate shows Google's error for a level the model does not take. Through Vercel AI Gateway it reaches only the `openai/gpt-realtime-2` models.
 
-**Speech speed** sets how fast the model talks, from 0.5x to 1.5x. OpenAI does not go faster than 1.5x. Gemini has no such setting and always talks at its own pace.
+**Speech speed** sets how fast the model talks, from 0.5x to 1.5x. OpenAI does not go faster than 1.5x. Gemini has no such setting and always talks at its own pace. Through Vercel AI Gateway it reaches the OpenAI and Grok models.
 
 **Google Search** (Gemini only) lets the model look things up on the web, next to the Home Assistant tools. It needs billing turned on for the key's Google Cloud project: on the free tier, Save & Validate fails with "You exceeded your current quota".
 
@@ -157,7 +152,8 @@ If a script declares a `ks_device_id` or `ks_device_name` field, the kiosk hides
 
 **Talk over sensitivity** sets how loud you have to be to interrupt an answer, from 0 to 100. If the model keeps talking when you interrupt it on a device with a quiet microphone, raise it a step at a time. Higher values can make the model interrupt itself with its own voice, and lowering it below the default of 50 helps a device that keeps doing that. Each device keeps its own value, since the right one depends on its microphone. The log says why each interruption was taken or ignored, with the level it was measured against.
 
-> **Note:** The model's voice always plays on the kiosk, even with **Play sounds on** set to a media player. Only the chimes follow that setting. Providers bill realtime models by the minute of audio, and a conversation ends after nine minutes at most.
+> [!NOTE]
+> The model's voice always plays on the kiosk, even with **Play sounds on** set to a media player. Only the chimes follow that setting. Providers bill realtime models by the minute of audio, and a conversation ends after nine minutes at most.
 
 ## Play sounds on a media player
 
@@ -168,9 +164,26 @@ If a script declares a `ks_device_id` or `ks_device_name` field, the kiosk hides
 | Announcement | The speaker pauses its music for the sound and resumes it after. |
 | Normal playback | Plays the sound as media, then starts the music again. For speakers that ignore announcements. |
 
+**Announcement volume** sets the volume the speaker plays the sounds at when **Play as** is Announcement. The speaker returns to its own volume after each sound. It works on Sonos speakers in Home Assistant's Sonos integration and on Music Assistant players. Other speakers play at their own volume. `0`, the default, leaves the volume to the speaker.
+
+To follow a volume you already keep in Home Assistant, such as a lower one at night, set the kiosk's **VS Announcement volume** number from an automation:
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: input_number.bedroom_announcement_volume
+actions:
+  - action: number.set_value
+    target:
+      entity_id: number.bedroom_tablet_vs_announcement_volume
+    data:
+      value: "{{ trigger.to_state.state | int }}"
+```
+
 The speaker fetches the answer from Home Assistant and the chimes from the kiosk, over HTTP on port **2329**.
 
-> **Warning:** A speaker that cannot reach the kiosk on port 2329 plays the answers but stays silent for the chimes. Speakers on a separate VLAN need a firewall rule from the speaker to the kiosk on that port.
+> [!WARNING]
+> A speaker that cannot reach the kiosk on port 2329 plays the answers but stays silent for the chimes. Speakers on a separate VLAN need a firewall rule from the speaker to the kiosk on that port.
 
 ## Timers, announcements and conversations
 
@@ -216,6 +229,7 @@ With **Expose kiosk entities** on under **Settings > ESPHome**, the kiosk adds i
 | VS Stop word fine-tune | number | Fine-tune stop word sensitivity |
 | VS Answer linger | number | Keep the answer on screen |
 | VS Announcement linger | number | Announcement time |
+| VS Announcement volume | number | Announcement volume |
 
 The kiosk also adds a **Voice Satellite** text sensor. It reads `idle`, `listening`, `processing` or `responding`, the same states as the Assist satellite entity, and it follows realtime conversations too. A realtime conversation runs no Home Assistant pipeline, so the Assist satellite entity stays idle through it. Check the sensor instead when an automation or script needs to know which kiosk is talking.
 
@@ -322,9 +336,9 @@ data:
 
 `vs_pause_timer`, `vs_resume_timer`, `vs_cancel_timer`, `vs_add_time` and `vs_remove_time` take the `timer_id` from `vs_list_timers` or from the [timer event](#timer-events). ESPHome actions need every field, so pass `timer_id: ""` to pick the kiosk's only timer. An empty `timer_id` fails when the kiosk has several. `vs_cancel_timer` also silences a ringing timer. Pausing a paused timer or resuming a running one does nothing.
 
-Home Assistant's timer intents do the change, and they cannot find a timer by its ID. The kiosk looks the timer up and asks for it by name, or by the duration it started with when it has no name. Two timers on the same kiosk with the same name, or two unnamed timers that started with the same duration, look the same to Home Assistant, and the action fails with an error that says so. Give timers names to keep them apart.
+On Home Assistant 2026.12 and later, the kiosk changes the timer by its ID through the kiosk's **Timers** entity in Home Assistant. Older versions only have the timer intents, which cannot find a timer by its ID. There the kiosk asks for the timer by name or by the duration it started with when it has no name. Those versions cannot tell apart two timers on the same kiosk with the same name or two unnamed timers that started with the same duration. The action then fails with an error that says so. Give timers names to keep them apart.
 
-The entities and actions appear only while Voice Satellite runs natively and is on.
+The entities and actions appear while Voice Satellite is on.
 
 ## Timer events
 

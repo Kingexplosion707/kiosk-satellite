@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kiosk_satellite/app_container.dart';
 import 'package:kiosk_satellite/core/command_registry.dart';
@@ -320,7 +319,13 @@ void main() {
       await tester.pump();
       // The real icon, not the Material lookalike the table used to pick.
       expect(find.byIcon(Icons.lightbulb), findsNothing);
-      expect(find.byType(SvgPicture), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(MdiIcon),
+          matching: find.byType(CustomPaint),
+        ),
+        findsOneWidget,
+      );
     });
 
     testWidgets('an unknown name keeps the domain default', (tester) async {
@@ -342,7 +347,13 @@ void main() {
       );
       await tester.pump();
       expect(find.byIcon(Icons.lock), findsOneWidget);
-      expect(find.byType(SvgPicture), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(MdiIcon),
+          matching: find.byType(CustomPaint),
+        ),
+        findsNothing,
+      );
     });
 
     test('state picks the icon apart, so open and shut differ', () {
@@ -388,18 +399,22 @@ void main() {
         .where((d) => d.subpage == 'At a Glance')
         .toList();
     // The switches lead under the subpage's own heading, the entities get
-    // a group of their own and the Appearance group closes the page.
+    // a group of their own and the Appearance group closes the page. Who
+    // may run tap actions is a role permission under Users & Roles, so the
+    // page has no Ground Control Vision Match group.
     expect(
       [for (final d in glancePage) d.section],
       [
-        'At a Glance',
-        'At a Glance',
+        ...List.filled(5, 'At a Glance'),
         'Entities',
         ...List.filled(6, 'Appearance'),
       ],
     );
     expect(glancePage[1], defs.screensaverGlanceNowPlaying);
-    expect(glancePage[2], defs.screensaverGlanceEntities);
+    expect(glancePage[2], defs.screensaverGlanceHaptics);
+    expect(glancePage[3], defs.screensaverGlanceTapSound);
+    expect(glancePage[4], defs.screensaverGlanceTapSoundVolume);
+    expect(glancePage[5], defs.screensaverGlanceEntities);
     expect(glancePage.last.section, 'Appearance');
   });
 
@@ -455,7 +470,14 @@ void main() {
         bus.publish(const ScreensaverStateChanged(active: true));
         await settle();
         expect(ha.attempts, isEmpty);
+        // A track alone is not the view: only the screensaver's report of
+        // Now Playing on screen is.
         bus.publish(const SendspinNowPlayingChanged(active: true));
+        await settle();
+        expect(ha.attempts, isEmpty);
+        bus.publish(
+          const FullscreenViewChanged(view: 'nowPlaying', shown: true),
+        );
         await settle();
         expect(ha.attempts.length, 1);
         expect(ha.attempts.single, ['sensor.t']);
@@ -468,7 +490,7 @@ void main() {
         'ks.sendspin.fullscreen': true,
       });
       bus.publish(const ScreensaverStateChanged(active: true));
-      bus.publish(const SendspinNowPlayingChanged(active: true));
+      bus.publish(const FullscreenViewChanged(view: 'nowPlaying', shown: true));
       await settle();
       expect(ha.attempts, isEmpty);
     });
@@ -509,7 +531,9 @@ void main() {
         bus.publish(const ScreensaverStateChanged(active: true));
         await settle();
         expect(ha.attempts.length, 1);
-        bus.publish(const SendspinNowPlayingChanged(active: true));
+        bus.publish(
+          const FullscreenViewChanged(view: 'nowPlaying', shown: true),
+        );
         await settle();
         expect(ha.attempts.length, 1);
       },

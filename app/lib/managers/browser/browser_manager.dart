@@ -9,10 +9,12 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 import 'color_scheme_script.dart';
 import 'content_insets_script.dart';
+import 'login_page.dart';
 import 'no_cache_script.dart';
 import 'page_fullscreen_script.dart';
 import 'url_filter.dart';
 import 'dashboard_camera_script.dart';
+import 'dashboard_page.dart';
 import 'dashboard_state.dart';
 import 'visibility_mask_script.dart';
 import 'webview_snapshot_width.dart';
@@ -93,17 +95,25 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
   final pageNeeded = ValueNotifier<bool>(true);
 
   /// The WebView left on purpose, [pageNeeded] gone false. Nothing reaches
-  /// the page anymore, so every call into it returns early.
-  void detach() {
+  /// the page anymore, so every call into it returns early. Its renderer
+  /// goes with it: Chromium keeps a renderer process alive after its last
+  /// WebView is gone, about 100 MB on an Echo Show 8 that nothing would use
+  /// again, as when a kiosk moves from a Home Assistant page to a native
+  /// start dashboard. Chromium may start an empty spare renderer in its
+  /// place, about 18 MB of its own memory with no page and no CPU, which
+  /// the app cannot stop. Answers once the view is ready to be removed.
+  Future<void> detach() async {
     // Also with no controller yet: a WebView built a moment ago, before
     // the page was dropped again, attaches or loads late, and those
     // calls are turned away below.
     final had = _controller != null || _currentUrl.isNotEmpty;
+    final viewId = _controller?.getViewId();
     _controller = null;
     _webViewGeneration++;
     _freezeDelay?.cancel();
     _freezeKeepAlive?.cancel();
     _freezeKeepAlive = null;
+    _cancelLoginRetry();
     _frozen = false;
     _wantedFrozen = false;
     pageFullscreen.value = false;
@@ -111,6 +121,10 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
     if (!had) return;
     bus.publish(const UrlChanged(url: ''));
     log.info(name, 'no dashboard view in use: the dashboard page is closed');
+    // The renderer ends and the view is destroyed once Flutter lets go of
+    // it. Every WebView of the app answers a renderer's end, so one that
+    // shared it is not taken down with the page.
+    if (viewId is int) await WebViewRecovery.prepare(viewId);
   }
 
   /// Whether this device has no WebView provider at all. A ROM without
@@ -178,7 +192,51 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
   final List<ConsoleEntry> consoleEntries = [];
   final ValueNotifier<int> consoleRevision = ValueNotifier(0);
 
-  String get startUrl => _settings.get(defs.startUrl);
+  /// Optional active-user personal dashboard override supplied by the
+  /// composition root; empty falls back to the kiosk's `ha.start_url`.
+  String Function()? startUrlOverride;
+
+  String get startUrl {
+    final override = startUrlOverride?.call().trim() ?? '';
+    return override.isNotEmpty ? override : _settings.get(defs.startUrl);
+  }
+
+  /// The access token the dashboard signs in with, when it is the active
+  /// user's own; supplied by the composition root like [startUrlOverride].
+  String Function()? haTokenOverride;
+
+  /// The page the dashboard WebView starts on. A native start dashboard
+  /// (a `ks://dashboard` start URL) draws itself, so the page, kept for a
+  /// Compass dashboard view, view rotation, the Home Assistant Dashboard
+  /// screensaver or Voice Satellite, opens on Home Assistant's default
+  /// dashboard. A WebView cannot load a `ks://` link.
+  String get pageStartUrl {
+    final start = startUrl;
+    if (!isNativeDashboardLink(start)) return start;
+    final ha = Uri.tryParse(_settings.get(defs.haUrl).trim());
+    if (ha == null || !(ha.isScheme('http') || ha.isScheme('https'))) {
+      return '';
+    }
+    return ha.host.isEmpty ? '' : '${ha.origin}/';
+  }
+
+  /// How many times the app put a document of its choice in the page: a
+  /// [loadUrl], or a WebView built on its first address. A page that moves
+  /// by itself, a reload in place and a WebView built again on the page it
+  /// had do not count. Compass reads it to tell whether the page is still
+  /// where it left it.
+  int get pageLoads => _pageLoads;
+  int _pageLoads = 0;
+
+  /// The address of the last of [pageLoads], as it was asked for.
+  String get lastPageLoad => _lastPageLoad;
+  String _lastPageLoad = '';
+
+  /// The page is about to open on [url], by the app's choice ([pageLoads]).
+  void notePageLoad(String url) {
+    _pageLoads++;
+    _lastPageLoad = url;
+  }
 
   /// External page shown OVER the dashboard during its rotation slot (null
   /// when none). The kiosk screen builds and tears down an overlay WebView
@@ -333,6 +391,7 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
       // of its camera streams. So is Dim's own beside a shared player.
       final covers = e.view != null && e.view != 'dashboard' && e.view != 'dim';
       _saverShowsPage = e.view == 'dashboard';
+      _saverIsWebsite = e.view == 'website';
       _screensaverHasOverlay = covers;
       _dashboardCovered = covers && !_screensaverIsOwnOrigin(e.view);
       _scheduleFreezeSync();
@@ -340,6 +399,9 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
     // When the panel last woke, for the screenshot command: a capture
     // racing a fresh wake lands before the first real redraw and comes
     // back all black, so it waits the transition out (see the handler).
+    bus.on<BatterySaverChanged>().listen((_) {
+      unawaited(_syncBatterySaverWebView());
+    });
     bus.on<ScreenStateChanged>().listen((e) {
       if (e.on) _screenOnAt = DateTime.now();
       _screenIsOn = e.on;
@@ -351,6 +413,7 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
       // _wantFrozen for why a frozen page cannot survive a dark panel),
       // freeze again when it lights back up under a screensaver.
       _scheduleFreezeSync();
+      unawaited(_syncBatterySaverWebView());
     });
     // An overlay page is an opaque full-screen surface over the dashboard —
     // a tapped link, a rotation excursion, the Music Assistant shortcut — so
@@ -670,7 +733,7 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
               'dashboard (discussion #110). Unlike reload, this leaves '
               'whatever page is currently shown.',
           handler: (_) async {
-            final target = _settings.get(defs.startUrl);
+            final target = pageStartUrl;
             if (target.isEmpty) {
               return const CommandResult.fail('no Start URL configured');
             }
@@ -871,7 +934,7 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
             await CookieManager.instance().deleteAllCookies();
             await WebStorageManager.instance().deleteAllData();
             await InAppWebViewController.clearAllCache();
-            if (startUrl.isNotEmpty) await loadUrl(startUrl);
+            if (pageStartUrl.isNotEmpty) await loadUrl(pageStartUrl);
             return const CommandResult.ok();
           },
         ),
@@ -954,6 +1017,17 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
                     );
                     if (native != null) {
                       return CommandResult.ok(base64Encode(native));
+                    }
+                    // Android 7 with no page on screen: the capture below
+                    // would show the page behind it or find none.
+                    if (_flutterOnScreen) {
+                      final drawn = await ScreenCapture.captureFlutter(
+                        width: width,
+                        quality: quality,
+                      );
+                      if (drawn != null) {
+                        return CommandResult.ok(base64Encode(drawn));
+                      }
                     }
                     // No Activity window (app backgrounded, or Android < 8): the
                     // WebView outlives the Activity, so its page capture still
@@ -1222,7 +1296,29 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
   /// What the last sync wanted, so the next one can tell a thaw edge from
   /// a steady "not frozen" (see _syncFreeze).
   bool _wantedFrozen = false;
+  bool _batterySaverWebViewPaused = false;
   Timer? _freezeDelay;
+
+  Future<void> _syncBatterySaverWebView() async {
+    final want = _settings.batterySaverState.pauseWebView;
+    if (want == _batterySaverWebViewPaused) return;
+    final prefix = _origin(_currentUrl) ?? 'http';
+    if (want) {
+      _batterySaverWebViewPaused = true;
+      await WebViewFreeze.setHidden(hidden: true, urlPrefix: prefix);
+      await WebViewFreeze.setPaused(paused: true, urlPrefix: prefix);
+      log.info(name, 'dashboard WebView paused for Battery Saver Mode');
+    } else {
+      _batterySaverWebViewPaused = false;
+      await WebViewFreeze.setPaused(paused: false, urlPrefix: prefix);
+      if (!_wantFrozen) {
+        await WebViewFreeze.setHidden(hidden: false, urlPrefix: prefix);
+      }
+      log.info(name, 'dashboard WebView resumed after Battery Saver Mode');
+      _lastNetworkRepair = DateTime.fromMillisecondsSinceEpoch(0);
+      unawaited(onNetworkAvailable());
+    }
+  }
 
   /// Whether the dashboard should be hidden right now: covered by a
   /// screensaver overlay with the freeze optimization on, or covered by an
@@ -1263,19 +1359,42 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
   /// Dashboard screensaver. Their covers do not hold while it shows.
   static const _pagesUnderDashboardSaver = {
     'calendar',
+    'to-do',
     'music library',
+    'alarms',
+    'timers',
+    'app launcher',
+    'intercom',
     'compass menu',
+    'native dashboard',
   };
 
   bool _covers(String reason) =>
       !_saverShowsPage || !_pagesUnderDashboardSaver.contains(reason);
 
+  bool _saverIsWebsite = false;
+
+  /// Whether Flutter draws all of what is on screen: something of the
+  /// kiosk's covers the page or there is no page. Not under a website
+  /// screensaver or an overlay page, which are WebViews themselves.
+  bool get _flutterOnScreen {
+    if (_saverIsWebsite) return false;
+    if (_dashboardCovered) return true;
+    if (_coveredBy.any((r) => r != 'overlay page' && _covers(r))) return true;
+    return _controller == null && overlayUrl.value == null;
+  }
+
   /// The origin the dashboard page runs on, the secure context proxy's
   /// while that is on: its localStorage is the page's.
   String? get _pageOrigin {
-    if (startUrl.isEmpty) return null;
-    final uri = Uri.tryParse(urlMapper?.call(startUrl) ?? startUrl);
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return null;
+    final start = pageStartUrl;
+    if (start.isEmpty) return null;
+    final uri = Uri.tryParse(urlMapper?.call(start) ?? start);
+    if (uri == null ||
+        !(uri.isScheme('http') || uri.isScheme('https')) ||
+        uri.host.isEmpty) {
+      return null;
+    }
     return uri.origin;
   }
 
@@ -1321,6 +1440,13 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
       ),
       onLoadStop: (controller, _) {
         if (!loaded.isCompleted) loaded.complete(controller);
+      },
+      // A renderer that ends, as when the dashboard page lets go of the
+      // one they share, ends this script and not the app.
+      onRenderProcessGone: (_, _) {
+        if (!loaded.isCompleted) {
+          loaded.completeError(StateError('the renderer ended'));
+        }
       },
     );
     try {
@@ -1396,7 +1522,7 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
     _scheduleDashboardCameraSync();
     _freezeDelay?.cancel();
     final want = _wantFrozen;
-    if (want && !_frozen) {
+    if (want && !_frozen && _origin(_currentUrl) != null) {
       _freezeDelay = Timer(
         const Duration(seconds: 1),
         () => unawaited(_syncFreeze()),
@@ -1404,6 +1530,18 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
     } else {
       unawaited(_syncFreeze());
     }
+  }
+
+  /// A surface that reported itself with [setCovered] now hides the whole
+  /// dashboard, drawn: the freeze it asked for need not wait out its beat.
+  /// An opened camera view says so once it has slid all the way in. The
+  /// dashboard then leaves the frame while the view's tiles are still
+  /// connecting, and not a second later with every picture up, when the
+  /// change of surface that goes with it shows as a blink.
+  void coverPainted() {
+    if (!(_freezeDelay?.isActive ?? false)) return;
+    _freezeDelay?.cancel();
+    if (_wantFrozen && !_frozen) unawaited(_syncFreeze());
   }
 
   /// Keepalive while frozen: a hidden page's timers are throttled (hard,
@@ -1659,6 +1797,7 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
     unawaited(prepareLoad(url));
     bus.publish(PageChanged(url: url));
     unawaited(_applyPendingLocalStorage());
+    _watchLoginPage();
     final loaded = Uri.tryParse(url);
     if (loaded != null && isHomeAssistantOrigin(loaded)) {
       unawaited(_captureHaSession());
@@ -1696,7 +1835,7 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
     // first load has already been redirected to the HA login page, and a
     // reload there re-shows the login form — the frontend only reads the
     // just-restored auth tokens when it loads a real dashboard URL.
-    final target = _settings.get(defs.startUrl);
+    final target = pageStartUrl;
     if (target.isEmpty) {
       await runJs('location.reload()');
     } else {
@@ -1756,6 +1895,121 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
     _scheduleErrorReload();
   }
 
+  /// Whether the page is Home Assistant's login page, sent there by this
+  /// Home Assistant's own frontend.
+  bool get _onLoginPage {
+    if (!isHaLoginPage(_currentUrl)) return false;
+    final origin = _origin(_currentUrl);
+    // Not isHomeAssistantOrigin, which holds for whatever page is on
+    // screen: that page's origin is the dashboard origin.
+    return [pageStartUrl, _settings.get(defs.haUrl).trim()].any(
+      (url) =>
+          _origin(url) == origin ||
+          _origin(urlMapper?.call(url) ?? url) == origin,
+    );
+  }
+
+  /// The page the login page on screen leads back to, else the start page.
+  /// The start page is named by its own address and not by the proxy's, so
+  /// Compass still knows it for the start page (see [lastPageLoad]).
+  String get _loginReturnUrl {
+    final start = pageStartUrl;
+    final back = haLoginReturnUrl(_currentUrl);
+    return back == null || back == (urlMapper?.call(start) ?? start)
+        ? start
+        : back;
+  }
+
+  /// Whether the kiosk should take the page off the login page by itself.
+  bool get _wantsLoginRetry {
+    if (!_onLoginPage || loadFailed.value) return false;
+    if (!_settings.get(defs.haAutoLogin)) return false;
+    final String token = haTokenOverride?.call() ?? _settings.get(defs.haToken);
+    return token.trim().isNotEmpty;
+  }
+
+  /// The wait before each load that takes the page off the login page. The
+  /// last one repeats. A token Home Assistant refuses comes back to the
+  /// login page every time, and Home Assistant counts each try as a failed
+  /// login, so the waits get long.
+  @visibleForTesting
+  List<Duration> loginRetryWaits = const [
+    Duration(seconds: 1),
+    Duration(minutes: 1),
+    Duration(minutes: 5),
+    Duration(minutes: 15),
+    Duration(minutes: 30),
+  ];
+
+  /// How long a login page someone touched or typed in is left alone.
+  @visibleForTesting
+  Duration loginActivityHold = const Duration(minutes: 2);
+
+  Timer? _loginRetry;
+  int _loginRetries = 0;
+
+  void _cancelLoginRetry() {
+    _loginRetry?.cancel();
+    _loginRetry = null;
+  }
+
+  /// Home Assistant's login page on a dashboard that signs in by itself
+  /// means the frontend had no session when it loaded or had it refused
+  /// (issue #2095). The auto-login script has stored one again by now, but
+  /// the login form never reads it, so the dashboard is loaded again.
+  ///
+  /// [_loginRetries] starts over only once the dashboard is connected: a
+  /// refused token loads the dashboard first and then comes back here.
+  void _watchLoginPage() {
+    if (!_wantsLoginRetry) {
+      _cancelLoginRetry();
+      return;
+    }
+    // Before the check below: a login page reloaded while a retry waits is
+    // a new document with nothing watching it.
+    unawaited(runJs(loginActivityScript));
+    if (_loginRetry?.isActive ?? false) return;
+    final step = _loginRetries.clamp(0, loginRetryWaits.length - 1);
+    _loginRetry = Timer(loginRetryWaits[step], () => unawaited(_leaveLogin()));
+  }
+
+  Future<void> _leaveLogin() async {
+    if (!_wantsLoginRetry) return;
+    final generation = _webViewGeneration;
+    var state = 'unknown';
+    try {
+      final answer = await _eval(
+        loginStateJs(loginActivityHold),
+      ).timeout(javaScriptTimeout);
+      state = '$answer'.replaceAll('"', '');
+    } catch (_) {
+      // A page that does not answer is loaded again all the same.
+    }
+    // Someone else moved the page, or put another retry in its place,
+    // while it was asked.
+    if (generation != _webViewGeneration || !_wantsLoginRetry) return;
+    if (_loginRetry?.isActive ?? false) return;
+    if (state == 'busy') {
+      _loginRetry = Timer(loginActivityHold, () => unawaited(_leaveLogin()));
+      return;
+    }
+    _loginRetries++;
+    final target = _loginReturnUrl;
+    if (target.isEmpty) return;
+    final why = switch (state) {
+      'refused' => 'Home Assistant refused the access token',
+      'missing' => 'the page had no stored session',
+      'present' => 'the page did not use its stored session',
+      _ => 'the reason is not known',
+    };
+    log.warn(
+      name,
+      'the dashboard is on the Home Assistant login page ($why); '
+      'loading $target (try $_loginRetries)',
+    );
+    await loadUrl(target);
+  }
+
   /// The pending retry of a failed load, and how long the next wait is.
   Timer? _errorReload;
   int _errorReloadAttempt = 0;
@@ -1793,6 +2047,7 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
   @override
   Future<void> dispose() async {
     _errorReload?.cancel();
+    _cancelLoginRetry();
     _freezeDelay?.cancel();
     _freezeKeepAlive?.cancel();
     _cameraPauseDelay?.cancel();
@@ -1840,9 +2095,17 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
       log.info(name, 'not loading $url: no dashboard view in use');
       return;
     }
+    // A native dashboard is drawn by the app: the WebView can only show
+    // an error page for its link.
+    if (isNativeDashboardLink(url)) {
+      log.info(name, 'not loading $url: a native dashboard link');
+      return;
+    }
     // An explicit navigation targets the main WebView; an overlay page
     // sitting above it would make the navigation invisible.
     dismissOverlay();
+    _cancelLoginRetry();
+    notePageLoad(url);
     final mapped = urlMapper?.call(url) ?? url;
     await prepareLoad(mapped);
     if (await reloadIfOwnFragmentUrl(mapped)) return;
@@ -2001,6 +2264,31 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
     await runJs(colorSchemeSetJs(dark: dark));
   }
 
+  /// The document-start script group that sets the Home Assistant
+  /// frontend's light or dark (see haColorSchemeJs).
+  static const haSchemeGroup = 'ks-ha-scheme';
+
+  /// Home Assistant renders light or dark per [dark] on this device, or
+  /// its own choice when null: the page on screen switches at once, and
+  /// the document-start script is swapped so the next load starts on it.
+  Future<void> setHaDark(bool? dark) async {
+    final controller = _controller;
+    if (controller == null) return;
+    try {
+      await controller.removeUserScriptsByGroupName(groupName: haSchemeGroup);
+      await controller.addUserScript(
+        userScript: UserScript(
+          groupName: haSchemeGroup,
+          source: haColorSchemeJs(dark: dark),
+          injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+        ),
+      );
+    } catch (e) {
+      log.debug(name, 'Home Assistant color scheme not swapped: $e');
+    }
+    await runJs(haColorSchemeSetJs(dark: dark));
+  }
+
   /// Whether the dashboard WebView skips the HTTP cache right now: always
   /// with Disable cache on, otherwise while a custom page is the target.
   bool _freshLoads = false;
@@ -2020,7 +2308,33 @@ class BrowserManager extends Manager with WidgetsBindingObserver {
   /// the dashboard WebView, and the managed Home Assistant connection
   /// serves them.
   bool isCustomPageOrigin(Uri url) =>
-      url.hasAuthority && customPageOrigins.contains(url.origin);
+      // Uri.origin throws for anything but http and https, such as a
+      // ks://dashboard link.
+      (url.isScheme('http') || url.isScheme('https')) &&
+      url.host.isNotEmpty &&
+      customPageOrigins.contains(url.origin);
+
+  /// The origins whose pages may learn who Face Recognition sees at the
+  /// kiosk through the JS API: Home Assistant's, its loopback form while
+  /// the secure context proxy is on, and the servers of the custom pages.
+  /// Any other site on screen, an external start URL included, never does.
+  Set<String> get faceRecognitionOrigins {
+    String? origin(String url) {
+      final uri = Uri.tryParse(url.trim());
+      return uri != null &&
+              (uri.isScheme('http') || uri.isScheme('https')) &&
+              uri.host.isNotEmpty
+          ? uri.origin
+          : null;
+    }
+
+    final base = _settings.get(defs.haUrl).trim();
+    return {
+      ?origin(base),
+      if (base.isNotEmpty) ?origin(urlMapper?.call(base) ?? base),
+      ...customPageOrigins,
+    };
+  }
 
   /// Whether [url] is a custom page, in Home Assistant or on another
   /// server.
@@ -2113,13 +2427,32 @@ return n;
     } catch (_) {}
   }
 
-  /// Evaluate JavaScript and return its stringified result — the REPL in
+  /// Evaluate JavaScript and return its stringified result, for the REPL in
   /// the console panels. Null when no WebView is attached.
   Future<String?> eval(String code) async {
     final controller = _controller;
     if (controller == null) return null;
     final result = await _eval(code).timeout(javaScriptTimeout);
     return '$result';
+  }
+
+  /// Whether [callAsync] has an attached WebView or test override to run on.
+  bool get canCallAsync => _controller != null || evalOverride != null;
+
+  /// Runs async [functionBody] in the current page and returns its resolved
+  /// value or null when no WebView is attached or the document changes.
+  Future<Object?> callAsync(
+    String functionBody, {
+    required Duration timeout,
+  }) async {
+    final override = evalOverride;
+    if (override != null) return override(functionBody).timeout(timeout);
+    final controller = _controller;
+    if (controller == null) return null;
+    final res = await controller
+        .callAsyncJavaScript(functionBody: functionBody)
+        .timeout(timeout);
+    return res?.error != null ? null : res?.value;
   }
 
   /// Force the Home Assistant frontend to re-establish its WebSocket.
@@ -2298,6 +2631,9 @@ return n;
     }
     _rendererDeadChecks = 0;
     if (state != 'none') _clearDuraSpeedNotice();
+    // Signed in for real: the next login page is a new case.
+    if (state == 'connected') _loginRetries = 0;
+    if (state == 'other') _watchLoginPage();
     // Only a Home Assistant page that is not talking to Home Assistant is
     // this watchdog's business: the loaded frontend with a dead connection,
     // and the launch screen that never got one. Anything else is somebody
@@ -2474,14 +2810,16 @@ return n;
   /// Chromium's own pages are not targets. A failed navigation can leave
   /// `chrome-error://chromewebdata/` (or `about:blank`) as the committed
   /// URL, and re-navigating to that would "recover" the kiosk onto the
-  /// error page it is already showing.
+  /// error page it is already showing. Home Assistant's login page is not
+  /// one either: only the page it leads back to signs in (issue #2095).
   String get _recoveryUrl {
     final last = _currentUrl;
     final usable =
         last.isNotEmpty &&
         !last.startsWith('chrome-error') &&
         !last.startsWith('about:');
-    return usable ? last : startUrl;
+    if (!usable) return pageStartUrl;
+    return _onLoginPage ? _loginReturnUrl : last;
   }
 
   /// Load the dashboard again, now — the offline notice's Retry button, and

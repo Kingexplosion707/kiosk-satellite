@@ -165,6 +165,18 @@ void main() {
       );
       expect(
         describeGestureAction({
+          'type': 'native_dashboard',
+          'path': 'home',
+          'view': 'laundry',
+        }),
+        'Go to home/laundry',
+      );
+      expect(
+        describeGestureAction({'type': 'native_dashboard', 'path': 'home'}),
+        'Go to home',
+      );
+      expect(
+        describeGestureAction({
           'type': 'ha_service',
           'domain': 'light',
           'service': 'turn_on',
@@ -282,6 +294,7 @@ void main() {
         'alarmStop',
         'alarmSnooze',
         'openAlarms',
+        'openNativeDashboard',
         'intercomCall',
         'intercomOpen',
         'intercomAnswer',
@@ -329,6 +342,30 @@ void main() {
       await Future<void>.delayed(Duration.zero);
     }
 
+    test('a quiet action reports only a failure', () async {
+      await build(
+        '[]',
+        haFailure: 'refused',
+        haRefuses: (p) => p['service'] == 'no',
+      );
+      Future<void> run(String service) async {
+        await gestures.runGestureAction({
+          'type': 'ha_service',
+          'domain': 'light',
+          'service': service,
+          'entityId': 'light.porch',
+          'quiet': true,
+        });
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      await run('toggle');
+      expect(outcomes, isEmpty, reason: 'the success stays quiet');
+      await run('no');
+      expect(outcomes.single.ok, isFalse, reason: 'a failure still says why');
+      expect(executed.first.$2.containsKey('quiet'), isFalse);
+    });
+
     test('plugin gestures route stable IDs and report completion', () async {
       await build(
         '[{"id":"g1","trigger":{"type":"corner_taps","corner":"tl","taps":3},"action":{"type":"plugin_action","pluginId":"hello-world","command":"show","pluginName":"Hello World","title":"Show window"}}]',
@@ -355,8 +392,33 @@ void main() {
       await fire('g1');
       expect(executed, hasLength(1));
       expect(executed.single.$1, 'haNavigate');
-      expect(executed.single.$2, {'path': 'lovelace/0'});
+      expect(executed.single.$2, {'path': 'lovelace/0', 'linkPage': true});
     });
+
+    test(
+      'a native dashboard opens with nothing over it (issue #2101)',
+      () async {
+        await build('[]');
+        const action = {
+          'type': 'native_dashboard',
+          'path': 'home',
+          'view': 'laundry',
+        };
+        expect((await gestures.runPluginSettingAction(action)).ok, isTrue);
+        expect(executed.map((e) => e.$1), [
+          'stopScreensaver',
+          'hideCameraView',
+          'openNativeDashboard',
+        ]);
+        expect(executed.last.$2, {'path': 'home', 'view': 'laundry'});
+
+        // The role check every native dashboard goes through still decides.
+        executed.clear();
+        gestures.roleAllowsAction = (a) => a['type'] != 'native_dashboard';
+        expect((await gestures.runPluginSettingAction(action)).ok, isFalse);
+        expect(executed, isEmpty);
+      },
+    );
 
     test('an unknown id runs nothing', () async {
       await build('[]');
@@ -814,6 +876,49 @@ void main() {
       expect(executed.single.$1, 'stopScreensaver');
     });
 
+    test('over a screensaver only chosen people dismiss, only fingers for '
+        'the chosen people run', () async {
+      await build(
+        '[{"id":"clap","trigger":{"type":"claps","claps":2},'
+        '"action":{"type":"screensaver_stop"}},'
+        '{"id":"five","trigger":{"type":"fingers","fingers":5},'
+        '"action":{"type":"screensaver_stop"}}]',
+      );
+      for (final entry in {
+        defs.groundControlEnabled: true,
+        defs.cameraEnabled: true,
+        defs.visionMatchEnabled: true,
+        defs.screensaverDismissOnFace: true,
+        defs.screensaverFaceLock: true,
+      }.entries) {
+        await settings.set(entry.key, entry.value);
+      }
+      await settings.set(defs.screensaverFaceWho, 'allowed');
+      gestures.faceUnlocksScreensaverGesture = (ids) => ids.contains('ana');
+      bus.publish(const ScreensaverStateChanged(active: true));
+      await Future<void>.delayed(Duration.zero);
+      await fire('clap');
+      // Finger gesture with nobody allowed in view is skipped too.
+      await fire('five');
+      expect(executed, isEmpty);
+      bus.publish(
+        const FaceInViewChanged(
+          id: 'ana',
+          name: 'Ana',
+          people: [(id: 'ana', name: 'Ana')],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      await fire('five');
+      await fire('clap');
+      expect([for (final e in executed) e.$1], ['stopScreensaver']);
+      // With the screensaver gone, every gesture runs again.
+      bus.publish(const ScreensaverStateChanged(active: false));
+      await Future<void>.delayed(Duration.zero);
+      await fire('clap');
+      expect(executed, hasLength(2));
+    });
+
     test('app_launcher opens the launcher overlay (issue #318)', () async {
       await build(
         '[{"id":"g1","trigger":{"type":"corner_taps","corner":"br",'
@@ -869,6 +974,63 @@ void main() {
       expect(executed, hasLength(3));
       await show(1, 2);
       expect(executed, hasLength(4));
+    });
+
+    test('role-based finger gesture gate runs a finger gesture only while '
+        'an allowed role is active or recognized in view', () async {
+      await build(
+        '[{"id":"two","trigger":{"type":"fingers","fingers":2},'
+        '"action":{"type":"screensaver"}}]',
+      );
+      for (final (def, value) in <(defs.SettingDef<bool>, bool)>[
+        (defs.cameraEnabled, true),
+        (defs.groundControlEnabled, true),
+        (defs.visionMatchEnabled, true),
+        (defs.visionMatchFaceDetection, true),
+        (defs.visionMatchFaceRecognition, true),
+      ]) {
+        await settings.set(def, value);
+      }
+      await settings.set(defs.handGestureHoldSeconds, 0);
+      var guestAllows = false;
+      gestures.fingersAllowedForFaces = (ids) =>
+          guestAllows || ids.contains('ana');
+      Future<void> show(int hands, int? fingers) async {
+        bus.publish(PalmDetected(hands: hands, fingers: fingers));
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      Future<void> see(List<({String id, String name})> people) async {
+        bus.publish(
+          FaceInViewChanged(
+            id: people.isEmpty ? null : people.first.id,
+            name: people.isEmpty ? '' : people.first.name,
+            people: people,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      // Nobody recognized while Guest forbids gestures: skipped.
+      await show(1, 2);
+      expect(executed, isEmpty);
+      await show(0, null);
+      // Someone whose role forbids gestures: skipped.
+      await see([(id: 'leo', name: 'Leo')]);
+      await show(1, 2);
+      expect(executed, isEmpty);
+      await show(0, null);
+      // An allowed user whose role grants gestures in view: it runs.
+      await see([(id: 'leo', name: 'Leo'), (id: 'ana', name: 'Ana')]);
+      await show(1, 2);
+      expect(executed.map((e) => e.$1), ['startScreensaver']);
+      await show(0, null);
+      // Guest role granting gestures: it runs with nobody recognized.
+      await see([]);
+      guestAllows = true;
+      await show(1, 2);
+      expect(executed, hasLength(2));
     });
 
     test(
@@ -1016,11 +1178,12 @@ void main() {
       await show();
       expect(executed, isEmpty);
       await settings.set(defs.lockdownEnabled, false);
-      await settings.set(defs.kioskEnabled, true);
-      await settings.set(defs.kioskDisableGestures, true);
+      gestures.fingerCameraArmed = () => false;
+      gestures.fingersAllowedForFaces = (_) => false;
       await show();
       expect(executed, isEmpty);
-      await settings.set(defs.kioskDisableGestures, false);
+      gestures.fingerCameraArmed = () => true;
+      gestures.fingersAllowedForFaces = (_) => true;
       await show();
       expect(executed, hasLength(1));
     });
@@ -1054,17 +1217,18 @@ void main() {
         expect(executed.map((e) => e.$1), ['showAppLauncher']);
       });
 
-      test('lockdown and kiosk Disable Gestures silence them', () async {
+      test('lockdown and role gesture gate silence them', () async {
         await build(mappings);
         await settings.set(defs.lockdownEnabled, true);
         await trigger('other-plugin', 'hardwareKey');
         expect(executed, isEmpty);
         await settings.set(defs.lockdownEnabled, false);
-        await settings.set(defs.kioskEnabled, true);
-        await settings.set(defs.kioskDisableGestures, true);
+        gestures.fingerCameraArmed = () => false;
+        gestures.touchAndClapsAllowed = () => false;
         await trigger('other-plugin', 'hardwareKey');
         expect(executed, isEmpty);
-        await settings.set(defs.kioskDisableGestures, false);
+        gestures.fingerCameraArmed = () => true;
+        gestures.touchAndClapsAllowed = () => true;
         await trigger('other-plugin', 'hardwareKey');
         expect(executed, hasLength(1));
       });
@@ -1093,7 +1257,7 @@ void main() {
           expect(executed, isEmpty);
           await settings.set(defs.lockdownEnabled, false);
           await settings.set(defs.kioskEnabled, true);
-          await settings.set(defs.kioskDisableGestures, true);
+          gestures.touchAndClapsAllowed = () => false;
           expect((await gestures.runPluginSettingAction(action)).ok, isTrue);
           expect(executed.map((e) => e.$1), ['showAppLauncher']);
         },
@@ -1293,7 +1457,7 @@ void main() {
       expect(mic.hasListener, isTrue, reason: 'a claps mapping opens the mic');
       await hear(clapScene(2, Random(20)));
       expect(executed.single.$1, 'haNavigate');
-      expect(executed.single.$2, {'path': 'lovelace/0'});
+      expect(executed.single.$2, {'path': 'lovelace/0', 'linkPage': true});
     });
 
     test('no clap mappings never opens the mic', () async {
@@ -1339,10 +1503,10 @@ void main() {
       expect(mic.hasListener, isTrue);
     });
 
-    test('kiosk Disable Gestures covers claps too', () async {
+    test('role gesture gate covers claps too', () async {
       await build(clapMapping);
+      gestures.touchAndClapsAllowed = () => false;
       await settings.set(defs.kioskEnabled, true);
-      await settings.set(defs.kioskDisableGestures, true);
       await settle();
       expect(mic.hasListener, isFalse);
     });

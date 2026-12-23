@@ -1,5 +1,7 @@
+import { orderable } from './orderable.js';
 import { isHeadless } from './headless.js';
 import { renderTlsSettings } from './tls.js';
+import { renderDashboardList } from './native_dashboards.js';
 import { localizeSetting, voiceText, esphomeError, esphomeDeviceIdentity, esphomeText, launcherText, kioskText, intercomText, intercomError, cameraText, cameraError, cameraResolutionNotice, screensaverText, deviceText, haText, screenAudioText, haConnectionError, settingsPageText, setupImportError, t } from './localization.js';
 import { preserveDraft } from './drafts.js';
 import { beginLiveRender, endLiveRender, watchUpdates } from './live.js';
@@ -12,7 +14,7 @@ import {
 } from './audio.js';
 import { MIC_GROUP_NOTE, cameraAction, cameraIcon, exportFileName } from './cameras.js';
 import { $, api, cacheSettings, cmd, depSatisfied, state, syncOffRows } from './core.js';
-import { readOnlyRow, renderAnalyticsIntro, renderUpdateHelper, renderUpdateSourceDocs } from './device.js';
+import { readOnlyRow, renderAnalyticsIntro, renderBatterySaverPage, renderUpdateHelper, renderUpdateSourceDocs } from './device.js';
 import { adbHint, permissionSpecs } from './permissions.js';
 import { renderServicePage } from './service.js';
 import { renderShizukuPage } from './shizuku.js';
@@ -23,6 +25,7 @@ import {
   updateAdaptiveVolumeRows,
   updateCameraFacingsRow,
   updateCameraGrantNotice,
+  updateCameraAnalysisNotice,
   updateCameraSnapshotPanel,
   updateClockNightRows,
   updateDimModeNotice,
@@ -43,18 +46,21 @@ import {
   updateSonosPage,
   updateMusicLibraryPage,
   updateMaValidateRow,
+  updateSendspinPairingRow,
 } from './panels.js';
 import { applyManagedBanners, renderFleetPage } from './fleetsync.js';
 import { decorateAnnouncementsPage, renderIntercomPage } from './intercom.js';
 import { renderAlarmsPage } from './alarms.js';
 import { renderCalendarPage } from './calendar.js';
+import { refreshTodoPage, renderTodoPage } from './todo.js';
+import { openGuestRolePermissions, refreshUsersPage, renderUsersPage } from './users.js';
 import { renderTimersPage } from './timers.js';
 import { renderCustomPagesPage } from './custom_pages.js';
 import { renderUrlFilterPage } from './url_filter.js';
 import { renderPluginScreensaverEntry } from './plugins.js';
 import { askImportOptions } from './pickers.js';
 import { settingRow, syncGatedRows } from './rows.js';
-import { applySubpageView, currentPath, setCurrentPath, subpageEntry, refreshNavigationText } from './tabs.js';
+import { applySubpageView, currentPath, setCurrentPath, showTab, subpageEntry, refreshNavigationText } from './tabs.js';
 import { showScanDiagnostic, showWatchedEntities } from './views.js';
 import {
   dashboardPathOfUrl,
@@ -64,8 +70,7 @@ import {
   loadDashboards,
   pickDashboard,
 } from './dashboard_picker.js';
-import { loadVsPermissions, renderVsControls } from './vs.js';
-import { REALTIME_PROVIDER_SETTINGS, VS_SELECT_SETTINGS, renderNativeVs, vsMigrationNotice } from './vs_native.js';
+import { REALTIME_PROVIDER_SETTINGS, VS_SELECT_SETTINGS, loadVsPermissions, renderNativeVs } from './vs_native.js';
 import { mountWakeActivations } from './wake_activations.js';
 import { banner, copyBox, hintRow, messageBox, showToast } from './widgets.js';
 
@@ -206,7 +211,7 @@ const liveSettings = new Map();
 const renderedSettings = new Map();
 const layoutSettings = new Set([
   'ui.language',
-  'launcher.auto_return', 'home.enabled',
+  'launcher.auto_return', 'launcher.return_button', 'home.enabled',
   'browser.auto_reload_on_error', 'screensaver.dismiss_on_motion',
   'screensaver.dismiss_on_face', 'screensaver.dismiss_on_person', 'person.sensor',
   'screen.adaptive_brightness', 'screensaver.clock_night',
@@ -236,6 +241,11 @@ const runtimeStateSettings = new Set([
   'alarms.list', 'alarms.runtime',
   // The Calendar page redraws its Calendars card itself.
   'calendar.calendars', 'calendar.hidden',
+  // The To-do page redraws its Lists card itself.
+  'todo.lists', 'todo.hidden', 'todo.sort', 'todo.show_completed', 'todo.last_list',
+  // The Users & Roles page redraws its Users, Roles and This Kiosk rows from usersStatus.
+  'users.directory', 'users.roles', 'users.pins', 'users.ha_tokens', 'users.ma_tokens',
+  'users.default_profile', 'users.allowed_profiles',
 ]);
 // The Announcements and Alarms text to speech rows and Voice Satellite's
 // Play sounds on, each a picker that repaints itself (intercom.js,
@@ -282,6 +292,10 @@ async function flushSettingsUpdates() {
     renderedSettings.set(setting.key, JSON.stringify(setting));
     if (runtimeStateSettings.has(setting.key)) {
       if (setting.key === 'calendar.calendars') renderCalendarPage();
+      if (setting.key === 'todo.lists' || setting.key === 'todo.hidden') refreshTodoPage();
+      if (setting.key.startsWith('users.') && document.querySelector('#tab-users.active')) {
+        refreshUsersPage();
+      }
       continue;
     }
     const shapeChanged = JSON.stringify({ ...previous, value: null })
@@ -291,8 +305,10 @@ async function flushSettingsUpdates() {
     // gate one row in their own card. Their live update can use the same
     // dependency placement as a local save.
     if (!shapeChanged && ['wake_word.background', 'voice.wake_arbitration', 'voice.stop_word',
-      // The Timers page's switches, each gating rows of its own card.
-      'voice.timers_share', 'voice.timer_pills', 'voice.timer_alert_pill', 'voice.timer_speak'].includes(setting.key) && rows.length
+      // The Timers page's switches, each gating rows of its own card, and
+      // Show timers as, which swaps the Full screen view page for the Pills
+      // one in place, as the Player pick swaps its pages.
+      'voice.timers_share', 'timers.display', 'voice.timer_alert_pill', 'voice.timer_speak'].includes(setting.key) && rows.length
         && rows.every(row => row.updateSetting?.() && syncGatedRows(setting.key, row))) {
       continue;
     }
@@ -321,7 +337,15 @@ async function flushSettingsUpdates() {
     // ringing in its own card (issue #991), Video calls reveals Video
     // quality and both Video calls and Answer mode gate Answer with camera
     // on, in place like the switches above.
-    if (!shapeChanged && ['intercom.hangup_key', 'intercom.video', 'intercom.answer_mode'].includes(setting.key)) {
+    // Show progress bar reveals its color and transparency in the Immich
+    // Slideshow card (issue #1522), and Fill the screen reveals Crop around
+    // faces there (issue #1552), in place the same way.
+    if (!shapeChanged && ['intercom.hangup_key', 'intercom.video', 'intercom.answer_mode',
+      'screensaver.immich_progress_bar', 'screensaver.immich_fill',
+      'users.vision_switch', 'users.vision_switch_pin',
+      'users.voice_switch', 'users.voice_switch_pin',
+      'users.show_in_drawer',
+      'users.idle_revert_minutes'].includes(setting.key)) {
       const byKey = Object.fromEntries(state.settings.map(s => [s.key, s]));
       if ((!rows.length && !depSatisfied(setting, byKey)) || (rows.length
           && rows.every(row => row.updateSetting?.() && syncGatedRows(setting.key, row)))) {
@@ -418,6 +442,9 @@ async function flushSettingsUpdates() {
   // repaint off this instead of re-reading the device.
   document.dispatchEvent(new CustomEvent('ks-settings', { detail: changed.map(s => s.key) }));
   syncOffRows();
+  if (changed.some(s => s.key === 'sendspin.enabled' || s.key === 'sendspin.require_pairing')) {
+    updateSendspinPairingRow();
+  }
   if (!rebuild) return;
   liveSettingsRendering = true;
   const restoreDraft = preserveDraft();
@@ -564,10 +591,9 @@ export function syncSubpages(rows) {
     if (!shown) {
       entryOf(sub)?.closest('.card')?.remove();
       panel?.remove();
-      if (open) {
-        applySubpageView(tab, '');
-        setCurrentPath(tab);
-      }
+      // The page on screen went: back to its tab, with the tab's title
+      // and address.
+      if (open) showTab(tab, { push: false, refresh: false });
       continue;
     }
     const fresh = document.createElement('div');
@@ -728,9 +754,10 @@ async function renderSettings({ cached = false } = {}) {
     const panels = render(document.getElementById(tabId), tabCats, tabOpts);
     if (tabId === 'device-settings') {
       renderShizukuPage(panels.get('Shizuku'));
-      const adminEntry = document.querySelector('#device-pages [data-subpage-entry="Remote Administration"]');
+      const afterAdmin = document.querySelector('#device-pages [data-subpage-entry="Battery Saver Mode"]')
+        || document.querySelector('#device-pages [data-subpage-entry="Remote Administration"]');
       const tlsEntry = document.querySelector('#device-pages [data-subpage-entry="TLS"]');
-      if (adminEntry && tlsEntry) adminEntry.closest('.card').after(tlsEntry.closest('.card'));
+      if (afterAdmin && tlsEntry) afterAdmin.closest('.card').after(tlsEntry.closest('.card'));
 
       // Kiosk Satellite Analytics closes the Device page, after the grants,
       // as on the device: its entry row moves out of the gathered pages
@@ -743,12 +770,18 @@ async function renderSettings({ cached = false } = {}) {
         if (entry) analyticsRoot.appendChild(entry.closest('.card'));
       }
       renderAnalyticsIntro(panels.get('Kiosk Satellite Analytics'));
+      renderBatterySaverPage(panels.get('Battery Saver Mode'));
       renderUpdateSourceDocs(panels.get('Updates'));
     }
     if (helperPage) renderUpdateHelper(panels.get('Optional update helper'), helperStatus);
     if (tabId === 'tab-browser') renderUrlFilterPage(panels.get('URL Filter'));
     if (tabId === 'tab-groundcontrol') renderGroundControl(document.getElementById(tabId));
     if (tabId === 'tab-screensaver') renderPluginScreensaverEntry(document.getElementById(tabId), byKey['screensaver.mode']?.value);
+    if (tabId === 'tab-kiosk') renderKioskGuestPermissions(document.getElementById(tabId), byKey);
+    if (tabId === 'tab-nativedashboards') {
+      renderDashboardList(document.getElementById(tabId));
+      renderDashboardBackground(document.getElementById(tabId), byKey);
+    }
   }
 
   // ── Required system permissions (Kiosk and Lockdown tabs) ────────────
@@ -851,10 +884,119 @@ async function renderSettings({ cached = false } = {}) {
           + 'Enable Kiosk Satellite under Accessibility on the tablet.',
         'Open settings on device', openGuard, pollGuard),
     ]);
-    // The App Launcher's group answers for Return automatically alone
-    // (issue #317), so it shows only while that switch is on, following
-    // the toggles in place rather than through a re-render, the same as
-    // the device page.
+    // ── Display per app (issue #1942) ───────────────────────────────────
+    // A row per launcher app with the display it opens on, in a card of
+    // its own under the tab's first, mirroring the device's group. Default
+    // follows Open apps in this display. There while a second display is
+    // connected, which the device is asked each time the settings render
+    // and each time the tab opens.
+    {
+      const tab = document.getElementById('tab-launcher');
+      const heading = document.createElement('h2');
+      heading.className = 'card-title';
+      const card = document.createElement('div');
+      card.className = 'card';
+      tab.append(heading, card);
+      const FOLLOW = 'follow';
+      const setting = (key) => (state.settings || []).find((s) => s.key === key);
+      const parsed = (key, empty) => {
+        try { return JSON.parse(setting(key)?.value || '') || empty; } catch (_) { return empty; }
+      };
+      let displays = [];
+      const paint = () => {
+        heading.textContent = launcherText('Display per app');
+        const apps = parsed('launcher.apps', [])
+          .filter((a) => a && typeof a.package === 'string' && a.package);
+        const picks = parsed('launcher.app_displays', {});
+        const show = setting('launcher.enabled')?.value === true
+          && displays.length > 1 && apps.length > 0;
+        heading.classList.toggle('hidden', !show);
+        card.classList.toggle('hidden', !show);
+        card.replaceChildren();
+        if (!show) return;
+        card.appendChild(hintRow(launcherText('Default follows the display picked above.')));
+        const own = displays.find((d) => d.key === '')?.name || 'Built-in Screen';
+        for (const app of apps) {
+          const pick = typeof picks[app.package] === 'string' ? picks[app.package] : null;
+          const missing = !!pick && !displays.some((d) => d.key === pick);
+          const row = document.createElement('div'); row.className = 'row';
+          const info = document.createElement('div'); info.className = 'info';
+          info.innerHTML = '<div class="name"></div><div class="desc"></div>';
+          info.querySelector('.name').textContent = app.label || app.package;
+          info.querySelector('.desc').textContent = missing
+            ? launcherText('This display is not connected. Apps open on the kiosk display.')
+            : app.package;
+          const sel = document.createElement('select');
+          const option = (value, label) => {
+            const opt = document.createElement('option');
+            opt.value = value; opt.textContent = label;
+            sel.appendChild(opt);
+          };
+          option(FOLLOW, launcherText('Default'));
+          option('d:', own);
+          displays.filter((d) => d.key).forEach((d) => option('d:' + d.key, d.key));
+          if (missing) option('d:' + pick, pick);
+          sel.value = pick === null ? FOLLOW : 'd:' + pick;
+          sel.setAttribute('aria-label', app.label || app.package);
+          sel.addEventListener('change', async () => {
+            const next = { ...parsed('launcher.app_displays', {}) };
+            if (sel.value === FOLLOW) delete next[app.package];
+            else next[app.package] = sel.value.slice(2);
+            const value = JSON.stringify(next);
+            try {
+              const res = await api('/api/settings', { method: 'PATCH',
+                body: JSON.stringify({ 'launcher.app_displays': value }) });
+              const out = await res.json().catch(() => null);
+              if (!res.ok || out?.ok !== true) throw new Error('refused');
+              const saved = setting('launcher.app_displays');
+              if (saved) saved.value = value;
+            } catch (_) {
+              showToast({ title: t('commonSaveFailed', {}, 'Could not save'), kind: 'error' });
+            }
+            paint();
+          });
+          row.append(info, sel);
+          card.appendChild(row);
+        }
+      };
+      const refresh = async () => {
+        try {
+          const r = await cmd('displays');
+          if (r.ok && Array.isArray(r.data)) displays = r.data;
+        } catch (_) { }
+        if (card.isConnected) paint();
+      };
+      // The master switch and the apps change in place, with no re-render.
+      const onSettings = () => {
+        if (!card.isConnected) {
+          document.removeEventListener('ks-settings', onSettings);
+          return;
+        }
+        paint();
+      };
+      document.addEventListener('ks-settings', onSettings);
+      tab.addEventListener('change', (e) => {
+        if (e.target.closest?.('[data-key]')?.dataset.key === 'launcher.enabled') {
+          setTimeout(paint, 50);
+        }
+      });
+      const onRoute = () => {
+        if (!card.isConnected) {
+          document.removeEventListener('ks-route', onRoute);
+          return;
+        }
+        if (tab.classList.contains('active')) refresh();
+      };
+      document.addEventListener('ks-route', onRoute);
+      paint();
+      refresh();
+    }
+
+    // The App Launcher's group answers for Return automatically (issue
+    // #317) and Show return button (issue #2076), so it shows only while
+    // one of them is on, following the toggles in place rather than
+    // through a re-render, the same as the device page. The button on its
+    // own needs the overlay grant alone, which has its own wording then.
     {
       // Wait during media and calls reads other apps' media sessions (issue
       // #1055), which Android shows to no one without Notification access.
@@ -863,23 +1005,28 @@ async function renderSettings({ cached = false } = {}) {
         'Without this the kiosk cannot tell when video or music is playing '
           + 'and comes back anyway. The grant screen appears on the tablet.',
         'Grant on device', grantNotifications, pollNotifications);
-      const launcherGroup = group('tab-launcher', [
-        permRow('Display over other apps',
-          'Kiosk Satellite can bring itself back in the foreground and '
-            + 'notice touches in the other app.',
-          'Without this the kiosk cannot come back on its own, and touches '
-            + 'in the other app go unseen. The grant screen appears on the '
-            + 'tablet.',
-          'Grant on device', grantOverlay, pollOverlay),
-        permRow('Unrestricted battery',
-          'Allows the process to run in the background without being '
-            + 'paused or killed.',
-          'Android may pause the app behind the other one, and a paused '
-            + 'clock never brings the kiosk back. The grant dialog appears '
-            + 'on the tablet.',
-          'Grant on device', grantBattery, pollBattery),
-        mediaRow,
-      ]);
+      const returnRow = permRow('Display over other apps',
+        'Kiosk Satellite can bring itself back in the foreground and '
+          + 'notice touches in the other app.',
+        'Without this the kiosk cannot come back on its own, and touches '
+          + 'in the other app go unseen. The grant screen appears on the '
+          + 'tablet.',
+        'Grant on device', grantOverlay, pollOverlay);
+      const buttonRow = permRow('Display over other apps',
+        'The return button can show over the other app and bring the kiosk '
+          + 'back.',
+        'Without this the return button cannot show over the other app. '
+          + 'The grant screen appears on the tablet.',
+        'Grant on device', grantOverlay, pollOverlay);
+      const batteryRow = permRow('Unrestricted battery',
+        'Allows the process to run in the background without being '
+          + 'paused or killed.',
+        'Android may pause the app behind the other one, and a paused '
+          + 'clock never brings the kiosk back. The grant dialog appears '
+          + 'on the tablet.',
+        'Grant on device', grantBattery, pollBattery);
+      const launcherGroup = group('tab-launcher',
+        [returnRow, buttonRow, batteryRow, mediaRow]);
       const tab = document.getElementById('tab-launcher');
       const on = (key) => {
         const cb = tab.querySelector(
@@ -887,16 +1034,23 @@ async function renderSettings({ cached = false } = {}) {
         return !!cb && cb.checked;
       };
       const sync = () => {
-        const show = on('launcher.enabled') && on('launcher.auto_return');
+        const auto = on('launcher.auto_return');
+        const show = on('launcher.enabled')
+          && (auto || on('launcher.return_button'));
         launcherGroup.forEach((el) => el.classList.toggle('hidden', !show));
-        mediaRow.classList.toggle('hidden', !on('launcher.auto_return_media'));
+        returnRow.classList.toggle('hidden', !auto);
+        buttonRow.classList.toggle('hidden', auto);
+        batteryRow.classList.toggle('hidden', !auto);
+        mediaRow.classList.toggle('hidden',
+          !auto || !on('launcher.auto_return_media'));
       };
       // Delegated: the auto-return row comes and goes with the master
       // switch (dependsOn), so a listener on the row itself would be lost.
       tab.addEventListener('change', (e) => {
         const key = e.target.closest?.('[data-key]')?.dataset.key;
         if (key === 'launcher.enabled' || key === 'launcher.auto_return'
-          || key === 'launcher.auto_return_media') {
+          || key === 'launcher.auto_return_media'
+          || key === 'launcher.return_button') {
           setTimeout(sync, 50);
         }
       });
@@ -1667,7 +1821,8 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
   // Awaited: the panels below read state.cameraPresent from it.
   await updateNoCameraNotice();
   await updateCameraFacingsRow();
-  updateCameraGrantNotice();
+  await updateCameraGrantNotice();
+  updateCameraAnalysisNotice();
   updateCameraSnapshotPanel();
   updateMotionCameraRows();
   updateFaceRows();
@@ -1680,6 +1835,7 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
   updateAutoReloadOverlayNotice();
   updateImmichValidateRow();
   updateMaValidateRow();
+  updateSendspinPairingRow();
   updatePlayerRow();
   updateSonosPage();
   updateMusicLibraryPage();
@@ -1696,6 +1852,10 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
   // The Calendar tab: Open on the kiosk and the Calendars card over the
   // Display and Kiosk rows.
   renderCalendarPage();
+  // The To-do tab: the Lists card over the Display, Editing and Kiosk
+  // rows.
+  renderTodoPage();
+  renderUsersPage();
   // The Timers tab: the timers themselves over the definition rows and
   // the Voice timers group under them.
   await renderTimersPage();
@@ -1929,68 +2089,11 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
       card.appendChild(readOnlyRow(voiceText('Home Assistant not connected'),
         voiceText('Validate the connection under Home Assistant Setup first.'), ''));
       root.appendChild(card);
-    } else if (byKey['voice.runtime']?.value === 'native') {
-      // Native: the kiosk is the satellite. The page is the settings plus
-      // what renderNativeVs adds, the integration's live rows never show.
+    } else {
       render(root, ['Voice Satellite'].filter((c) => (byCat[c] || []).length));
       mountChimeRows();
       mountWakeActivations(root);
       renderNativeVs(root, byKey).catch((error) => console.warn('Voice Satellite page failed', error));
-    } else if (!(byCat['Voice Satellite'] || []).length || !(await (async () => {
-      try {
-        const vs = await (await api('/api/commands/haDetectVoiceSatellite', { method: 'POST', body: '{}' })).json();
-        return vs.ok && vs.data === true;
-      } catch (_) { return false; }
-    })())) {
-      // Not installed: say what Voice Satellite is and hand over the HACS
-      // button (default repository), mirroring the device page.
-      const card = document.createElement('div');
-      card.className = 'card';
-      card.appendChild(readOnlyRow(voiceText('Voice Satellite is not installed in Home Assistant'),
-        t('voiceInstallHelp'), ''));
-      const wrap = document.createElement('div');
-      wrap.style.cssText = 'padding:16px; text-align:center';
-      const a = document.createElement('a');
-      a.href = ((byKey['ha.url']?.value || '').trim().replace(/\/$/, '')) + '/hacs/repository/1159616380';
-      a.target = '_blank';
-      a.rel = 'noreferrer';
-      const img = document.createElement('img');
-      img.src = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIGhlaWdodD0iNDAiIGFyaWEtbGFiZWw9Ik9wZW4gSEFDUyByZXBvc2l0b3J5IG9uIE15IEhvbWUgQXNzaXN0YW50IiBzdHlsZT0iYm9yZGVyLXJhZGl1czoyNHB4O3dpZHRoOmF1dG8iIHZpZXdCb3g9IjAgMCA2OTcgOTYiPjx0aXRsZT5PcGVuIEhBQ1MgcmVwb3NpdG9yeSBvbiBNeSBIb21lIEFzc2lzdGFudDwvdGl0bGU+PHJlY3Qgd2lkdGg9IjY5NyIgaGVpZ2h0PSI5NiIgZmlsbD0iIzE4YmNmMiIgcng9IjQ4Ii8+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTUzLjI3IDYwLjZjNi45NiAwIDExLjkyLTUuMDIgMTEuOTItMTIuMDkgMC03LjEtNC45Ni0xMi4xMy0xMi4wMi0xMi4xMy03LjA0IDAtMTIgNC45OS0xMiAxMi4xMyAwIDcuMDcgNC45OSAxMi4wOSAxMi4xIDEyLjA5bTAtNC4xOWMtNC4zNiAwLTcuNDEtMy4yOC03LjQxLTcuOSAwLTQuNjYgMy4wMi03Ljk0IDcuMzEtNy45NCA0LjMyIDAgNy4zMyAzLjI4IDcuMzMgNy45NCAwIDQuNjItMi45OCA3LjktNy4yMyA3LjltMTYuMzEgMy43OWg0LjU5di03Ljc3aDQuNDljNC43MiAwIDguMDctMy4yOSA4LjA3LTcuODcgMC00LjU5LTMuNDgtNy44OC04LjQ0LTcuODRsLTQuNjYuMDNoLTQuMDVabTguNjEtMTkuMjZjMi4yOC0uMDQgMy44OSAxLjQ3IDMuODkgMy42MiAwIDIuMTQtMS40OCAzLjY1LTMuNTIgMy42NWgtNC4zOXYtNy4yN1pNOTAuNDUgNjAuMmgxNC45OHYtNC4xOUg5NS4wNHYtNS42Nmg4Ljg0di00LjA5aC04Ljg0di01LjMyaDEwLjI1di00LjE5SDkwLjQ1Wm0yMC40IDAgNC41OS4wM1Y0NC4xMkwxMjcuMSA2MC4yaDQuNTZWMzYuNzVoLTQuNTZ2MTUuODFsLTExLjQ2LTE1LjgxaC00Ljc5Wm0zNS4yMSAwIDQuNTkuMDN2LTkuOTFoMTAuODV2OS44OGg0LjU5VjM2Ljc1aC00LjU5djkuMzVoLTEwLjg1di05LjM1bC00LjU5LS4wM1ptMjMuNTIgMGg0Ljg2bDEuOTctNS4xNmg5LjcybDEuOTcgNS4xNmg0Ljg2bC05LjI0LTIzLjQ1aC00LjlabTguMzctOS4yMSAzLjMyLTguNjUgMy4zMiA4LjY1Wm0yNy45OCA5LjYxYzQuODUgMCA4Ljg3LTIuODEgMTAuNTUtNi45M2wtNC4yNi0xLjU0Yy0xLjE3IDIuNTQtMy4zNSA0LjMyLTYuMjMgNC4zMi00LjE1IDAtNy4xLTMuMjktNy4xLTcuOTggMC00LjY1IDIuOTItNy45MyA3LTcuOTMgMi43OCAwIDUuMDkgMS42NCA2LjI3IDQuMTJsNC4yNS0xLjU4Yy0xLjcxLTMuOTktNS42OS02LjczLTEwLjUyLTYuNzMtNi44NyAwLTExLjY5IDUuMDItMTEuNjkgMTIuMTIgMCA3LjExIDQuODYgMTIuMTMgMTEuNzMgMTIuMTNtMjIuNDcgMGM1LjQ2IDAgOC41NS0yLjc1IDguNTUtNi45MyAwLTMuMTItMi4zMi01LjktNi4zNy02LjlMMjI3LjUgNDZjLTEuNzQtLjQ0LTIuODEtMS4yNC0yLjgxLTIuNzIgMC0xLjg0IDEuMzQtMi45NSAzLjU4LTIuOTUgMi4xOCAwIDMuNjUgMS4yNCA0LjE5IDIuNzVsNC40NS0xLjM3Yy0xLjI0LTMuMjktNC4wMi01LjM2LTguNTEtNS4zNi01LjM2IDAtOC40IDIuNjEtOC40IDcuMDMgMCAzLjQ5IDIuMzQgNS43IDUuNzkgNi41N2wzLjA1LjhjMi4wOC41MSAzLjMyIDEuNTQgMy4zMiAzLjAyIDAgMS43MS0xLjY1IDIuODgtNC4wMiAyLjg1LTIuMjUtLjA0LTMuNzYtMS4yOC00LjMzLTIuODJsLTQuNDggMS4zNGMuNjcgMi44OCA0LjMyIDUuNDYgOS4wNyA1LjQ2bTIxLjc4LS40aDQuNTl2LTguMzFoMy41Mmw0Ljc5IDguMzFoNS4xOWwtNS40My05LjExYzIuNzItMS4yMSA0LjQ5LTMuNjkgNC40OS02Ljc3IDAtNC40NS0zLjQ4LTcuNjQtOC40NC03LjZsLTQuNjYuMDNoLTQuMDVabTguNTEtMTkuMjZjMi4yOCAwIDMuODggMS4zNyAzLjg4IDMuMzggMCAxLjk4LTEuNiAzLjM4LTMuNjUgMy4zOGgtNC4xNXYtNi43NlptMTMuNzcgMTkuMjZoMTQuOTd2LTQuMTloLTEwLjM4di01LjY2aDguODR2LTQuMDloLTguODR2LTUuMzJoMTAuMjV2LTQuMTloLTE0Ljg0Wm0yMC40IDBoNC41OXYtNy43N2g0LjQ5YzQuNzIgMCA4LjA3LTMuMjkgOC4wNy03Ljg3IDAtNC41OS0zLjQ4LTcuODgtOC40NC03Ljg0bC00LjY2LjAzaC00LjA1Wm04LjYxLTE5LjI2YzIuMjgtLjA0IDMuODggMS40NyAzLjg4IDMuNjIgMCAyLjE0LTEuNDcgMy42NS0zLjUxIDMuNjVoLTQuMzl2LTcuMjdabTIyLjk4IDE5LjY2YzYuOTcgMCAxMS45Mi01LjAyIDExLjkyLTEyLjA5IDAtNy4xLTQuOTUtMTIuMTMtMTIuMDItMTIuMTMtNy4wNCAwLTEyIDQuOTktMTIgMTIuMTMgMCA3LjA3IDUgMTIuMDkgMTIuMSAxMi4wOW0wLTQuMTljLTQuMzYgMC03LjQxLTMuMjgtNy40MS03LjkgMC00LjY2IDMuMDItNy45NCA3LjMxLTcuOTQgNC4zMiAwIDcuMzMgMy4yOCA3LjMzIDcuOTQgMCA0LjYyLTIuOTggNy45LTcuMjMgNy45bTI0LjE5IDQuMTljNS40NiAwIDguNTQtMi43NSA4LjU0LTYuOTMgMC0zLjEyLTIuMzEtNS45LTYuMzctNi45bC0zLjA4LS43N2MtMS43NC0uNDQtMi44MS0xLjI0LTIuODEtMi43MiAwLTEuODQgMS4zNC0yLjk1IDMuNTgtMi45NSAyLjE4IDAgMy42NSAxLjI0IDQuMTkgMi43NWw0LjQ1LTEuMzdjLTEuMjQtMy4yOS00LjAyLTUuMzYtOC41LTUuMzYtNS4zNiAwLTguNDEgMi42MS04LjQxIDcuMDMgMCAzLjQ5IDIuMzQgNS43IDUuNzkgNi41N2wzLjA1LjhjMi4wOC41MSAzLjMyIDEuNTQgMy4zMiAzLjAyIDAgMS43MS0xLjY0IDIuODgtNC4wMiAyLjg1LTIuMjUtLjA0LTMuNzUtMS4yOC00LjMyLTIuODJsLTQuNDkgMS4zNGMuNjcgMi44OCA0LjMyIDUuNDYgOS4wOCA1LjQ2bTEzLjEzLS40aDQuNTlWMzYuNzVoLTQuNTlabTE1LjMxIDBoNC41OVY0MC45NGg3di00LjE5aC0xOC42M3Y0LjE5aDcuMDRabTI1Ljk5LjRjNi45NyAwIDExLjkzLTUuMDIgMTEuOTMtMTIuMDkgMC03LjEtNC45Ni0xMi4xMy0xMi4wMy0xMi4xMy03LjAzIDAtMTEuOTkgNC45OS0xMS45OSAxMi4xMyAwIDcuMDcgNC45OSAxMi4wOSAxMi4wOSAxMi4wOW0wLTQuMTljLTQuMzUgMC03LjQtMy4yOC03LjQtNy45IDAtNC42NiAzLjAxLTcuOTQgNy4zLTcuOTQgNC4zMiAwIDcuMzQgMy4yOCA3LjM0IDcuOTQgMCA0LjYyLTIuOTggNy45LTcuMjQgNy45bTE2LjMyIDMuNzloNC41OXYtOC4zMWgzLjUxbDQuOCA4LjMxaDUuMTlsLTUuNDMtOS4xMWMyLjcxLTEuMjEgNC40OS0zLjY5IDQuNDktNi43NyAwLTQuNDUtMy40OC03LjY0LTguNDQtNy42bC00LjY2LjAzaC00LjA1Wm04LjUxLTE5LjI2YzIuMjcgMCAzLjg4IDEuMzcgMy44OCAzLjM4IDAgMS45OC0xLjYxIDMuMzgtMy42NSAzLjM4aC00LjE1di02Ljc2Wm0xOS43NiAxOS4yNmg0LjU5di05LjkybDguMzEtMTMuNTNoLTUuMjNsLTUuMzkgOS4wMS01LjM2LTkuMDFoLTUuMjNsOC4zMSAxMy41N1ptMzUuNzEuNGM2Ljk3IDAgMTEuOTMtNS4wMiAxMS45My0xMi4wOSAwLTcuMS00Ljk2LTEyLjEzLTEyLjAzLTEyLjEzLTcuMDMgMC0xMS45OSA0Ljk5LTExLjk5IDEyLjEzIDAgNy4wNyA0Ljk5IDEyLjA5IDEyLjA5IDEyLjA5bTAtNC4xOWMtNC4zNSAwLTcuNC0zLjI4LTcuNC03LjkgMC00LjY2IDMuMDEtNy45NCA3LjMtNy45NCA0LjMyIDAgNy4zNCAzLjI4IDcuMzQgNy45NCAwIDQuNjItMi45OCA3LjktNy4yNCA3LjltMTYuMzIgMy43OSA0LjU5LjAzVjQ0LjEybDExLjY1IDE2LjA4aDQuNTZWMzYuNzVoLTQuNTZ2MTUuODFsLTExLjQ1LTE1LjgxaC00Ljc5WiIvPjxnIHN0eWxlPSJ0cmFuc2Zvcm06dHJhbnNsYXRlKDIwMHB4LDApIj48cmVjdCB3aWR0aD0iMTM3IiBoZWlnaHQ9IjY0IiB4PSIzNDQiIHk9IjE2IiBmaWxsPSIjZjJmNGY5IiByeD0iMzIiLz48cGF0aCBmaWxsPSIjMThiY2YyIiBkPSJNMzk0LjQxOSAzNy4wNDdWNjAuNWgtNC4yOTdWNDYuNzk3TDM4NC43MTYgNjAuNWgtNC4xNTdsLTUuMzQzLTEzLjU5NFY2MC41aC00LjE4OFYzNy4wNDdoNC4xODhsNy40MjIgMTguMzYgNy40ODQtMTguMzZ6bTkuMzY1IDAgNS4zNDQgOS44OSA1LjM0NC05Ljg5aDQuNzY2bC03Ljk2OSAxNC4xNFY2MC41aC00LjM5MXYtOS4zMTJsLTguMDMxLTE0LjE0MXpNNDU3IDYwYzAgMS42NS0xLjM1IDMtMyAzaC0yNGMtMS42NSAwLTMtMS4zNS0zLTN2LTljMC0xLjY1Ljk1LTMuOTUgMi4xMi01LjEybDEwLjc2LTEwLjc2YTMgMyAwIDAgMSA0LjI0IDBsMTAuNzYgMTAuNzZjMS4xNyAxLjE3IDIuMTIgMy40NyAyLjEyIDUuMTJ6Ii8+PHBhdGggZmlsbD0iI2YyZjRmOSIgc3Ryb2tlPSIjZjJmNGY5IiBkPSJNNDQyIDQ1LjVhMiAyIDAgMSAwIDAtNCAyIDIgMCAwIDAgMCA0WiIvPjxwYXRoIGZpbGw9IiNmMmY0ZjkiIHN0cm9rZT0iI2YyZjRmOSIgc3Ryb2tlLW1pdGVybGltaXQ9IjEwIiBkPSJNNDQ5LjUgNTMuNWEyIDIgMCAxIDAgMC00IDIgMiAwIDAgMCAwIDRaTTQzNC41IDU3LjVhMiAyIDAgMSAwIDAtNCAyIDIgMCAwIDAgMCA0WiIvPjxwYXRoIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2YyZjRmOSIgc3Ryb2tlLW1pdGVybGltaXQ9IjEwIiBzdHJva2Utd2lkdGg9IjIuMjUiIGQ9Ik00NDIgNDMuNDhWNjNsLTcuNS03LjVNNDQ5LjUgNTEuNDZsLTcuNDEgNy40MSIvPjwvZz48L3N2Zz4=';
-      img.height = 40;
-      img.alt = voiceText('Open HACS repository');
-      a.appendChild(img);
-      wrap.appendChild(a);
-      card.appendChild(wrap);
-      const learn = document.createElement('div');
-      learn.style.cssText = 'padding:16px; font-size:13.5px; color:var(--muted); text-align:center';
-      learn.innerHTML =
-        '<svg viewBox="0 0 24 24" style="width:15px;height:15px;vertical-align:-2px;margin-right:4px;fill:var(--primary)">' +
-        '<path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z"/></svg>' +
-        '<a href="https://github.com/jxlarrea/voice-satellite-card-integration" target="_blank" rel="noreferrer" style="color:var(--primary)"></a>';
-      learn.prepend(document.createTextNode(voiceText('Learn more about ')));
-      learn.querySelector('a').textContent = voiceText('Voice Satellite on Github');
-      card.appendChild(learn);
-      root.appendChild(card);
-    } else {
-      // render() clears the container, so it goes first: it leaves the
-      // General card's place empty, an entry row for each second-level page,
-      // and the panels behind them. Appearance is listed by hand because no
-      // setting declares it — its rows are all live entity controls, which
-      // renderVsControls then puts into both panels.
-      render(root, ['Voice Satellite'].filter((c) => (byCat[c] || []).length),
-        { extra: ['Appearance'] });
-      // Match the kiosk's page order: Wake Word, Appearance, Chimes.
-      const appearanceEntry = root.querySelector('[data-subpage-entry="Appearance"]')?.closest('.card');
-      const chimesEntry = root.querySelector('[data-subpage-entry="Chimes"]')?.closest('.card');
-      if (appearanceEntry && chimesEntry) appearanceEntry.after(chimesEntry);
-      // Wake word diagnostics stays where render() puts it, right under Wake
-      // Word: its setting follows the Wake Word ones in the schema. (The
-      // kiosk opens it from the tester's group, which is kiosk-only.)
-      mountChimeRows();
-      mountWakeActivations(root);
-      // Still on the integration's engine: the way to native, on top.
-      root.prepend(vsMigrationNotice());
-      renderVsControls(root).catch((error) => console.warn('Voice Satellite controls failed', error));
     }
   }
 
@@ -2065,6 +2168,8 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
       status = (await (await api('/api/commands/haStatus', { method: 'POST', body: '{}' })).json()).data || {};
     } catch (_) {}
     state.haConnected = !!status.connected;
+    // The Navigation tab's Default dashboard row waits on this.
+    document.dispatchEvent(new CustomEvent('ks-ha-connected', { detail: state.haConnected }));
     vbtn.addEventListener('click', async () => {
       // A plain-http URL means the browser withholds the microphone and the
       // rest of the https-only surface from the dashboard. Tell the user the
@@ -2104,37 +2209,8 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
       vdesc.textContent = haText('Connected.');
     } else {
       vdesc.textContent = haText('Connected.');
-      // Dashboard picker: what the kiosk shows. Radio rows; picking one sets
-      // the start URL and navigates the device right away. The kiosk lands on
-      // a single view, so the selected dashboard's row shows its chosen view
-      // (defaulting to the first) with a "Change view" button; listing every
-      // sub-view of every dashboard would be an unusable wall, so a
-      // dashboard's views are only fetched when it is picked or changed.
-      const h = document.createElement('h2');
-      h.className = 'card-title';
-      h.textContent = haText('Dashboard');
-      root.appendChild(h);
-      const dcard = document.createElement('div');
-      dcard.className = 'card';
-      root.appendChild(dcard);
-      // One Default dashboard row whose field opens the dashboard picker.
-      // The pick becomes the start URL and the kiosk goes there at once,
-      // since picking a view and not seeing it would read as a failed tap.
-      const rawBase = (byKey['ha.url']?.value || '').trim().replace(/\/$/, '');
-      const startPath = dashboardPathOfUrl(byKey['browser.start_url']?.value || '', rawBase) || '';
-      dcard.appendChild(dashboardViewRow({
-        name: haText('Default dashboard'),
-        desc: haText('The view the kiosk shows when it starts.'),
-        value: startPath,
-        onPick: async (path) => {
-          const url = viewPathUrl(rawBase, path);
-          await api('/api/settings', { method: 'PATCH',
-            body: JSON.stringify({ 'browser.start_url': url }) });
-          await api('/api/commands/loadUrl', { method: 'POST',
-            body: JSON.stringify({ url }) });
-          await loadSettings();
-        },
-      }));
+      // The default dashboard is on the Navigation tab, under the Classic
+      // style it belongs to (renderStartDashboard), as on the device.
       // The rest of the Home Assistant settings, through the same
       // section-aware renderer as every other tab. Almost all of them
       // declare a `subpage`, so what lands here is the row that opens each
@@ -2158,11 +2234,11 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
       // heading with it: the page title already carries the name.
       const panelFor = (sub) => haPanels.get(sub) || root;
 
-      // Custom Pages, which no setting draws: its entry row sits right
-      // under the Default dashboard card, as on the device.
+      // Custom Pages, which no setting draws: its entry row opens the page,
+      // first on the tab as on the device.
       {
         const entry = restRoot.querySelector('[data-subpage-entry="Custom Pages"]');
-        if (entry) dcard.after(entry.closest('.card'));
+        if (entry) restRoot.prepend(entry.closest('.card'));
         renderCustomPagesPage(haPanels.get('Custom Pages'));
       }
 
@@ -2354,96 +2430,6 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
             next.splice(to, 0, next.splice(from, 1)[0]);
             return next;
           };
-          const scrollParent = (el) => {
-            for (let p = el.parentElement; p; p = p.parentElement) {
-              const flow = getComputedStyle(p).overflowY;
-              if ((flow === 'auto' || flow === 'scroll') && p.scrollHeight > p.clientHeight) return p;
-            }
-            return document.scrollingElement;
-          };
-          const orderable = (row, handle, index, move) => {
-            row.classList.add('order-row');
-            let drag = null;
-            // The dragged row follows the pointer. It takes the place of
-            // every row whose middle it has passed, and the rows between
-            // shift by its height.
-            const place = () => {
-              const dy = drag.y - drag.startY + drag.scroller.scrollTop - drag.startScroll;
-              row.style.transform = `translateY(${dy}px)`;
-              const center = drag.tops[index] + drag.heights[index] / 2 + dy;
-              let to = index;
-              drag.rows.forEach((_, i) => {
-                const middle = drag.tops[i] + drag.heights[i] / 2;
-                if (i < index && center < middle) to = Math.min(to, i);
-                if (i > index && center > middle) to = Math.max(to, i);
-              });
-              drag.to = to;
-              drag.rows.forEach((other, i) => {
-                if (i === index) return;
-                const shift = i >= to && i < index ? drag.heights[index]
-                  : i > index && i <= to ? -drag.heights[index] : 0;
-                other.style.transform = shift ? `translateY(${shift}px)` : '';
-              });
-            };
-            // A row held near the top or bottom edge scrolls a long list.
-            const edge = () => {
-              if (!drag) return;
-              const s = drag.scroller;
-              const box = s === document.scrollingElement
-                ? { top: 0, bottom: window.innerHeight } : s.getBoundingClientRect();
-              const step = drag.y < box.top + 56 ? -8 : drag.y > box.bottom - 56 ? 8 : 0;
-              if (step) { s.scrollTop += step; place(); }
-              drag.frame = requestAnimationFrame(edge);
-            };
-            const begin = () => {
-              drag.active = true;
-              row.classList.add('dragging');
-              drag.rows.forEach((other) => { if (other !== row) other.classList.add('order-shift'); });
-              window.getSelection()?.removeAllRanges();
-              drag.frame = requestAnimationFrame(edge);
-            };
-            const finish = (drop) => {
-              if (!drag) return;
-              const d = drag;
-              drag = null;
-              cancelAnimationFrame(d.frame);
-              row.classList.remove('dragging');
-              d.rows.forEach((other) => {
-                other.classList.remove('order-shift');
-                other.style.transform = '';
-              });
-              if (row.hasPointerCapture(d.id)) row.releasePointerCapture(d.id);
-              if (drop && d.active && d.to !== index) move(index, d.to);
-            };
-            row.addEventListener('pointerdown', (e) => {
-              if (drag || e.button !== 0) return;
-              const finger = e.pointerType !== 'mouse';
-              if (finger ? !handle.contains(e.target) : e.target.closest('button, input, a')) return;
-              const rows = [...row.parentElement.children]
-                .filter((el) => el.classList.contains('order-row'));
-              const boxes = rows.map((el) => el.getBoundingClientRect());
-              const scroller = scrollParent(row);
-              drag = { id: e.pointerId, rows, tops: boxes.map((b) => b.top),
-                heights: boxes.map((b) => b.height), startY: e.clientY, y: e.clientY,
-                scroller, startScroll: scroller.scrollTop, to: index, active: false };
-              row.setPointerCapture(e.pointerId);
-              // A finger on the handle means a drag. A mouse press becomes
-              // one once it moves, so a plain click stays a click.
-              if (finger) begin();
-            });
-            row.addEventListener('pointermove', (e) => {
-              if (!drag || e.pointerId !== drag.id) return;
-              drag.y = e.clientY;
-              if (!drag.active) {
-                if (Math.abs(drag.y - drag.startY) < 4) return;
-                begin();
-              }
-              place();
-            });
-            row.addEventListener('pointerup', (e) => { if (drag && e.pointerId === drag.id) finish(true); });
-            row.addEventListener('pointercancel', (e) => { if (drag && e.pointerId === drag.id) finish(false); });
-            row.addEventListener('selectstart', (e) => { if (drag) e.preventDefault(); });
-          };
           const orderHandle = () => {
             const handle = document.createElement('span');
             handle.className = 'camera-row-icon order-handle';
@@ -2623,7 +2609,7 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
           // on the switch), and on this tab that re-fetches every
           // dashboard — a full-page flash for one checkbox.
           const returnKeys = ['ha.return_home_enabled', 'ha.return_home_seconds',
-            'ha.rotation_enabled', 'nav.style'];
+            'ha.rotation_enabled'];
           const returnShown = () => JSON.stringify(returnKeys.map((k) => byKey[k]?.value));
           let shownReturn = '';
           const onReturnSettings = (e) => {
@@ -2655,23 +2641,10 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
             // The target, so nobody has to guess which view "the
             // dashboard" means. Kept identical to the device's copy in
             // settings_screen.dart.
-            let homePath = null;
-            try {
-              const u = new URL(byKey['browser.start_url']?.value || '');
-              homePath = u.pathname.replace(/^\/+|\/+$/g, '') || null;
-              // A hash in the start URL is a popup, which the return opens.
-              if (homePath && u.hash) homePath += u.search + u.hash;
-            } catch (_) {}
             const note = document.createElement('div');
             note.className = 'row';
             note.style.cssText = 'font-size:12.5px; color:var(--muted);';
-            // Compass holds several dashboard views, each home to its own
-            // place.
-            note.textContent = byKey['nav.style']?.value === 'compass'
-              ? t('haReturnCompass', {}, 'With Compass navigation, each dashboard view in the layout returns to the view picked for it after the timeout.')
-              : homePath
-                ? t('haReturnPath', {path: homePath})
-                : haText('The configured dashboard has no view path to return to.');
+            note.textContent = t('haReturnCompass', {}, 'With Compass navigation, each dashboard view in the layout returns to the view picked for it after the timeout.');
             hcard.appendChild(note);
             if (rhEnabled.value === true && rhSeconds) {
               hcard.appendChild(settingRow(rhSeconds));
@@ -2858,7 +2831,7 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
     };
 
     mkRow(deviceText('Export configuration'),
-      deviceText("Download every setting and the page's local storage."),
+      deviceText("Download every setting, the page's local storage and the native dashboards."),
       deviceText('Download'), async () => {
         const res = await api('/api/config/export');
         if (!res.ok) return;
@@ -2896,10 +2869,11 @@ kioskText('Lockdown Mode makes the dashboard non-interactive, arms every ' +
         imp.desc.textContent = deviceText('That file is not valid JSON.'); return;
       }
       const opts = await askImportOptions(
-        String(config?.settings?.['device.name'] ?? ''));
+        String(config?.settings?.['device.name'] ?? ''),
+        Array.isArray(config?.nativeDashboards) ? config.nativeDashboards.length : 0);
       if (!opts) return;
       const res = await api(
-        `/api/config/import?adoptIdentity=${opts.adopt ? 1 : 0}&importLocalStorage=${opts.local ? 1 : 0}`,
+        `/api/config/import?adoptIdentity=${opts.adopt ? 1 : 0}&importLocalStorage=${opts.local ? 1 : 0}&importDashboards=${opts.dashboards ? 1 : 0}`,
         { method: 'POST', body: JSON.stringify(config) });
       const out = await res.json().catch(() => ({}));
       imp.desc.textContent = res.ok
@@ -3232,7 +3206,7 @@ function personSensorPage({ tab, subpage, key }) {
   const root = document.getElementById(tab);
   const panel = root?.querySelector(`.subpage[data-subpage="${subpage}"]`);
   if (!panel) return;
-  for (const stale of panel.querySelectorAll('.person-status, .person-grant')) stale.remove();
+  for (const stale of panel.querySelectorAll('.person-status, .person-ai, .person-grant')) stale.remove();
   const row = panel.querySelector(`[data-key="${key}"]`);
   if (!row) return;
   const readStatus = () => cmd('getPersonSensor').then((r) => r.data || null)
@@ -3248,14 +3222,43 @@ function personSensorPage({ tab, subpage, key }) {
     if (!st.enabled) return [screensaverText('Off.'), ''];
     if (st.error) return [screensaverText(st.error), ''];
     if (!st.running) return [screensaverText('Starting...'), ''];
+    const presence = st.present ? screensaverText('Detected') : t('screensaverDetectionClear');
+    if (st.frames) return [t('screensaverDetectionPeopleInView', {count: String(st.people ?? 0)}), presence];
     if (!st.lastBeat) {
       return [screensaverText("Waiting for the first heartbeat. The sensor reports every 30 seconds while someone is in view."), t('screensaverDetectionClear')];
     }
-    return [t('screensaverDetectionLastHeartbeat', {ago: ago(st.lastBeat)}), st.present ? screensaverText('Detected') : t('screensaverDetectionClear')];
+    return [t('screensaverDetectionLastHeartbeat', {ago: ago(st.lastBeat)}), presence];
   };
   const status = readOnlyRow(screensaverText('Occupancy'), screensaverText('Checking...'), '');
   status.classList.add('person-status');
   row.insertAdjacentElement('afterend', status);
+
+  // AI logging (issue #2015): whether the Portal's AI metrics frames lead,
+  // with a button that opens Meta's AI service on the device while they
+  // do not. Only while the tail is attached, as on the device.
+  const ai = readOnlyRow(screensaverText('AI logging'), '', '', false);
+  ai.classList.add('person-ai');
+  ai.style.display = 'none';
+  const aiOpen = document.createElement('button');
+  aiOpen.className = 'btn-ghost';
+  aiOpen.textContent = screensaverText('Open on device');
+  aiOpen.style.cssText = 'flex-shrink:0;';
+  aiOpen.addEventListener('click', async () => {
+    aiOpen.disabled = true;
+    try {
+      await api('/api/commands/openPortalAiService', { method: 'POST', body: '{}' });
+    } catch (_) {}
+    aiOpen.disabled = false;
+  });
+  ai.lastElementChild.replaceWith(aiOpen);
+  status.insertAdjacentElement('afterend', ai);
+  const paintAi = (st) => {
+    ai.style.display = !st || !st.enabled || !st.running ? 'none' : '';
+    ai.querySelector('.desc').textContent = st && st.frames
+      ? screensaverText('On. Presence updates within seconds and includes a people count.')
+      : screensaverText("Turn on Enable AI logging in Meta's AI service for presence updates within seconds and a people count. It stays on after a restart.");
+    aiOpen.style.display = st && st.frames ? 'none' : '';
+  };
 
   // Required system permissions: the READ_LOGS grant.
   const h = document.createElement('h2');
@@ -3319,6 +3322,7 @@ function personSensorPage({ tab, subpage, key }) {
     const [desc, value] = statusText(st);
     status.querySelector('.desc').textContent = desc;
     status.lastElementChild.textContent = value;
+    paintAi(st);
     paintPerm(st);
   };
   watchUpdates(['person', 'service'], paint, { owner: status });
@@ -3468,4 +3472,101 @@ export function updateRtspRows() {
   };
   paint();
   watchUpdates(['rtsp'], paint, { owner: status });
+}
+
+// Settings > Native Dashboards > Theme: the background image is never
+// typed. The row names the file, Browse uploads an image from this computer
+// to the kiosk, which keeps it and makes it the background, and Clear lets
+// it go. On the device the same row picks from the gallery.
+function renderDashboardBackground(root, byKey) {
+  const row = root?.querySelector('[data-key="dashboards.background_image"]');
+  if (!row) return;
+  row.querySelectorAll('input, textarea').forEach((e) => e.remove());
+  row.querySelector('.dp-bg-image')?.remove();
+  const value = String(byKey['dashboards.background_image']?.value || '');
+  const box = document.createElement('div');
+  box.className = 'dp-bg-image';
+  const name = document.createElement('span');
+  name.className = 'dp-bg-name';
+  name.textContent = value ? value.split('/').pop() : t('screensaverNoPhoto');
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.accept = 'image/*';
+  picker.hidden = true;
+  const browse = document.createElement('button');
+  browse.type = 'button';
+  browse.className = 'btn-text';
+  browse.textContent = t('commonBrowse');
+  browse.addEventListener('click', () => picker.click());
+  picker.addEventListener('change', async () => {
+    const file = picker.files?.[0];
+    picker.value = '';
+    if (!file) return;
+    browse.disabled = true;
+    browse.textContent = t('filesUploading');
+    try {
+      const res = await api(`/api/dashboards/background?name=${encodeURIComponent(file.name)}`,
+        { method: 'POST', body: file });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+      await loadSettings();
+    } catch (e) {
+      alert(`${t('filesUploadFailed')}: ${e.message || e}`);
+      browse.disabled = false;
+      browse.textContent = t('commonBrowse');
+    }
+  });
+  box.append(name);
+  if (value) {
+    const clear = document.createElement('button');
+    clear.type = 'button';
+    clear.className = 'btn-text';
+    clear.textContent = t('commonClear');
+    clear.addEventListener('click', async () => {
+      await api('/api/settings', { method: 'PATCH',
+        body: JSON.stringify({ 'dashboards.background_image': '' }) });
+      await loadSettings();
+    });
+    box.append(clear);
+  }
+  box.append(browse, picker);
+  row.appendChild(box);
+}
+
+function renderKioskGuestPermissions(root, byKey) {
+  const allowRow = root?.querySelector('[data-key="kiosk.allow_drawer"]');
+  if (!allowRow || isHeadless()) return;
+  const row = document.createElement('div');
+  row.className = 'row';
+  row.style.cursor = 'pointer';
+  const info = document.createElement('div');
+  info.className = 'info';
+  const name = document.createElement('div');
+  name.className = 'name';
+  name.textContent = t('usersKioskGuestPermsTitle', {}, 'Guest permissions');
+  const desc = document.createElement('div');
+  desc.className = 'desc';
+  desc.textContent = t(
+    'usersKioskGuestPermsDesc',
+    {},
+    'Choose which views, actions, apps, gestures and At a Glance actions guests can use while Kiosk Mode is locked.',
+  );
+  info.append(name, desc);
+  const chev = document.createElement('span');
+  chev.className = 'subpage-chevron';
+  chev.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>';
+  row.append(info, chev);
+  row.addEventListener('click', () => openGuestRolePermissions());
+  allowRow.after(row);
+  const value = (key) => (state.settings || []).find((o) => o.key === key)?.value ?? byKey[key]?.value;
+  const paint = () => { row.hidden = value('kiosk.enabled') !== true; };
+  const onSettings = (e) => {
+    if (!row.isConnected) {
+      document.removeEventListener('ks-settings', onSettings);
+      return;
+    }
+    if ((e.detail || []).includes('kiosk.enabled')) paint();
+  };
+  document.addEventListener('ks-settings', onSettings);
+  paint();
 }

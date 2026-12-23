@@ -81,18 +81,39 @@ void main() {
     category: category,
   );
 
+  // A credit shows the name and a GitHub link labeled with the login,
+  // which is the same text when the contributor goes by their login.
+  void expectCredit(String name, String login) {
+    if (name == login) {
+      expect(find.text(login), findsNWidgets(2));
+    } else {
+      expect(find.text(name), findsOneWidget);
+      expect(find.text(login), findsOneWidget);
+    }
+  }
+
   for (final tag in [
     'fr',
     if (UiStrings.supportedLocales.contains(const Locale('de'))) 'de',
+    'hu',
+    'it',
     'nl',
+    'sl',
     'uk',
+    'vi',
   ]) {
     final credit = {
       'de': 'Dee-san',
       'fr': 'Limoniak',
+      'hu': 'gnagy78',
+      'it': 'spita90',
       'nl': 'rononline',
+      'sl': 'vednolacni',
       'uk': 'kdinya',
+      'vi': 'vinhtantran',
     }[tag]!;
+    // The credited name, when it is not the GitHub login.
+    final name = const {'vi': 'Tan Tran'}[tag] ?? credit;
     final title = lookupUiStrings(Locale(tag)).aboutLocalizationCredits;
     testWidgets(
       '$tag credits opens by language and follows live locale changes',
@@ -137,7 +158,7 @@ void main() {
         for (final name in ['English', 'Español', 'Français']) {
           expect(find.text(name), findsOneWidget);
         }
-        expect(find.text(credit), findsNWidgets(2));
+        expectCredit(name, credit);
         expect(find.byIcon(Icons.favorite), findsOneWidget);
         expect(
           find.text(lookupUiStrings(Locale(tag)).settingsBuyCoffee),
@@ -148,16 +169,20 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Localization Credits'), findsOneWidget);
         expect(find.text('Buy me a coffee'), findsOneWidget);
-        expect(find.text(credit), findsNWidgets(2));
+        expectCredit(name, credit);
         language.value = Locale(tag);
         await tester.pumpAndSettle();
         expect(find.text(title), findsOneWidget);
-        await tester.tap(find.widgetWithText(TextButton, credit));
+        final profile = find.widgetWithText(TextButton, credit);
+        await tester.ensureVisible(profile);
+        await tester.pumpAndSettle();
+        await tester.tap(profile);
         await tester.pumpAndSettle();
         expect(
           container.browser.overlayUrl.value,
           'https://github.com/$credit',
         );
+        expect(find.text(name), findsNothing);
         expect(find.text(credit), findsNothing);
         expect(find.text(title), findsOneWidget);
         expect(tester.takeException(), isNull);

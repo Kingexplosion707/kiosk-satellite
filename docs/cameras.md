@@ -1,6 +1,6 @@
 # Camera Streams
 
-Kiosk Satellite can display up to twelve cameras in a full screen view. Your camera streams can come directly from Home Assistant, a Go2RTC server, or a direct WHEP endpoint. The app supports playback over WebRTC, MSE, HLS, or MJPEG. WebRTC is the top choice because of its near realtime latency. For cameras or devices that do not support WebRTC, the app automatically switches to MSE (for Go2RTC cameras), or HLS and MJPEG (for Home Assistant cameras) so you always get a picture.
+Kiosk Satellite can display up to twelve cameras in a full screen view. Your camera streams can come directly from Home Assistant, a Go2RTC server, or a direct WHEP endpoint. The app plays them natively, with no WebView, over WebRTC, HLS or MJPEG. WebRTC is the top choice because of its near realtime latency. For cameras or devices that do not support WebRTC, the app automatically switches to Go2RTC's HLS and MJPEG streams (for Go2RTC cameras), or Home Assistant's HLS and MJPEG streams (for Home Assistant cameras) so you always get a picture.
 
 ## Import Cameras from Home Assistant
 
@@ -42,7 +42,7 @@ Please note that raw RTSP URLs are not supported directly by the app player. To 
 
 An import adds every camera it finds, including ones you never put in a view. To clear them, select **Delete unused cameras** at the bottom of the **Cameras** list, in on-device settings or Remote Admin. It deletes every camera that is not in any view and keeps the ones your views use. The row shows how many cameras it will delete and only appears while at least one camera is in no view. Running the import again brings a deleted camera back.
 
-For Go2RTC cameras, you can configure an optional full screen stream. This lets you use a lightweight, lower resolution substream for the grid view, but automatically switch to a high resolution stream when you tap to focus on it full screen.
+For Go2RTC cameras, you can configure an optional full screen stream. This lets you use a lightweight, lower resolution substream for the grid view, but automatically switch to a high resolution stream when you tap to focus on it full screen. A native dashboard Camera card works the same way: the card plays the regular stream and a tap on it or its full screen button opens the full screen stream.
 
 For Home Assistant cameras, the **Add camera** and **Edit camera** dialogs include **Preferred protocol** in both on-device settings and Remote Admin. Choose **Auto**, **WebRTC**, **HLS** or **MJPEG**. Auto follows the **Prefer HLS over WebRTC** playback setting. An explicit choice starts with that protocol when the camera supports it and keeps the other available protocols as fallbacks. The preference applies to every view and the screensaver. It survives re-importing cameras. Choose MJPEG to skip WebRTC and HLS startup attempts on devices that cannot play them. MJPEG has no audio.
 
@@ -61,11 +61,13 @@ If you are looking at a multi-camera grid, tap any camera to focus on it. To sav
 
 To close the grid entirely and return to your Home Assistant dashboard, simply press Back, use the back swipe gesture, or double tap any camera in the grid. 
 
+"Double tap to close" shows at the bottom of the screen for 2 seconds when a grid opens and when an expanded camera goes back to the grid. On a one-camera view or an expanded camera, a single tap shows it for 3 seconds. 
+
 If you trigger a voice interaction, the app will temporarily hide the camera view so you can see the Voice Satellite interface. This includes any follow up conversation turns. Once the voice interaction finishes, your camera view and any previously focused camera will automatically reappear. However, if you explicitly close or change the view during that time, it cancels the automatic return.
 
 ## The Default View
 
-Every installation includes a view named **Default**. This view cannot be deleted, but you are free to leave it empty if you do not want to use it. As soon as you add at least one camera to it, a **Default Camera View** button will appear in the main kiosk menu. This keeps your primary cameras just one swipe and a tap away, completely independent of any Home Assistant automations.
+Every installation includes a view named **Default**. This view cannot be deleted, but you are free to leave it empty if you do not want to use it. As soon as you add at least one camera to it, a **Camera View** tile appears in [Quick Controls](drawer-menu.md). This keeps your primary cameras just one swipe and a tap away, completely independent of any Home Assistant automations.
 
 ## Camera Screensaver
 
@@ -89,11 +91,25 @@ If you have **Expose kiosk entities** enabled in [ESPHome](esphome.md), every ca
 
 You can use a standard `button.press` action in your Home Assistant automations to trigger a specific view. Since view buttons use stable internal IDs, renaming a view in the app will not break your existing Home Assistant entities or automations.
 
+## Snapshot While Connecting
+
+A live stream can take a few seconds to show its first frame, longer for a camera on Wi-Fi. With **Show a snapshot while connecting** on (**Settings** > **Camera Streams** > **Playback**, on by default), each tile shows a still picture from the camera until the live picture replaces it. A stream that drops shows a fresh picture until it is back.
+
+Each camera picks where the picture comes from with **Snapshot while connecting** in the **Add camera** and **Edit camera** dialogs:
+
+- **From this camera**: a Home Assistant camera's own picture, the same one its entity shows on a dashboard.
+- **From Go2RTC**: the current frame of a Go2RTC stream (`/api/frame.jpeg`). A camera in focus with a **Fullscreen stream** uses that stream's frame.
+- **From a Home Assistant camera**: the picture of the camera entity picked under **Snapshot camera**. Use it when the stream comes from Go2RTC or a WHEP URL and the same camera is also in Home Assistant, or when Go2RTC is slow to return a frame.
+- **From a URL**: the JPEG, PNG or WebP picture at the **Snapshot URL**. Use it when another server already keeps a current frame of the camera, such as Frigate's `http://frigate:5000/api/front_door/latest.webp?height=480`. For a server that asks for a login, put it in the URL as `http://user:password@host/...` and it is sent as Basic auth.
+- **Off**: no picture. The tile stays black until the stream starts.
+
+A WHEP camera has no picture of its own, so it shows one only with **From a Home Assistant camera** or **From a URL**. Some cameras keep their Home Assistant picture from the last motion event, so the picture can be older than the stream. **Connecting...** stays on the tile until the live picture shows.
+
 ## Sound
 
 Camera playback is completely silent by default. If you navigate to **Settings**, then **Camera Streams**, and look under **Playback**, you can enable **Play sound for a single camera**. This allows audio to pass through only when a single camera is on screen. This applies to a view built with only one camera, or when you tap to focus a single camera from a larger grid. This is incredibly useful for baby monitor setups where hearing the room is just as important as seeing it.
 
-Multi-camera grids will always remain silent regardless of this setting, preventing the chaotic noise of several microphones playing over each other. Keep in mind that your camera must publish an audio track the app can actually decode. AAC and Opus are the most reliable choices. If a camera streams no audio, or uses an unsupported codec, it will simply play in silence.
+Multi-camera grids will always remain silent regardless of this setting, preventing the chaotic noise of several microphones playing over each other. The sound plays at the media volume, and music playing on the kiosk keeps playing under it. Keep in mind that your camera must publish an audio track the app can actually decode. AAC and Opus are the most reliable choices. If a camera streams no audio, or uses an unsupported codec, it will simply play in silence.
 
 ## Zoom
 
@@ -111,21 +127,23 @@ The countdown timer automatically resets if you tap to focus a camera, as that i
 
 ## Stream Codecs
 
-When requesting a stream, Kiosk Satellite specifically asks for H.264, VP8, VP9, or AV1, deliberately excluding H.265. This is because Android WebViews often claim to support H.265 even when the physical hardware cannot decode it. When this happens, the stream connects and receives data, but fails to render a single frame. This results in a permanently blank screen with no errors in the logs to explain why.
+When requesting a stream, Kiosk Satellite specifically asks for H.264, VP8, VP9, or AV1, deliberately excluding H.265. This is because Android devices often claim to support H.265 over WebRTC even when the physical hardware cannot decode it. When this happens, the stream connects and receives data, but fails to render a single frame. This results in a permanently blank screen with no errors in the logs to explain why.
 
 By purposefully blocking H.265, a Go2RTC server that has an H.264 version of the stream will send that one. Go2RTC does not transcode on its own, so give the stream a second source that does it, like `ffmpeg:my_camera#video=h264` under the same stream name. Without one, Go2RTC answers `codecs not matched`, which Kiosk Satellite records in the App Logs. Alternatively, you can often fix this at the source by switching your camera's output to H.264, or by tapping into a dedicated H.264 substream.
 
 If you are running the app on a newer, high end device that legitimately supports H.265 decoding, you can toggle **Allow H.265 streams** (found under **Settings** > **Camera Streams** > **Playback**). Just be aware that if your device cannot actually handle it, you will get a blank image.
 
-Regardless of your settings, if a stream connects but fails to decode any frames, over WebRTC or MSE, the app will display a warning directly on the camera tile and write a detailed log entry naming the problematic codec. When a Go2RTC camera has both transports and neither one decodes the same codec, the tile stops switching between them and shows the warning. This makes diagnosing blank cameras incredibly straightforward.
+Regardless of your settings, if a stream connects but fails to decode any frames, over WebRTC or HLS, the app will display a warning directly on the camera tile and write a detailed log entry naming the problematic codec. When a Go2RTC camera has both transports and neither one decodes the same codec, the tile stops switching between them and shows the warning. This makes diagnosing blank cameras incredibly straightforward.
 
-## WebRTC and MSE
+## Go2RTC Cameras: WebRTC and HLS
 
-Go2RTC cameras always attempt to stream over WebRTC first to take advantage of its near realtime latency. If WebRTC fails, they automatically fall back to MSE. A failure could mean a stream that connects but decodes nothing, a device that lacks WebRTC support entirely (like Amazon Fire tablets), or just repeated connection drops. When the app switches to MSE, it notes the change in the App Logs. MSE plays the video stream using standard buffering, which works on virtually every device, though it does introduce a second or two of delay.
+Go2RTC cameras always attempt to stream over WebRTC first to take advantage of its near realtime latency. If WebRTC fails, they automatically fall back to Go2RTC's own HLS stream (`/api/stream.m3u8`). A failure could mean a stream that connects but decodes nothing or repeated connection drops. When the app switches to HLS, it notes the change in the App Logs. HLS plays the video stream using standard buffering through the device's hardware decoder, which works on virtually every device, though it does introduce a second or two of delay.
 
-A WebRTC answer from Go2RTC includes any addresses listed under `candidates:` in its configuration. Go2RTC copies those entries into the answer without checking them, so an entry written like a TURN URL, such as `192.168.1.10:8555?transport=tcp`, produces a candidate with an invalid port that the WebView refuses along with the whole answer. Kiosk Satellite drops such candidates before using the answer and writes a warning to the App Logs naming the line. Keep those entries as `host:port`, with an optional `/tcp` or `/udp` suffix.
+A Go2RTC stream whose video is JPEG, such as a camera that only gives MJPEG, plays over neither of the two. Go2RTC refuses its WebRTC offer with `codecs not matched: video:JPEG` and answers its HLS request with an empty playlist. Such a stream plays over Go2RTC's MJPEG stream instead, right after the refused offer. See [MJPEG Cameras](#mjpeg-cameras).
 
-If you are using a device you know struggles with WebRTC, you can enable **Prefer MSE over WebRTC** (**Settings** > **Camera Streams** > **Playback**). This reverses the priority, making MSE the default and WebRTC the fallback. It is also a great tool for testing. Note that this setting does not affect WHEP cameras (which are strictly WebRTC) or Home Assistant cameras (which use [their own fallback method](#home-assistant-cameras-and-hls)).
+A WebRTC answer from Go2RTC includes any addresses listed under `candidates:` in its configuration. Go2RTC copies those entries into the answer without checking them, so an entry written like a TURN URL, such as `192.168.1.10:8555?transport=tcp`, produces a candidate with an invalid port that WebRTC refuses along with the whole answer. Kiosk Satellite drops such candidates before using the answer and writes a warning to the App Logs naming the line. Keep those entries as `host:port`, with an optional `/tcp` or `/udp` suffix.
+
+If you are using a device you know struggles with WebRTC, you can enable **Prefer HLS over WebRTC** (**Settings** > **Camera Streams** > **Playback**). This reverses the priority, making Go2RTC's HLS stream the default and WebRTC the fallback. It is also a great tool for testing. The same setting puts HLS first for [Home Assistant cameras](#home-assistant-cameras-and-hls). WHEP cameras are strictly WebRTC and ignore it.
 
 ## Home Assistant Cameras and HLS
 
@@ -133,7 +151,7 @@ Most Home Assistant cameras lack a native WebRTC path unless you have specifical
 
 Because the app plays whatever stream Home Assistant provides, the H.265 decoding rules mentioned earlier still apply. If the device cannot decode the format, the camera tile will display a clear error message instead of sitting silently blank.
 
-You can toggle **Prefer HLS over WebRTC** (**Settings** > **Camera Streams** > **Playback**) to reverse the default priority for Home Assistant cameras that support both. This is the exact counterpart to the MSE toggle, useful for testing or for older devices that struggle with WebRTC feeds.
+You can toggle **Prefer HLS over WebRTC** (**Settings** > **Camera Streams** > **Playback**) to reverse the default priority for Home Assistant cameras that support both. It does the same for [Go2RTC cameras](#go2rtc-cameras-webrtc-and-hls), and it is useful for testing or for older devices that struggle with WebRTC feeds.
 
 To make things easy, every camera listed in your settings menu will clearly display which formats it supports, letting you verify its transport options at a glance.
 
@@ -141,11 +159,15 @@ To make things easy, every camera listed in your settings menu will clearly disp
 
 Every camera entity in Home Assistant is capable of serving its picture as an MJPEG stream, regardless of whether it supports true video streaming. Kiosk Satellite uses this as a fallback by default. If a camera fails on both WebRTC and HLS, it will automatically switch to MJPEG. For cameras that cannot stream video at all, like UniFi package cameras or other stills only entities, the app will use MJPEG right from the start.
 
-With MJPEG, the frame rate depends entirely on what the camera can push, and there is absolutely no audio support. Kiosk Satellite tries WebRTC and HLS first by default. Set **Preferred protocol** to **MJPEG** in the camera editor to start with MJPEG instead.
+With MJPEG, the frame rate depends entirely on what the camera can push, and there is absolutely no audio support. Each picture arrives at the camera's full resolution. The app decodes it at the size of its tile, so a 4K camera in a grid does not take the memory of a full 4K picture. Kiosk Satellite tries WebRTC and HLS first by default. Set **Preferred protocol** to **MJPEG** in the camera editor to start with MJPEG instead.
+
+Go2RTC cameras play over MJPEG as well, from Go2RTC's own stream (`/api/stream.mjpeg`). Go2RTC has it only for a stream with JPEG video, which comes from the camera itself or from a second source like `ffmpeg:my_camera#video=mjpeg` under the same stream name. It is the last one tried, after WebRTC and HLS. A stream whose only video is JPEG goes to it right after its WebRTC offer is refused. Go2RTC cameras have no **Preferred protocol**.
 
 ## Performance
 
-To optimize resources, the camera player is only created when a view is actually visible on screen. A single WebView handles all the peer connections to keep overhead low. Camera audio is completely ignored during negotiation unless [sound is explicitly enabled](#sound) for a single camera, and any hidden cameras in a grid are immediately disconnected when you tap to focus on one. If the camera page is hidden for more than ten seconds (like when the screen turns off), the app releases the streams entirely to save power. They will instantly reconnect the moment the screen turns back on.
+To optimize resources, the camera player is only created when a view is actually visible on screen. Cameras play natively through the device's own decoders, with no WebView, which saves hundreds of megabytes of memory on a grid. Camera audio is completely ignored during negotiation unless [sound is explicitly enabled](#sound) for a single camera, and any hidden cameras in a grid are immediately disconnected when you tap to focus on one. If the camera view is hidden for more than ten seconds (like when the screen turns off), the app releases the streams entirely to save power. They will instantly reconnect the moment the screen turns back on.
+
+While a camera view is open, the dashboard under it is paused. The app stops drawing it and a native dashboard's own Camera cards stop playing, so the device only works on the cameras you are looking at. The dashboard picks up where it was when the view closes.
 
 If the network connection drops briefly, the app gives it a few seconds to heal before trying to renegotiate the session. This means a spotty network connection might cause a quick stutter instead of a completely black tile.
 

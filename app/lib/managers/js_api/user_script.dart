@@ -25,6 +25,12 @@ String buildKioskSatelliteScript({
     }
   }
 
+  function totalSeconds(opts) {
+    opts = opts || {};
+    return (Number(opts.hours) || 0) * 3600 +
+      (Number(opts.minutes) || 0) * 60 + (Number(opts.seconds) || 0);
+  }
+
   $browserMicrophoneScript
   $remoteSettingsScript
   $pageHaSocketScript
@@ -35,11 +41,6 @@ String buildKioskSatelliteScript({
     os: '$os',
 
     getVoiceChimeDurations: function () { return call('getVoiceChimeDurations'); },
-    setVoiceTimerAlert: function (snapshot) { return call('setVoiceTimerAlert', snapshot); },
-    setVoiceTimers: function (snapshot) { return call('setVoiceTimers', snapshot); },
-    voiceTimerActionFailed: function (entityId) {
-      return call('voiceTimerActionFailed', { entityId: entityId });
-    },
 
     // Native Voice Satellite's timers, for a dashboard that shows its own.
     // getVoiceTimers resolves {timers: [...]}, the vs_list_timers shape;
@@ -56,6 +57,29 @@ String buildKioskSatelliteScript({
         hours: Number(opts.hours) || 0,
         minutes: Number(opts.minutes) || 0,
         seconds: Number(opts.seconds) || 0
+      });
+    },
+
+    // Every timer the kiosk shows, its own and the ones other kiosks share,
+    // as the timers view lists them. getTimers resolves the timersStatus
+    // shape; 'kiosksatellite:timers' carries the same after every change.
+    // controlTimer changes one by its id: 'pause', 'resume', 'cancel',
+    // 'dismiss', or 'set' with {hours, minutes, seconds} for the time left.
+    // startTimer starts one on this kiosk with {hours, minutes, seconds,
+    // name}.
+    getTimers: function () { return call('getTimers'); },
+    controlTimer: function (id, action, opts) {
+      return call('controlTimer', {
+        id: id == null ? '' : String(id),
+        action: String(action),
+        seconds: totalSeconds(opts)
+      });
+    },
+    startTimer: function (opts) {
+      opts = opts || {};
+      return call('startTimer', {
+        seconds: totalSeconds(opts),
+        name: opts.name == null ? '' : String(opts.name)
       });
     },
 
@@ -100,6 +124,10 @@ String buildKioskSatelliteScript({
 
     getMotionEnabled: function () { return call('getMotionEnabled'); },
     getFaceEnabled: function () { return call('getFaceEnabled'); },
+    getFaceRecognition: function () { return call('getFaceRecognition'); },
+    getVisionMatch: function () { return call('getVisionMatch'); },
+    getVoiceMatch: function () { return call('getVoiceMatch'); },
+    getActiveUser: function () { return call('getActiveUser'); },
     getProximityEnabled: function () { return call('getProximityEnabled'); },
 
     setWakeWordConfig: function (config) { return call('setWakeWordConfig', config); },
@@ -125,32 +153,6 @@ String buildKioskSatelliteScript({
     // not lost.
     startAudioStream: function () { return call('startAudioStream'); },
     stopAudioStream: function () { return call('stopAudioStream'); },
-
-    // Pipeline delegation: the app subscribes voice_satellite/run_pipeline
-    // on its own authenticated websocket and uploads mic audio as binary
-    // frames natively, so during a voice turn no PCM crosses this bridge in
-    // either direction. Subscription events arrive as
-    // 'kiosksatellite:pipeline' ({runId, message}), transport death as
-    // 'kiosksatellite:pipeline-closed' ({runId, reason}), and per-chunk
-    // speech levels for the reactive bar as 'kiosksatellite:pipeline-level'
-    // ({level}). The audio methods mirror the page's own send/buffer/mute
-    // choreography one-to-one; see docs/js-api.md.
-    pipelineRun: function (params) { return call('pipelineRun', params); },
-    pipelineStop: function (runId) { return call('pipelineStop', { runId: runId }); },
-    pipelineOpenMic: function () { return call('pipelineOpenMic'); },
-    pipelineCloseMic: function () { return call('pipelineCloseMic'); },
-    pipelineSetMuted: function (muted) { return call('pipelineSetMuted', { muted: !!muted }); },
-    pipelineStartBuffering: function (opts) {
-      return call('pipelineStartBuffering', { reset: !!(opts && opts.reset) });
-    },
-    pipelineStopBuffering: function (opts) {
-      return call('pipelineStopBuffering', { clear: !!(opts && opts.clear) });
-    },
-    pipelineClearBuffer: function () { return call('pipelineClearBuffer'); },
-    pipelineStartSending: function (runId) {
-      return call('pipelineStartSending', { runId: runId });
-    },
-    pipelineStopSending: function () { return call('pipelineStopSending'); },
 
     // Sound delegation, the output half of the audio handoff: the app plays
     // the URL natively, on the user's selected speaker, with no autoplay

@@ -18,6 +18,8 @@ object PluginPackage {
     }
 
     private val allowed = setOf("kiosk-satellite-plugin.json", "plugin.jar", "LICENSE")
+    /** What every package carries. plugin.jar comes with an entry class, and a data-only plugin has neither. */
+    private val required = setOf("kiosk-satellite-plugin.json", "LICENSE")
 
     private val nativePath = Regex("native/(arm64-v8a|armeabi-v7a|x86_64)/lib[a-zA-Z0-9_]+\\.so")
     fun nativeFiles(directory: File): List<File> = File(directory, "native").walkTopDown().filter { it.isFile }.toList()
@@ -41,6 +43,31 @@ object PluginPackage {
         }.filter { it.isFile }.map {
             assetFile(directory, it.relativeTo(base).invariantSeparatorsPath)
         }.toList()
+    }
+
+    /** True for a symbolic link, judged by where its parent really is. */
+    fun isLink(file: File): Boolean {
+        val parent = file.absoluteFile.parentFile?.canonicalFile ?: return false
+        return File(parent, file.name).canonicalFile != File(parent, file.name)
+    }
+
+    /** Deletes a tree a plugin wrote. A link goes, never what it points to. */
+    fun deleteTree(file: File) {
+        if (file.isDirectory && !isLink(file)) file.listFiles()?.forEach { deleteTree(it) }
+        file.delete()
+    }
+
+    /** Bytes and count of the files in a tree a plugin wrote, without following links. */
+    fun treeSize(dir: File): Pair<Long, Int> {
+        var bytes = 0L
+        var files = 0
+        fun walk(file: File) {
+            if (isLink(file)) return
+            if (file.isDirectory) file.listFiles()?.forEach { walk(it) }
+            else if (file.isFile) { bytes += file.length(); files++ }
+        }
+        if (dir.isDirectory) dir.listFiles()?.forEach { walk(it) }
+        return bytes to files
     }
 
     fun verifyAssets(directory: File, digests: JSONObject) {
@@ -87,11 +114,65 @@ object PluginPackage {
                     }
                 }
             }
-            require(seen.containsAll(allowed)) { "Package needs kiosk-satellite-plugin.json, plugin.jar and LICENSE" }
-            validateDex(File(destination, "plugin.jar"))
+            require(seen.containsAll(required)) { "Package needs kiosk-satellite-plugin.json and LICENSE" }
             val manifest = PluginManifest(JSONObject(File(destination, MANIFEST_NAME).readText()))
+            if (manifest.dataOnly) {
+                require("plugin.jar" !in seen) { "A plugin without entryClass cannot carry plugin.jar" }
+            } else {
+                require("plugin.jar" in seen) { "Package needs plugin.jar for its entryClass" }
+                validateDex(File(destination, "plugin.jar"))
+            }
             val native = nativeFiles(destination)
             require(native.size <= 12 && (native.isEmpty() || ("native" in manifest.capabilities))) { "Native libraries require native capability" }
+            // Each dashboard skin names files the package carries, its skin a JSON object of at most 64 KB.
+            for (skin in manifest.dashboardSkins) {
+                val file = assetFile(destination, skin.getString("skin"))
+                require(file.length() <= 65536) { "Dashboard skin file exceeds 64 KB" }
+                val json = runCatching { JSONObject(file.readText()) }.getOrNull()
+                requireNotNull(json) { "Dashboard skin file is not a JSON object" }
+                // The looks it gives built-in cards: templates, each a JSON object of at most 64 KB.
+                if (json.has("cards")) {
+                    val cards = json.optJSONObject("cards")
+                    require(cards != null && cards.length() <= 32) { "Dashboard skin cards must be an object of at most 32 card types" }
+                    for (type in cards.keys()) {
+                        require(type.matches(Regex("[a-z][a-z0-9_-]{0,31}"))) { "Dashboard skin card type is invalid" }
+                        val path = cards.optString(type)
+                        require(path.endsWith(".json")) { "Dashboard skin card template must be a .json file" }
+                        val template = assetFile(destination, path)
+                        require(template.length() <= 65536) { "Dashboard skin card template exceeds 64 KB" }
+                        require(runCatching { JSONObject(template.readText()) }.isSuccess) { "Dashboard skin card template is not a JSON object" }
+                    }
+                }
+                val fonts = skin.optJSONArray("fonts")
+                if (fonts != null) for (i in 0 until fonts.length()) assetFile(destination, fonts.getString(i))
+            }
+            // Each dashboard card's template is a JSON object of at most 64 KB the package carries.
+            for (card in manifest.dashboardCards) {
+                val template = assetFile(destination, card.getString("template"))
+                require(template.length() <= 65536) { "Dashboard card template exceeds 64 KB" }
+                require(runCatching { JSONObject(template.readText()) }.isSuccess) { "Dashboard card template is not a JSON object" }
+                // Its popup's template, held to the same rules.
+                card.optJSONObject("popup")?.let { popup ->
+                    val file = assetFile(destination, popup.getString("template"))
+                    require(file.length() <= 65536) { "Dashboard card template exceeds 64 KB" }
+                    require(runCatching { JSONObject(file.readText()) }.isSuccess) { "Dashboard card template is not a JSON object" }
+                }
+            }
+            // Each dashboard template is a JSON object of at most 128 KB, its preview an image of at most 512 KB.
+            for (template in manifest.dashboardTemplates) {
+                val file = assetFile(destination, template.getString("template"))
+                require(file.length() <= 131072) { "Dashboard template exceeds 128 KB" }
+                require(runCatching { JSONObject(file.readText()) }.isSuccess) { "Dashboard template is not a JSON object" }
+                if (template.has("preview")) require(assetFile(destination, template.getString("preview")).length() <= 524288) { "Dashboard template preview exceeds 512 KB" }
+            }
+            // Each declarative plugin view template is a JSON object of at most 128 KB.
+            for (view in manifest.views) {
+                if (view.has("template")) {
+                    val file = assetFile(destination, view.getString("template"))
+                    require(file.length() <= 131072) { "Plugin view template exceeds 128 KB" }
+                    require(runCatching { JSONObject(file.readText()) }.isSuccess) { "Plugin view template is not a JSON object" }
+                }
+            }
             for (file in native) {
                 val header = file.readBytes().take(20).toByteArray()
                 require(header.size == 20 && header.take(4) == listOf<Byte>(127, 69, 76, 70) && header[5] == 1.toByte()) { "Invalid native ELF library" }

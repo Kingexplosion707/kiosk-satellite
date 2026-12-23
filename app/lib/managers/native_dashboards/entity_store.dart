@@ -1,0 +1,261 @@
+import 'package:flutter/foundation.dart';
+
+/// One reading from an entity's history: when, and the number it read.
+typedef HistoryPoint = ({DateTime at, double value});
+
+/// One entity's state as a native dashboard card reads it.
+@immutable
+class EntityState {
+  const EntityState({
+    required this.entityId,
+    required this.state,
+    this.attributes = const {},
+    this.lastChanged,
+    this.confirmed = true,
+    this.ownName,
+  });
+
+  final String entityId;
+  final String state;
+  final Map<String, Object?> attributes;
+  final DateTime? lastChanged;
+
+  /// False for a state painted from the disk cache that Home Assistant has
+  /// not confirmed since the app started.
+  final bool confirmed;
+
+  /// The entity's own name in Home Assistant's entity registry: "Power"
+  /// for the entity whose `friendly_name` is "Freezer Power". Null for an
+  /// entity with no name of its own, and until Home Assistant has said.
+  final String? ownName;
+
+  String get domain => entityId.split('.').first;
+
+  /// Whether the entity has no state to show. A text that never had one is
+  /// `unknown` in Home Assistant and takes a text all the same.
+  bool get unavailable =>
+      state == 'unavailable' ||
+      (state == 'unknown' && domain != 'input_text' && domain != 'text');
+
+  /// Home Assistant's full name for the entity, its device's name and its
+  /// own together: "Freezer Power".
+  String get friendlyName => switch (attributes['friendly_name']) {
+    final String n when n.isNotEmpty => n,
+    _ => entityId,
+  };
+
+  /// The entity's own name, for a dashboard with Short entity names on:
+  /// "Power". An entity with none, as a device's main entity, goes by its
+  /// [friendlyName], which is then its device's name.
+  String get shortName => switch (ownName) {
+    final String n when n.isNotEmpty => n,
+    _ => friendlyName,
+  };
+  String? get icon => switch (attributes['icon']) {
+    final String i when i.isNotEmpty => i,
+    _ => null,
+  };
+
+  EntityState copyWith({
+    String? state,
+    Map<String, Object?>? attributes,
+    DateTime? lastChanged,
+    bool? confirmed,
+  }) => EntityState(
+    entityId: entityId,
+    state: state ?? this.state,
+    attributes: attributes ?? this.attributes,
+    lastChanged: lastChanged ?? this.lastChanged,
+    confirmed: confirmed ?? this.confirmed,
+    ownName: ownName,
+  );
+
+  /// This state under another name of its own.
+  EntityState named(String? name) => EntityState(
+    entityId: entityId,
+    state: state,
+    attributes: attributes,
+    lastChanged: lastChanged,
+    confirmed: confirmed,
+    ownName: name,
+  );
+
+  Map<String, Object?> toJson() => {
+    's': state,
+    'a': attributes,
+    if (lastChanged != null) 'lc': lastChanged!.millisecondsSinceEpoch / 1000,
+  };
+
+  static EntityState? fromCompressed(
+    String id,
+    Object? raw, {
+    bool confirmed = true,
+    String? ownName,
+  }) {
+    if (raw is! Map || raw['s'] is! String) return null;
+    return EntityState(
+      entityId: id,
+      state: raw['s'] as String,
+      attributes: raw['a'] is Map
+          ? Map.unmodifiable((raw['a'] as Map).cast<String, Object?>())
+          : const {},
+      lastChanged: _time(raw['lc']),
+      confirmed: confirmed,
+      ownName: ownName,
+    );
+  }
+}
+
+DateTime? _time(Object? seconds) => seconds is num
+    ? DateTime.fromMillisecondsSinceEpoch((seconds * 1000).round())
+    : null;
+
+/// Every entity a native dashboard shows, one listenable each, so a state
+/// change rebuilds only the cards that read that entity.
+class EntityStore {
+  final _notifiers = <String, ValueNotifier<EntityState?>>{};
+
+  /// Each entity's own name from Home Assistant's entity registry.
+  final _names = <String, String>{};
+
+  /// Takes the own names of the entities in [names], null for an entity
+  /// that has none, and gives them to the states held.
+  void applyNames(Map<String, String?> names) {
+    for (final MapEntry(:key, :value) in names.entries) {
+      if (value == null || value.isEmpty) {
+        _names.remove(key);
+      } else {
+        _names[key] = value;
+      }
+      final current = this[key];
+      if (current != null && current.ownName != _names[key]) {
+        _set(key, current.named(_names[key]));
+      }
+    }
+  }
+
+  /// Every own name known, for the disk cache.
+  Map<String, String> get names => Map.unmodifiable(_names);
+
+  /// The listenable for [entityId], made on first ask.
+  ValueListenable<EntityState?> watch(String entityId) =>
+      _notifiers.putIfAbsent(entityId, () => ValueNotifier(null));
+
+  EntityState? operator [](String entityId) => _notifiers[entityId]?.value;
+
+  Iterable<EntityState> get states =>
+      _notifiers.values.map((n) => n.value).nonNulls;
+
+  void _set(String id, EntityState? value) {
+    final notifier = _notifiers.putIfAbsent(id, () => ValueNotifier(null));
+    if (notifier.value != value) notifier.value = value;
+  }
+
+  /// Applies one `subscribe_entities` message: `a` adds or replaces whole
+  /// states, `c` changes parts of them (`+` merges, `-` removes attribute
+  /// keys) and `r` removes entities.
+  void applyCompressed(Map event) {
+    final added = event['a'];
+    if (added is Map) {
+      for (final MapEntry(:key, :value) in added.entries) {
+        final state = EntityState.fromCompressed(
+          '$key',
+          value,
+          ownName: _names['$key'],
+        );
+        if (state != null) _set('$key', state);
+      }
+    }
+    final changed = event['c'];
+    if (changed is Map) {
+      for (final MapEntry(:key, :value) in changed.entries) {
+        final id = '$key';
+        final current = this[id];
+        if (current == null || value is! Map) continue;
+        var nextState = current.state;
+        var nextAttrs = current.attributes;
+        var nextLastChanged = current.lastChanged;
+        Map<String, Object?>? mutableAttrs;
+        final plus = value['+'];
+        if (plus is Map) {
+          if (plus['s'] is String) nextState = plus['s'] as String;
+          if (plus['lc'] != null) {
+            nextLastChanged = _time(plus['lc']) ?? nextLastChanged;
+          }
+          if (plus['a'] is Map) {
+            for (final e in (plus['a'] as Map).entries) {
+              final k = '${e.key}';
+              final v = e.value;
+              if (!nextAttrs.containsKey(k) || nextAttrs[k] != v) {
+                (mutableAttrs ??= Map<String, Object?>.of(nextAttrs))[k] = v;
+              }
+            }
+          }
+        }
+        final minus = value['-'];
+        if (minus is Map && minus['a'] is List) {
+          for (final k in minus['a'] as List) {
+            final keyStr = '$k';
+            if ((mutableAttrs ?? nextAttrs).containsKey(keyStr)) {
+              (mutableAttrs ??= Map<String, Object?>.of(nextAttrs)).remove(
+                keyStr,
+              );
+            }
+          }
+        }
+        if (mutableAttrs != null) {
+          nextAttrs = Map.unmodifiable(mutableAttrs);
+        }
+        if (current.confirmed &&
+            nextState == current.state &&
+            identical(nextAttrs, current.attributes) &&
+            nextLastChanged == current.lastChanged) {
+          continue;
+        }
+        _set(
+          id,
+          current.copyWith(
+            state: nextState,
+            attributes: nextAttrs,
+            lastChanged: nextLastChanged,
+            confirmed: true,
+          ),
+        );
+      }
+    }
+    final removed = event['r'];
+    if (removed is List) {
+      for (final id in removed) {
+        _set('$id', null);
+      }
+    }
+  }
+
+  /// States painted from the disk cache before Home Assistant answers.
+  /// A state the socket already confirmed is never replaced.
+  void seed(Map<String, Object?> cached) {
+    for (final MapEntry(:key, :value) in cached.entries) {
+      if (this[key]?.confirmed ?? false) continue;
+      final state = EntityState.fromCompressed(
+        key,
+        value,
+        confirmed: false,
+        ownName: _names[key],
+      );
+      if (state != null) _set(key, state);
+    }
+  }
+
+  /// What the disk cache keeps: the confirmed states of [ids].
+  Map<String, Object?> snapshot(Iterable<String> ids) => {
+    for (final id in ids)
+      if (this[id] case final EntityState s when s.confirmed) id: s.toJson(),
+  };
+
+  void dispose() {
+    for (final n in _notifiers.values) {
+      n.dispose();
+    }
+    _notifiers.clear();
+  }
+}

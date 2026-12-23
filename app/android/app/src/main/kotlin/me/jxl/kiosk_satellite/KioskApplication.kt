@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.camera.camera2.Camera2Config
 import androidx.camera.core.CameraXConfig
 import androidx.camera.lifecycle.ProcessCameraProvider
+import com.cloudwebrtc.webrtc.audio.AudioSwitchManager
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineCache
 import io.flutter.embedding.engine.dart.DartExecutor
@@ -55,6 +56,13 @@ class KioskApplication : Application(), CameraXConfig.Provider {
                 // CameraX's own reopen retries are kept short there.
                 if (LegacyCameraShim.marked(this@KioskApplication)) {
                     setCameraOpenRetryMaxTimeoutInMillisWhileResuming(LegacyCameraShim.RETRY_CAP_MS)
+                    // Its stream stops between analyzed frames (see
+                    // LegacyStreamPause). CameraX logs 14 debug lines for
+                    // every stop, 12 of them through its own logger: 24 a
+                    // second at the default Motion frame rate, most of what
+                    // turned logcat's buffer over in a minute. `setprop
+                    // log.tag.<tag> DEBUG` brings a tag's debug lines back.
+                    setMinimumLoggingLevel(Log.INFO)
                 }
             }
             .build()
@@ -94,9 +102,21 @@ class KioskApplication : Application(), CameraXConfig.Provider {
         // A deadlocked main thread takes every other recovery down with it
         // (issue #1166), so this one watches from its own thread.
         MainThreadWatchdog.start(this)
+        // Before Dart can ask for an unpin: a pin held by the last
+        // process would turn that unpin into an endless restart of the
+        // Activity (issue #1565).
+        KioskLock.endStalePin(this)
 
         // Before any bridge: they all read volume state through it.
         VolumeController.init(applicationContext)
+
+        // Before any camera stream: flutter_webrtc would otherwise switch the
+        // audio mode to a call, take audio focus and move the audio route the
+        // moment a camera's sound track arrives. The wake word, the voice
+        // pipeline's echo cancellation and the music playing all depend on
+        // those staying as they are, so the camera's sound plays as plain
+        // media instead (see camera_peer.dart).
+        AudioSwitchManager.setAudioSessionManagementEnabled(false)
 
         // Before anything opens a socket: the native HTTP stacks read the
         // app's user agent from here.
@@ -106,19 +126,13 @@ class KioskApplication : Application(), CameraXConfig.Provider {
         // crash under Impeller get Skia instead (issue #127, RendererGuard),
         // and old GPUs that cannot hand Flutter's overlay frames back draw
         // the dashboard through a texture (issue #302). Both settle before
-        // Dart reads the settings they write.
+        // Dart reads the settings they write. A ROM can ask for both up
+        // front (issue #1646, RomRenderer).
+        RomRenderer.apply(this)
         WebViewCompositingGuard.check(this)
 
-        // CameraX before the plugins: the QR scanner (mobile_scanner)
-        // configures CameraX itself the moment it attaches, with a plain
-        // Camera2Config, and an explicitly configured instance wins over
-        // this Application's CameraXConfig.Provider, which CameraX consults
-        // only when nothing called configureInstance. That left the
-        // camera limiter below unread for as long as the scanner has been
-        // in the app. The plugin swallows the IllegalStateException it
-        // gets for configuring second, so the app claiming the slot first
-        // is the whole fix; the catch here is for a process that somehow
-        // configured earlier still.
+        // Configure CameraX with the app's camera limiter before anything
+        // opens ProcessCameraProvider.
         try {
             ProcessCameraProvider.configureInstance(getCameraXConfig())
         } catch (e: IllegalStateException) {
@@ -141,9 +155,6 @@ class KioskApplication : Application(), CameraXConfig.Provider {
         // reads shared_preferences immediately, so shared_preferences,
         // path_provider et al. must already be registered when it runs.
         GeneratedPluginRegistrant.registerWith(engine)
-        // The QR scanner's detach can throw on old camera HALs and would take
-        // the process down from Activity.onDestroy (ScannerPluginShield).
-        ScannerPluginShield.install(engine)
         engine.dartExecutor.executeDartEntrypoint(
             DartExecutor.DartEntrypoint.createDefault(),
         )
@@ -183,13 +194,20 @@ class KioskApplication : Application(), CameraXConfig.Provider {
         EventBroadcastBridge(applicationContext, messenger)
         HardwareKeys.attach(applicationContext, messenger)
         LedBridge(applicationContext, messenger)
+        Flashlight.register(applicationContext, messenger)
         SystemUpdateBridge(applicationContext, messenger)
         plugins = me.jxl.kiosk_satellite.plugins.PluginBridge(applicationContext, messenger)
+        // Texture cards draw into surfaces Flutter shows.
+        plugins.textures = engine.renderer
         // Plugin overlays are platform views on the cached engine, built
         // with the Activity's context whenever one is attached.
         engine.platformViewsController.registry.registerViewFactory(
             me.jxl.kiosk_satellite.plugins.PluginOverlayViews.VIEW_TYPE,
             plugins.overlayViews,
+        )
+        engine.platformViewsController.registry.registerViewFactory(
+            me.jxl.kiosk_satellite.plugins.PluginViewHost.VIEW_TYPE,
+            plugins.pluginViews,
         )
         // A process Android started with no Activity, on a kiosk that was
         // on screen when its last process ended, gets its screen back.

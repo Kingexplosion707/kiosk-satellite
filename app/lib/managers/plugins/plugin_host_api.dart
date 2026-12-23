@@ -3,10 +3,14 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../native_dashboards/dashboard_media.dart';
+import '../native_dashboards/plugin_cards.dart';
 import '../../core/command_registry.dart';
 import '../../core/event_bus.dart';
 import '../../core/events.dart';
+import '../alarms/alarm_manager.dart';
 import '../browser/dashboard_state.dart';
+import '../calendar/calendar_model.dart';
 import '../home_assistant/plugin_entities.dart';
 import '../home_assistant/plugin_ha_socket.dart';
 import '../intercom/intercom_sensors.dart';
@@ -14,7 +18,9 @@ import '../kiosk/kiosk_link.dart';
 import '../sendspin/plugin_ma_socket.dart';
 import '../settings/definitions.dart' as defs;
 import '../settings/settings_manager.dart';
+import '../todo/todo_model.dart';
 import '../voice/assist_view.dart';
+import '../voice_timers/voice_timer_manager.dart';
 
 /// What plugins follow of a voice turn: the overlay's view, the level its
 /// bar follows and the settings that pick what it shows.
@@ -23,11 +29,53 @@ class PluginVoiceFeed {
     required this.view,
     required this.level,
     required this.settings,
+    this.companionState,
   });
 
   final ValueListenable<AssistView> view;
   final ValueListenable<double> level;
   final SettingsManager settings;
+
+  /// The state of the turn a companion screen shows, null when this kiosk
+  /// is not a companion screen ([VoiceManager.companionState]).
+  final String? Function()? companionState;
+}
+
+/// The calendars of Settings > Calendar and the ones hidden with their
+/// chips on this kiosk, for getCalendars and calendars.state.
+class PluginCalendarFeed {
+  const PluginCalendarFeed({
+    required this.calendars,
+    required this.hidden,
+    this.filter,
+  });
+
+  final ValueListenable<List<CalendarSource>> calendars;
+  final ValueListenable<Set<String>> hidden;
+  final bool Function(CalendarSource source)? filter;
+}
+
+/// Home Assistant's to-do lists as Settings > To-do names, colors and
+/// orders them, for getTodoLists and todo.state.
+class PluginTodoFeed {
+  const PluginTodoFeed({
+    required this.lists,
+    required this.read,
+    required this.follow,
+    required this.unfollow,
+    this.filter,
+  });
+
+  /// The lists as the kiosk last read them.
+  final ValueListenable<List<TodoList>> lists;
+
+  /// Reads the lists from Home Assistant now.
+  final Future<List<TodoList>> Function() read;
+
+  /// Keeps [lists] read from Home Assistant while a holder follows them.
+  final void Function(Object holder) follow;
+  final void Function(Object holder) unfollow;
+  final bool Function(TodoList list)? filter;
 }
 
 /// The screensaver mode plugins with the screensaver.mode capability read
@@ -93,6 +141,9 @@ class PluginHostApi {
     this.voice,
     this.screensaverModes,
     this.screensaver,
+    this.player,
+    this.calendar,
+    this.todo,
   }) {
     _events = bus.stream.listen(_onEvent);
     ha?.emit = _onHaEvent;
@@ -102,6 +153,17 @@ class PluginHostApi {
     screensaver?.view.addListener(_onScreensaverAppearance);
     screensaver?.night.addListener(_onScreensaverAppearance);
     _screensaverAppearanceSent = jsonEncode(_screensaverAppearance());
+    player?.nowPlaying.addListener(_onNowPlaying);
+    player?.queue.addListener(_onQueue);
+    player?.queueUpNext.addListener(_onQueue);
+    pluginCardPresence.state.addListener(_onCards);
+    pluginCardPresence.cards.addListener(_onCardSettings);
+    dashboardPluginCards.addListener(_onCardSettings);
+    calendar?.calendars.addListener(_onCalendars);
+    calendar?.hidden.addListener(_onCalendars);
+    _calendarsSent = jsonEncode(_calendars());
+    todo?.lists.addListener(_onTodo);
+    _todoSent = jsonEncode(_todoLists(todo?.lists.value));
   }
 
   final CommandRegistry commands;
@@ -123,12 +185,26 @@ class PluginHostApi {
 
   /// The screensaver's look, for screensaver.appearance.
   final PluginScreensaverFeed? screensaver;
+
+  /// The player Now Playing shows, for getNowPlaying, the queue and the
+  /// player controls.
+  final DashboardMedia? player;
+
+  /// The calendars, for getCalendars and calendars.state.
+  final PluginCalendarFeed? calendar;
+
+  /// The to-do lists, for getTodoLists and todo.state.
+  final PluginTodoFeed? todo;
   late final StreamSubscription<AppEvent> _events;
   final _sessions = <String, _HostSession>{};
   bool _disposed = false;
   String? _intercomSent;
+  String? _alarmSent;
+  String? _timersSent;
+  String? _userSent;
   String? _voiceTextSent;
   String _overlaySent = 'hidden';
+  String _companionStateSent = 'idle';
   double _voiceLevelSent = 0;
   String? _screensaverAppearanceSent;
 
@@ -166,9 +242,30 @@ class PluginHostApi {
     'getHaEntityState',
     'getDashboardState',
     'getCameraViews',
+    'getPluginViews',
     'getDashboards',
     'getSendspinPlayer',
     'getLauncherApps',
+    'getAlarmState',
+    'getCardState',
+    'getCardSettings',
+    'getTimers',
+    'getCalendars',
+    'getTodoLists',
+    'getActiveUser',
+  ];
+
+  /// The player Now Playing shows and its queue, read and steered here
+  /// rather than through the command registry.
+  static const playerCommandNames = [
+    'getNowPlaying',
+    'getPlayerQueue',
+    'getPlayerArtwork',
+  ];
+  static const playerControlNames = [
+    'playQueueItem',
+    'setPlayerVolume',
+    'setPlayerMuted',
   ];
   static const controlNames = [
     'startScreensaver',
@@ -195,8 +292,18 @@ class PluginHostApi {
     'showMusicAssistant',
     'openCalendar',
     'hideCalendar',
+    'openPluginView',
+    'hidePluginView',
     'openAlarms',
     'hideAlarms',
+    'snoozeAlarm',
+    'stopAlarm',
+    'skipNextAlarm',
+    'endAlarmSunrise',
+    'sayAlarm',
+    'startTimer',
+    'controlTimer',
+    'setTimerRemaining',
     'openKioskLink',
     'loadUrl',
     'loadDashboard',
@@ -219,6 +326,18 @@ class PluginHostApi {
 
   /// The longest command or answer a plugin gets, in characters.
   static const maxVoiceText = 16000;
+
+  /// Who Vision Match sees at the kiosk, for sessions that also declare
+  /// the vision.match capability: a plugin that learns who is at the kiosk
+  /// says so in its manifest.
+  static const visionMatchCommandNames = ['getVisionMatch'];
+  static const visionMatchEventNames = ['vision.match', 'vision.arrival'];
+
+  /// Who Voice Match placed in the voice turn, for sessions that also
+  /// declare the voice.match capability: a plugin that learns who is
+  /// speaking says so in its manifest.
+  static const voiceMatchCommandNames = ['getVoiceMatch', 'getSpeakerPicture'];
+  static const voiceMatchEventNames = ['voice.match'];
 
   /// Which screensaver shows, for sessions that declare the
   /// screensaver.mode capability. A plugin holds a mode in place of the
@@ -253,7 +372,10 @@ class PluginHostApi {
               e.key is! String ||
               (e.key as String).length > 32 ||
               !(e.value is bool ||
-                  (e.value is String && (e.value as String).length <= 2048)),
+                  (e.value is String && (e.value as String).length <= 2048) ||
+                  (name == 'openPluginView' &&
+                      e.key == 'args' &&
+                      e.value is List)),
         )) {
       return false;
     }
@@ -305,7 +427,16 @@ class PluginHostApi {
             value >= 0 &&
             value <= 100;
       case 'setWakeWordMuted':
+      case 'setPlayerMuted':
         return params.length == 1 && params['muted'] is bool;
+      case 'getPlayerArtwork':
+        return keys({'id'}) && (params.isEmpty || text('id'));
+      case 'playQueueItem':
+        return keys({'id'}) && text('id');
+      case 'setPlayerVolume':
+        final percent = params['percent'];
+        final value = percent is String ? num.tryParse(percent.trim()) : null;
+        return keys({'percent'}) && value != null && value >= 0 && value <= 100;
       case 'sendspinControl':
         return keys({'command'}) &&
             const [
@@ -339,6 +470,46 @@ class PluginHostApi {
                     DateTime.tryParse(date) != null));
       case 'openAlarms':
         return keys({'alarm'}) && (params.isEmpty || params['alarm'] == 'next');
+      case 'openPluginView':
+        final rawArgs = params['args'];
+        return keys({'id', 'args'}) &&
+            text('id') &&
+            (!params.containsKey('args') ||
+                (rawArgs is List &&
+                    rawArgs.length <= 8 &&
+                    rawArgs.every(
+                      (a) => a is String && a.isNotEmpty && a.length <= 256,
+                    )));
+      case 'sayAlarm':
+        // An optional percent, like setVolume's, can only make the speech
+        // quieter than the alarm volume (issue #1585).
+        return keys({'text', 'percent'}) &&
+            text('text') &&
+            (params['text'] as String).trim().length <=
+                AlarmManager.sayMaxLength &&
+            (!params.containsKey('percent') ||
+                _sayPercent(params['percent']) != null);
+      case 'startTimer':
+        // The duration is seconds as text, like setVolume's percent
+        // (issue #1814).
+        final name = params['name'];
+        return keys({'seconds', 'name'}) &&
+            _timerSeconds(params['seconds']) != null &&
+            (!params.containsKey('name') ||
+                (name is String && name.trim().length <= timerNameMaxLength));
+      case 'controlTimer':
+        return params.length == 2 &&
+            text('id') &&
+            const [
+              'pause',
+              'resume',
+              'cancel',
+              'dismiss',
+            ].contains(params['action']);
+      case 'setTimerRemaining':
+        return params.length == 2 &&
+            text('id') &&
+            _timerSeconds(params['seconds']) != null;
       case 'openKioskLink':
         // Any ks:// link a dashboard can use (issue #1213). The command
         // refuses the few a plugin may not run.
@@ -398,9 +569,229 @@ class PluginHostApi {
     'navigation.view',
     'browser.state',
     'sendspin.player',
+    'alarm.state',
+    'timers.state',
+    'player.state',
+    'player.queue',
+    'dashboard.cards',
+    'cards.settings',
+    'calendars.state',
+    'todo.state',
+    'user.state',
   ];
+
+  /// The controls that run an alarm command. They answer with the reason
+  /// one did not happen, such as no alarm ringing.
+  static const _alarmControls = {
+    'snoozeAlarm': 'alarmSnooze',
+    'stopAlarm': 'alarmStop',
+    'skipNextAlarm': 'alarmSkip',
+    'endAlarmSunrise': 'alarmEndSunrise',
+    'sayAlarm': 'alarmSay',
+  };
+
+  /// sayAlarm's percent, 5 to 100 as text like setVolume's, or null.
+  static num? _sayPercent(Object? percent) {
+    final value = percent is String ? num.tryParse(percent.trim()) : null;
+    return value != null && value >= AlarmManager.sayMinPercent && value <= 100
+        ? value
+        : null;
+  }
+
+  /// The controls that run a timer command (issue #1814).
+  static const _timerControls = {
+    'startTimer': 'timerStart',
+    'controlTimer': 'timerControl',
+    'setTimerRemaining': 'timerControl',
+  };
+
+  /// Why a timer control did not happen, in the timer commands' own fixed
+  /// words. Anything else, such as Home Assistant's answer to a timer it
+  /// refused, stays with the kiosk.
+  static const _timerReasons = {
+    'Voice Satellite is off',
+    'timers are off on this kiosk',
+    'no such timer',
+    'this timer cannot be changed',
+  };
+
+  /// The longest name startTimer takes, what the timers view's own field
+  /// holds.
+  static const timerNameMaxLength = 40;
+
+  /// A timer's length or time left, 1 to 86399 seconds as text, or null.
+  static int? _timerSeconds(Object? seconds) {
+    final value = seconds is String ? int.tryParse(seconds.trim()) : null;
+    return value != null && value >= 1 && value <= VoiceTimerManager.maxSeconds
+        ? value
+        : null;
+  }
+
+  /// What a timer control hands its command: numbers for the seconds a
+  /// plugin sends as text, and `set` for setTimerRemaining.
+  static Map<String, Object?> _timerParams(String name, Map params) =>
+      switch (name) {
+        'startTimer' => {
+          'seconds': _timerSeconds(params['seconds']),
+          if ('${params['name'] ?? ''}'.trim().isNotEmpty)
+            'name': (params['name'] as String).trim(),
+        },
+        'setTimerRemaining' => {
+          'id': params['id'],
+          'action': 'set',
+          'seconds': _timerSeconds(params['seconds']),
+        },
+        _ => {'id': params['id'], 'action': params['action']},
+      };
+
+  /// What plugins see of the timers (issue #1814): the `timersStatus`
+  /// shape the JS API's getTimers gives, every timer this kiosk shows with
+  /// its own and the shared ones, field by field so nothing added to the
+  /// status later reaches a plugin unasked.
+  static Map<String, Object?> timersState(Map status) {
+    final rows = status['timers'];
+    return {
+      'canStart': status['canStart'] == true,
+      'now': status['now'] is int ? status['now'] : null,
+      'timers': [
+        if (rows is List)
+          for (final row in rows)
+            if (row is Map && row['id'] is String)
+              {
+                'id': row['id'],
+                'name': row['name'] is String ? row['name'] : '',
+                'remaining': row['remaining'] is int ? row['remaining'] : 0,
+                'duration': row['duration'] is int ? row['duration'] : 0,
+                'active': row['active'] == true,
+                'finished': row['finished'] == true,
+                'origin': row['origin'] is String ? row['origin'] : '',
+                'canEdit': row['canEdit'] == true,
+                'endsAt': row['endsAt'] is int ? row['endsAt'] : null,
+              },
+      ],
+    };
+  }
+
+  /// What of [state] a change must touch for timers.state to fire: all of
+  /// it but the clock and the time left on a running timer, which move on
+  /// their own.
+  static String _timersSignature(Map<String, Object?> state) => jsonEncode([
+    state['canStart'],
+    for (final row in state['timers'] as List)
+      [
+        for (final entry in (row as Map).entries)
+          if (entry.key != 'remaining' || row['endsAt'] == null) entry.value,
+      ],
+  ]);
+
+  /// What plugins see of the alarms (issue #1585): the phase, the ringing
+  /// alarm's name, its ring time, the end of a snooze and the next ring.
+  /// The list itself stays private.
+  static Map<String, Object?> alarmState(Map status) {
+    final labels = status['labels'];
+    final next = status['next'];
+    String? time(Object? value) => value is String ? value : null;
+    return {
+      'phase':
+          const [
+            'idle',
+            'sunrise',
+            'ringing',
+            'snoozed',
+          ].contains(status['phase'])
+          ? status['phase']
+          : 'idle',
+      'label': labels is List
+          ? labels.whereType<String>().firstWhere(
+              (l) => l.trim().isNotEmpty,
+              orElse: () => '',
+            )
+          : '',
+      'at': time(status['at']),
+      'snoozedUntil': time(status['snoozedUntil']),
+      'next': next is Map ? time(next['at']) : null,
+    };
+  }
+
+  /// A person as plugins see them in vision.match, vision.arrival and
+  /// voice.match (GroundControlManager.who): only these fields, as plain
+  /// values. Null for anything else.
+  static Map<String, Object?>? who(Object? raw) {
+    if (raw is! Map) return null;
+    String text(Object? value, [int max = 255]) => value is String
+        ? (value.length > max ? value.substring(0, max) : value)
+        : '';
+    String? id(Object? value) =>
+        value is String && value.isNotEmpty && value.length <= 128
+        ? value
+        : null;
+    final color = raw['color'];
+    final score = raw['score'];
+    return {
+      'id': id(raw['id']),
+      'name': text(raw['name']),
+      'color': color is String && RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(color)
+          ? color
+          : null,
+      'person': text(raw['person']),
+      'personName': text(raw['personName']),
+      'user': id(raw['user']),
+      'score': score is num && score.isFinite
+          ? score.clamp(0, 1).toDouble()
+          : null,
+    };
+  }
+
+  /// What plugins see of Vision Match (the visionMatchState command's
+  /// answer): only these fields, as plain values, with at most
+  /// [maxPeopleInView] people in view. Null for anything else.
+  static Map<String, Object?>? visionMatch(Object? state) {
+    if (state is! Map) return null;
+    bool? flag(Object? value) => value is bool ? value : null;
+    final people = state['people'];
+    return {
+      'enabled': state['enabled'] == true,
+      'atKiosk': who(state['atKiosk']),
+      'people': [
+        if (people is List)
+          for (final p in people.take(maxPeopleInView)) ?who(p),
+      ],
+      'present': flag(state['present']),
+      'looking': flag(state['looking']),
+    };
+  }
+
+  /// Ground Control names up to three faces at once. A few more leave room
+  /// without letting the list grow unbounded.
+  static const maxPeopleInView = 8;
+
+  /// What plugins see of Voice Match (the voiceMatchState command's
+  /// answer): only these fields, as plain values. Null for anything else.
+  static Map<String, Object?>? voiceMatch(Object? state) {
+    if (state is! Map) return null;
+    const states = {'none', 'matching', 'recognized', 'unknown'};
+    const placedBy = {'voice', 'wake_word', 'only_person', 'face'};
+    final phase = state['state'];
+    final raw = state['speaker'];
+    final speaker = who(raw);
+    final by = raw is Map ? raw['by'] : null;
+    return {
+      'enabled': state['enabled'] == true,
+      'show': state['show'] == true,
+      'showPicture': state['showPicture'] == true,
+      'state': states.contains(phase) ? phase : 'none',
+      'speaker': speaker == null
+          ? null
+          : {
+              ...speaker,
+              'by': placedBy.contains(by) ? by : null,
+              'picture': raw is Map && raw['picture'] == true,
+            },
+    };
+  }
+
   static const _fields = {
-    'getLightLevel': ['present', 'lux', 'live'],
+    'getLightLevel': ['present', 'lux', 'live', 'source'],
     'getNoiseLevel': ['available', 'dbfs', 'held', 'updated'],
     'getStats': [
       'battery',
@@ -453,7 +844,13 @@ class PluginHostApi {
       'statusLabel',
       'muted',
     ],
-    'getVoiceState': ['enabled', 'state', 'skinSelected', 'overlay'],
+    'getVoiceState': [
+      'enabled',
+      'state',
+      'companion',
+      'skinSelected',
+      'overlay',
+    ],
     'getIntercomState': ['enabled', 'state', 'kiosk', 'dnd'],
     'haStatus': ['configured', 'connected'],
     'getSendspinPlayer': [
@@ -508,6 +905,8 @@ class PluginHostApi {
       canHa: capabilities.contains('ha'),
       canMa: capabilities.contains('ma'),
       canVoiceText: capabilities.contains('voice.text'),
+      canVisionMatch: capabilities.contains('vision.match'),
+      canVoiceMatch: capabilities.contains('voice.match'),
       canScreensaverMode: capabilities.contains('screensaver.mode'),
       canScreensaver: capabilities.contains('screensaver'),
     );
@@ -522,6 +921,8 @@ class PluginHostApi {
 
   void _closeSession(_HostSession session) {
     session.close();
+    player?.releaseQueue(session);
+    todo?.unfollow(session);
     unawaited(
       commands.execute('haPluginUnwatchEntity', {'owner': session.owner}),
     );
@@ -555,6 +956,8 @@ class PluginHostApi {
         (!eventNames.contains(name) &&
             !(session.canNoise && noiseEventNames.contains(name)) &&
             !(session.canVoiceText && voiceTextEventNames.contains(name)) &&
+            !(session.canVisionMatch && visionMatchEventNames.contains(name)) &&
+            !(session.canVoiceMatch && voiceMatchEventNames.contains(name)) &&
             entityEventId(name) == null)) {
       return;
     }
@@ -567,6 +970,16 @@ class PluginHostApi {
         return;
       }
       session.subscriptions.add(name);
+      // A plugin that follows the queue keeps it fetched meanwhile.
+      if (name == 'player.queue') player?.holdQueue(session);
+      // The to-do lists come from Home Assistant, read while followed.
+      if (name == 'todo.state') todo?.follow(session);
+      if (name == 'dashboard.cards') {
+        _cardsSent[session.token] = jsonEncode(cardState(session.id));
+      }
+      if (name == 'cards.settings') {
+        _cardSettingsSent[session.token] = jsonEncode(cardSettings(session.id));
+      }
       if (entityId != null) {
         unawaited(
           commands.execute('haPluginWatchEntity', {
@@ -578,6 +991,8 @@ class PluginHostApi {
     } else {
       session.subscriptions.remove(name);
       session.pending.remove(name);
+      if (name == 'player.queue') player?.releaseQueue(session);
+      if (name == 'todo.state') todo?.unfollow(session);
       if (entityId != null) {
         unawaited(
           commands.execute('haPluginUnwatchEntity', {
@@ -598,16 +1013,24 @@ class PluginHostApi {
     }
     final name = args['command'];
     final params = args['arguments'];
-    final isControl = controlNames.contains(name);
+    final isControl =
+        controlNames.contains(name) || playerControlNames.contains(name);
     if (name is! String ||
         (name != 'getHostApi' &&
             !(session.canRead && commandNames.contains(name)) &&
+            !(session.canRead && playerCommandNames.contains(name)) &&
             !(session.canRead &&
                 session.canNoise &&
                 noiseCommandNames.contains(name)) &&
             !(session.canRead &&
                 session.canVoiceText &&
                 voiceTextCommandNames.contains(name)) &&
+            !(session.canRead &&
+                session.canVisionMatch &&
+                visionMatchCommandNames.contains(name)) &&
+            !(session.canRead &&
+                session.canVoiceMatch &&
+                voiceMatchCommandNames.contains(name)) &&
             !(session.canScreensaverMode &&
                 screensaverModeCommandNames.contains(name)) &&
             !(session.canScreensaver &&
@@ -647,29 +1070,79 @@ class PluginHostApi {
           if (session.canHa && ha != null) 'ha',
           if (session.canMa && ma != null) 'ma',
           if (session.canRead && session.canVoiceText) 'voice.text',
+          if (session.canRead && session.canVisionMatch) 'vision.match',
+          if (session.canRead && session.canVoiceMatch) 'voice.match',
           if (session.canScreensaverMode && screensaverModes != null)
             'screensaver.mode',
         ],
         'commands': [
           'getHostApi',
           if (session.canRead) ...commandNames.skip(1),
+          if (session.canRead) ...playerCommandNames,
           if (session.canRead && session.canNoise) ...noiseCommandNames,
           if (session.canRead && session.canVoiceText) ...voiceTextCommandNames,
+          if (session.canRead && session.canVisionMatch)
+            ...visionMatchCommandNames,
+          if (session.canRead && session.canVoiceMatch)
+            ...voiceMatchCommandNames,
           if (session.canScreensaverMode && screensaverModes != null)
             ...screensaverModeCommandNames,
           if (session.canScreensaver && screensaver?.setTint != null)
             ...screensaverTintCommandNames,
           if (session.canControl) ...controlNames,
+          if (session.canControl) ...playerControlNames,
         ],
         'events': [
           if (session.canRead) ...eventNames,
           if (session.canRead && session.canNoise) ...noiseEventNames,
           if (session.canRead && session.canVoiceText) ...voiceTextEventNames,
+          if (session.canRead && session.canVisionMatch)
+            ...visionMatchEventNames,
+          if (session.canRead && session.canVoiceMatch) ...voiceMatchEventNames,
         ],
       }).toJson();
     }
+    if (playerCommandNames.contains(name) ||
+        playerControlNames.contains(name)) {
+      return (await _playerCommand(name, params)).toJson();
+    }
+    if (name == 'getCardState') {
+      return CommandResult.ok(cardState(session.id)).toJson();
+    }
+    if (name == 'getCardSettings') {
+      final settings = cardSettings(session.id);
+      if (utf8.encode(jsonEncode(settings)).length > 32768) {
+        return const CommandResult.fail('Read response is too large').toJson();
+      }
+      return CommandResult.ok(settings).toJson();
+    }
     if (name == 'getNavigationView') {
       return CommandResult.ok(_navigationView.toJson()).toJson();
+    }
+    if (name == 'getCalendars') {
+      final state = _calendars();
+      if (state == null) {
+        return const CommandResult.fail(
+          'KS could not complete this command. The feature may be unavailable.',
+        ).toJson();
+      }
+      if (utf8.encode(jsonEncode(state)).length > 32768) {
+        return const CommandResult.fail('Read response is too large').toJson();
+      }
+      return CommandResult.ok(state).toJson();
+    }
+    if (name == 'getTodoLists') {
+      final feed = todo;
+      if (feed == null) {
+        return const CommandResult.fail(
+          'KS could not complete this command. The feature may be unavailable.',
+        ).toJson();
+      }
+      final state = _todoLists(await feed.read())!;
+      if (utf8.encode(jsonEncode(state)).length > 32768) {
+        return const CommandResult.fail('Read response is too large').toJson();
+      }
+      return CommandResult.ok(state).toJson();
     }
     if (name == 'getScreensaverAppearance') {
       final appearance = _screensaverAppearance();
@@ -727,6 +1200,41 @@ class PluginHostApi {
       modes.release(session.owner);
       return const CommandResult.ok().toJson();
     }
+    if (name == 'getVisionMatch' || name == 'getVoiceMatch') {
+      final vision = name == 'getVisionMatch';
+      try {
+        final result = await commands
+            .execute(vision ? 'visionMatchState' : 'voiceMatchState', const {})
+            .timeout(const Duration(seconds: 8));
+        if (_session(args) != session) {
+          return const CommandResult.fail(
+            'Plugin session is no longer active',
+          ).toJson();
+        }
+        final state = !result.ok
+            ? null
+            : vision
+            ? visionMatch(result.data)
+            : voiceMatch(result.data);
+        return state == null
+            ? const CommandResult.fail(
+                'KS could not complete this command. The feature may be unavailable.',
+              ).toJson()
+            : CommandResult.ok(state).toJson();
+      } catch (_) {
+        return const CommandResult.fail(
+          'KS command failed or timed out',
+        ).toJson();
+      }
+    }
+    if (name == 'getSpeakerPicture') {
+      final result = await _speakerPicture();
+      return _session(args) != session
+          ? const CommandResult.fail(
+              'Plugin session is no longer active',
+            ).toJson()
+          : result.toJson();
+    }
     if (name == 'getVoiceText') {
       final text = _voiceText();
       return text == null
@@ -766,16 +1274,25 @@ class PluginHostApi {
           .as('plugin:${session.id}')
           .execute(
             switch (name) {
+              // The room's light (issue #1636): the Home Assistant entity
+              // adaptive brightness follows, else the device sensor.
+              'getLightLevel' => 'getRoomLight',
               'getHaEntityState' => 'haPluginReadEntity',
               'getVoiceState' => 'voiceStatus',
               'getIntercomState' => 'intercomSensors',
               'getSendspinPlayer' => 'sendspinPlayer',
+              'getAlarmState' => 'alarmsStatus',
+              'getTimers' => 'timersStatus',
               'launchApp' => 'pluginLaunchApp',
               'openKioskLink' => 'pluginOpenKioskLink',
-              _ => name,
+              _ => _alarmControls[name] ?? _timerControls[name] ?? name,
             },
             name == 'screenOff'
                 ? {'prompt': false}
+                : _alarmControls.containsKey(name)
+                ? {...params, 'source': 'plugin:${session.id}'}
+                : _timerControls.containsKey(name)
+                ? _timerParams(name, params)
                 : Map<String, Object?>.from(params),
           )
           .timeout(const Duration(seconds: 8));
@@ -785,6 +1302,14 @@ class PluginHostApi {
         ).toJson();
       }
       if (!result.ok) {
+        // The alarm commands' reasons are fixed words, safe to pass on.
+        if (_alarmControls.containsKey(name) && result.error != null) {
+          return CommandResult.fail(result.error).toJson();
+        }
+        if (_timerControls.containsKey(name) &&
+            _timerReasons.contains(result.error)) {
+          return CommandResult.fail(result.error).toJson();
+        }
         return const CommandResult.fail(
           'KS could not complete this command. The feature may be unavailable.',
         ).toJson();
@@ -830,6 +1355,36 @@ class PluginHostApi {
         }
         return CommandResult.ok(projected).toJson();
       }
+      if (name == 'getAlarmState') {
+        if (data is! Map) {
+          return const CommandResult.fail(
+            'KS returned an unexpected read response',
+          ).toJson();
+        }
+        return CommandResult.ok(alarmState(data)).toJson();
+      }
+      if (name == 'getTimers') {
+        if (data is! Map) {
+          return const CommandResult.fail(
+            'KS returned an unexpected read response',
+          ).toJson();
+        }
+        final state = timersState(data);
+        if (utf8.encode(jsonEncode(state)).length > 32768) {
+          return const CommandResult.fail(
+            'Read response is too large',
+          ).toJson();
+        }
+        return CommandResult.ok(state).toJson();
+      }
+      if (name == 'getActiveUser') {
+        if (data is! Map) {
+          return const CommandResult.fail(
+            'KS returned an unexpected read response',
+          ).toJson();
+        }
+        return CommandResult.ok(activeUserState(data)).toJson();
+      }
       final fields = _fields[name];
       if (fields != null) {
         if (data is! Map) {
@@ -837,9 +1392,12 @@ class PluginHostApi {
             'KS returned an unexpected read response',
           ).toJson();
         }
+        final companion = name == 'getVoiceState' ? _companionState() : null;
         data = {
           for (final key in fields)
             key: switch (key) {
+              'companion' => companion != null,
+              'state' when companion != null => companion,
               'skinSelected' => _skinSelected(session),
               'overlay' => _overlay(),
               _ => data[key],
@@ -1157,7 +1715,7 @@ class PluginHostApi {
             e.key == defs.assistantVolume.key ||
             e.key == defs.intercomVolume.key =>
       ('device.volume', {}),
-    LightLevelChanged e => ('device.light', {'lux': e.lux}),
+    RoomLightChanged e => ('device.light', {'lux': e.lux, 'source': e.source}),
     NoiseLevelChanged e => (
       'audio.noise',
       {'available': e.available, 'dbfs': e.dbfs, 'held': e.held},
@@ -1166,13 +1724,22 @@ class PluginHostApi {
     FaceDetected _ => ('detection.face', {}),
     ProximityDetected e => ('detection.proximity', {'held': e.held}),
     PersonDetected e => ('detection.person', {'held': e.held}),
-    PersonSensorChanged e => ('detection.presence', {'present': e.present}),
+    PersonSensorChanged e => (
+      'detection.presence',
+      {'present': e.present, 'people': e.people},
+    ),
     VoiceInteractionChanged e => (
       'voice.interaction',
       {'active': e.active, 'source': e.source.name},
     ),
-    VoiceSatelliteStateChanged e => ('voice.state', {'state': e.state}),
+    // This kiosk's own turns. A companion screen's come from
+    // [_onCompanionState].
+    VoiceSatelliteStateChanged e => (
+      'voice.state',
+      {'state': e.state, 'companion': false},
+    ),
     IntercomStateChanged e => ('intercom.state', intercomSensors(e.status)),
+    AlarmStateChanged e => ('alarm.state', alarmState(e.status)),
     WakeWordStateChanged e => (
       'wakeword.state',
       {'active': e.active, 'listening': e.listening, 'muted': e.muted},
@@ -1256,6 +1823,27 @@ class PluginHostApi {
     return view.docked ? 'docked' : 'full';
   }
 
+  String? _companionState() => voice?.companionState?.call();
+
+  /// voice.state on a companion screen (issue #2112), which runs no turn of
+  /// its own: the state of the turn it shows. Goes out after the overlay
+  /// event of the same change, the order a local turn has.
+  void _onCompanionState() {
+    final companion = _companionState();
+    final state = companion ?? 'idle';
+    if (state == _companionStateSent) return;
+    _companionStateSent = state;
+    for (final session in _sessions.values) {
+      if (!session.subscriptions.contains('voice.state')) continue;
+      session.pending['voice.state'] = {
+        'state': state,
+        'companion': companion != null,
+        'time': DateTime.now().toUtc().toIso8601String(),
+      };
+      _schedule(session);
+    }
+  }
+
   void _onVoice() {
     _onVoiceLevel();
     _onVoiceSkin();
@@ -1271,6 +1859,7 @@ class PluginHostApi {
         _schedule(session);
       }
     }
+    _onCompanionState();
     final text = _voiceText();
     if (text == null) return;
     final value = jsonEncode(text);
@@ -1345,6 +1934,405 @@ class PluginHostApi {
         (parts[0]! & 0xFF) << 16 |
         (parts[1]! & 0xFF) << 8 |
         (parts[2]! & 0xFF);
+  }
+
+  /// The player Now Playing shows, as plugins read it. `positionMs` is
+  /// where the track was at [at], moved on while it plays.
+  Map<String, Object?> nowPlayingState([DateTime? at]) {
+    final media = player;
+    final now = media?.nowPlaying.value;
+    String? text(String key) {
+      final v = now?[key];
+      return v == null || '$v'.isEmpty ? null : '$v';
+    }
+
+    int? whole(String key) => (now?[key] as num?)?.round();
+    final playing = now?['playing'] == true;
+    var position = whole('positionMs');
+    final received = whole('receivedAt');
+    final duration = whole('durationMs');
+    if (position != null && playing && received != null) {
+      position += (at ?? DateTime.now()).millisecondsSinceEpoch - received;
+      if (duration != null && duration > 0) {
+        position = position.clamp(0, duration);
+      }
+    }
+    final name = media?.playerName ?? '';
+    return {
+      'active': now != null,
+      'playing': playing,
+      'title': text('title'),
+      'artist': text('artist'),
+      'album': text('album'),
+      'artwork': text('artworkUrl') != null,
+      'positionMs': now == null ? null : position,
+      'durationMs': duration != null && duration > 0 ? duration : null,
+      'volume': now != null && (media?.volumeAvailable ?? false)
+          ? media!.volumeLevel
+          : null,
+      'muted': media?.muted ?? false,
+      'playerName': now == null || name.isEmpty ? null : name,
+      'commands': [
+        for (final c in (now?['supportedCommands'] as List? ?? const [])) '$c',
+      ],
+    };
+  }
+
+  /// A queue item as plugins read it.
+  static Map<String, Object?> queueItem(Map row) => {
+    'id': '${row['id'] ?? ''}',
+    'title': '${row['title'] ?? ''}',
+    'artist': '${row['artist'] ?? ''}'.isEmpty ? null : '${row['artist']}',
+    'durationMs': (row['durationMs'] as num?)?.round(),
+    'current': row['current'] == true,
+    'artwork': row['artworkUrl'] != null,
+  };
+
+  static const _unavailable = CommandResult.fail(
+    'KS could not complete this command. The feature may be unavailable.',
+  );
+
+  /// The Home Assistant picture of the person Voice Match placed last, as
+  /// base64 bytes, with their id so an answer that comes after the next
+  /// command can be told apart.
+  Future<CommandResult> _speakerPicture() async {
+    try {
+      final state = await commands
+          .execute('voiceMatchState', const {})
+          .timeout(const Duration(seconds: 8));
+      final match = state.ok ? voiceMatch(state.data) : null;
+      final speaker = match?['speaker'];
+      if (speaker is! Map || speaker['picture'] != true) {
+        return const CommandResult.fail('There is no picture');
+      }
+      final loaded = await commands
+          .execute('usersPersonPicture', {'person': speaker['person']})
+          .timeout(const Duration(seconds: 8));
+      final data = loaded.ok && loaded.data is Map
+          ? (loaded.data as Map)['data']
+          : null;
+      if (data is! String || data.isEmpty) {
+        return const CommandResult.fail('The picture could not be loaded');
+      }
+      if (data.length > maxArtworkBytes * 4 ~/ 3 + 4) {
+        return const CommandResult.fail('The picture is too large');
+      }
+      return CommandResult.ok({'id': speaker['id'], 'data': data});
+    } catch (_) {
+      return const CommandResult.fail('KS command failed or timed out');
+    }
+  }
+
+  /// The largest artwork getPlayerArtwork sends, in bytes.
+  static const maxArtworkBytes = 2 * 1024 * 1024;
+
+  Future<CommandResult> _playerCommand(String name, Map params) async {
+    final media = player;
+    if (media == null) return _unavailable;
+    switch (name) {
+      case 'getNowPlaying':
+        return CommandResult.ok(nowPlayingState());
+      case 'getPlayerQueue':
+        final queue = await media.readQueue();
+        return CommandResult.ok({
+          'available': media.queueAvailable,
+          'upNext': queue.upNext,
+          // From the playing item on, as Now Playing lists what is next.
+          'items': [
+            for (final row in queue.items)
+              if (row['played'] != true) queueItem(row),
+          ],
+        });
+      case 'getPlayerArtwork':
+        final id = params['id'] as String?;
+        String? url;
+        if (id == null) {
+          url = media.nowPlaying.value?['artworkUrl'] as String?;
+        } else {
+          final rows = media.queue.value.isNotEmpty
+              ? media.queue.value
+              : (await media.readQueue()).items;
+          url =
+              rows.where((r) => r['id'] == id).firstOrNull?['artworkUrl']
+                  as String?;
+        }
+        if (url == null || url.isEmpty) {
+          return const CommandResult.fail('There is no artwork');
+        }
+        final bytes = await media.artwork(url);
+        if (bytes == null || bytes.isEmpty) {
+          return const CommandResult.fail('The artwork could not be loaded');
+        }
+        if (bytes.length > maxArtworkBytes) {
+          return const CommandResult.fail('The artwork is too large');
+        }
+        return CommandResult.ok({'data': base64Encode(bytes)});
+      case 'playQueueItem':
+        return await media.playQueueItem(params['id'] as String)
+            ? const CommandResult.ok()
+            : const CommandResult.fail('The player did not play the item');
+      case 'setPlayerVolume':
+        if (media.nowPlaying.value == null || !media.volumeAvailable) {
+          return const CommandResult.fail('The player takes no volume');
+        }
+        final percent = num.parse((params['percent'] as String).trim());
+        await media.setVolume(percent.round());
+        return const CommandResult.ok();
+      case 'setPlayerMuted':
+        if (media.nowPlaying.value == null) {
+          return const CommandResult.fail('Nothing is playing');
+        }
+        await media.setMuted(params['muted'] == true);
+        return const CommandResult.ok();
+    }
+    return _unavailable;
+  }
+
+  String? _nowPlayingSent;
+  int? _positionSent;
+  DateTime _positionSentAt = DateTime(0);
+  bool _playingSent = false;
+
+  /// What plays changed. A position report that only moves on with the
+  /// time sends nothing: a seek or a skip does.
+  void _onNowPlaying() {
+    final at = DateTime.now();
+    final state = nowPlayingState(at);
+    final position = state['positionMs'] as int?;
+    final sig = jsonEncode({...state, 'positionMs': null});
+    final expected = _positionSent == null
+        ? null
+        : _positionSent! +
+              (_playingSent
+                  ? at.difference(_positionSentAt).inMilliseconds
+                  : 0);
+    final jumped =
+        (position == null) != (expected == null) ||
+        (position != null &&
+            expected != null &&
+            (position - expected).abs() > 2000);
+    if (sig == _nowPlayingSent && !jumped) return;
+    _nowPlayingSent = sig;
+    _positionSent = position;
+    _positionSentAt = at;
+    _playingSent = state['playing'] == true;
+    for (final session in _sessions.values) {
+      if (!session.canRead || !session.subscriptions.contains('player.state')) {
+        continue;
+      }
+      session.pending['player.state'] = {
+        ...state,
+        'time': at.toUtc().toIso8601String(),
+      };
+      _schedule(session);
+    }
+  }
+
+  /// Where plugin [id]'s cards are on this kiosk: how many are on its
+  /// native dashboards and how many are on screen, in all and for each
+  /// of its card keys.
+  static Map<String, Object?> cardState(String id) {
+    final prefix = 'plugin:$id/';
+    final now = pluginCardPresence.state.value;
+    final keys = <String>{
+      for (final type in dashboardPluginCards.all.map((c) => c.type))
+        if (type.startsWith(prefix)) type.substring(prefix.length),
+      for (final type in now.keys)
+        if (type.startsWith(prefix)) type.substring(prefix.length),
+    };
+    var placed = 0, shown = 0;
+    final cards = <String, Object?>{};
+    for (final key in keys.toList()..sort()) {
+      final c = now['$prefix$key'];
+      placed += c?.placed ?? 0;
+      shown += c?.shown ?? 0;
+      cards[key] = {'placed': c?.placed ?? 0, 'shown': c?.shown ?? 0};
+    }
+    return {'placed': placed, 'shown': shown, 'cards': cards};
+  }
+
+  /// What plugin [id]'s cards on this kiosk's native dashboards are set
+  /// to: for each of its card keys, the settings of every such card a
+  /// dashboard holds, as the card's template reads them. A card set to
+  /// nothing is an empty map, so a key lists as many as `placed` counts.
+  static Map<String, Object?> cardSettings(String id) {
+    final prefix = 'plugin:$id/';
+    final kept = pluginCardPresence.cards.value;
+    return {
+      'cards': {
+        for (final card in dashboardPluginCards.all)
+          if (card.type.startsWith(prefix))
+            card.type.substring(prefix.length): [
+              for (final config in kept[card.type] ?? const [])
+                card.ownSettings(config),
+            ],
+      },
+    };
+  }
+
+  final _cardsSent = <String, String>{};
+  final _cardSettingsSent = <String, String>{};
+
+  /// A plugin's card was added to a dashboard, removed from one or set to
+  /// something else, or a plugin's cards were read. The event names no
+  /// settings: a plugin reads them again with getCardSettings.
+  void _onCardSettings() {
+    for (final session in _sessions.values) {
+      if (!session.canRead ||
+          !session.subscriptions.contains('cards.settings')) {
+        continue;
+      }
+      final sig = jsonEncode(cardSettings(session.id));
+      if (_cardSettingsSent[session.token] == sig) continue;
+      _cardSettingsSent[session.token] = sig;
+      session.pending['cards.settings'] = {
+        'time': DateTime.now().toUtc().toIso8601String(),
+      };
+      _schedule(session);
+    }
+  }
+
+  /// A plugin's cards came onto a dashboard or the screen, or left it.
+  void _onCards() {
+    for (final session in _sessions.values) {
+      if (!session.canRead ||
+          !session.subscriptions.contains('dashboard.cards')) {
+        continue;
+      }
+      final state = cardState(session.id);
+      final sig = jsonEncode(state);
+      if (_cardsSent[session.token] == sig) continue;
+      _cardsSent[session.token] = sig;
+      session.pending['dashboard.cards'] = {
+        ...state,
+        'time': DateTime.now().toUtc().toIso8601String(),
+      };
+      _schedule(session);
+    }
+  }
+
+  /// What plugins see of the currently active user profile and role.
+  static Map<String, Object?> activeUserState(Map raw) {
+    final roleRaw = raw['role'];
+    final roleMap = roleRaw is Map ? roleRaw : const <Object?, Object?>{};
+    final permsRaw = roleMap['permissions'];
+    final permsMap = permsRaw is Map ? permsRaw : const <Object?, Object?>{};
+    return {
+      'id': '${raw['id'] ?? 'guest'}',
+      'name': '${raw['name'] ?? 'Guest'}',
+      'isGuest': raw['isGuest'] == true,
+      'color': '${raw['color'] ?? '107,114,128'}',
+      'personEntity': '${raw['personEntity'] ?? ''}',
+      'role': {
+        'id': '${roleMap['id'] ?? 'guest'}',
+        'name': '${roleMap['name'] ?? 'Guest'}',
+        'permissions': {
+          for (final e in permsMap.entries)
+            if (e.key is String && e.value is bool) '${e.key}': e.value,
+        },
+      },
+    };
+  }
+
+  /// What getCalendars gives, or null without the calendars.
+  Map<String, Object?>? _calendars() {
+    final feed = calendar;
+    if (feed == null) return null;
+    final list = feed.filter == null
+        ? feed.calendars.value
+        : [
+            for (final c in feed.calendars.value)
+              if (feed.filter!(c)) c,
+          ];
+    return {
+      'calendars': pluginCalendars(list, feed.hidden.value),
+    };
+  }
+
+  String? _calendarsSent;
+
+  /// A calendar was added, changed, turned off or hidden with its chip.
+  /// The calendars carry a list, so they go around the scalar check.
+  void _onCalendars() {
+    final state = _calendars();
+    if (state == null) return;
+    final sig = jsonEncode(state);
+    if (sig == _calendarsSent) return;
+    _calendarsSent = sig;
+    if (utf8.encode(sig).length > 30000) return;
+    for (final session in _sessions.values) {
+      if (!session.canRead ||
+          !session.subscriptions.contains('calendars.state')) {
+        continue;
+      }
+      session.pending['calendars.state'] = {
+        ...state,
+        'time': DateTime.now().toUtc().toIso8601String(),
+      };
+      _schedule(session);
+    }
+  }
+
+  /// What getTodoLists gives, or null without the lists.
+  Map<String, Object?>? _todoLists(List<TodoList>? lists) {
+    if (lists == null) return null;
+    final filter = todo?.filter;
+    final filtered = filter == null
+        ? lists
+        : [
+            for (final l in lists)
+              if (filter(l)) l,
+          ];
+    return {'lists': pluginTodoLists(filtered)};
+  }
+
+  String? _todoSent;
+
+  /// A to-do list was added, renamed, recolored, turned off or hidden on
+  /// this kiosk, or its count of open items changed.
+  void _onTodo() {
+    final state = _todoLists(todo?.lists.value);
+    if (state == null) return;
+    final sig = jsonEncode(state);
+    if (sig == _todoSent) return;
+    _todoSent = sig;
+    if (utf8.encode(sig).length > 30000) return;
+    for (final session in _sessions.values) {
+      if (!session.canRead || !session.subscriptions.contains('todo.state')) {
+        continue;
+      }
+      session.pending['todo.state'] = {
+        ...state,
+        'time': DateTime.now().toUtc().toIso8601String(),
+      };
+      _schedule(session);
+    }
+  }
+
+  String? _queueSent;
+
+  /// The queue changed while a plugin holds it.
+  void _onQueue() {
+    final media = player;
+    if (media == null) return;
+    final rows = media.queue.value;
+    final sig = jsonEncode([
+      media.queueUpNext.value,
+      for (final r in rows)
+        if (r['played'] != true) [r['id'], r['current']],
+    ]);
+    if (sig == _queueSent) return;
+    _queueSent = sig;
+    for (final session in _sessions.values) {
+      if (!session.canRead || !session.subscriptions.contains('player.queue')) {
+        continue;
+      }
+      session.pending['player.queue'] = {
+        'upNext': media.queueUpNext.value,
+        'time': DateTime.now().toUtc().toIso8601String(),
+      };
+      _schedule(session);
+    }
   }
 
   void _onScreensaverAppearance() {
@@ -1442,6 +2430,51 @@ class PluginHostApi {
       _onVoiceSkin();
       return;
     }
+    if (event is VisionMatchChanged || event is VoiceMatchChanged) {
+      final vision = event is VisionMatchChanged;
+      final state = event is VisionMatchChanged
+          ? visionMatch(event.state)
+          : voiceMatch((event as VoiceMatchChanged).state);
+      if (state == null) return;
+      final name = vision ? 'vision.match' : 'voice.match';
+      for (final session in _sessions.values) {
+        if (!(vision ? session.canVisionMatch : session.canVoiceMatch) ||
+            !session.subscriptions.contains(name)) {
+          continue;
+        }
+        session.pending[name] = {
+          ...state,
+          'time': DateTime.now().toUtc().toIso8601String(),
+        };
+        _schedule(session);
+      }
+      return;
+    }
+    // Each arrival and leave counts, so none is merged into the next.
+    if (event is FaceArrivalReported) {
+      final person = who(event.who);
+      if (person == null) return;
+      for (final session in _sessions.values) {
+        if (!session.canVisionMatch ||
+            !session.subscriptions.contains('vision.arrival')) {
+          continue;
+        }
+        if (session.ordered.length >= _HostSession.maxOrdered) {
+          session.orderedDropped['vision.arrival'] =
+              (session.orderedDropped['vision.arrival'] ?? 0) + 1;
+        } else {
+          session.ordered.add(
+            MapEntry('vision.arrival', {
+              'event': event.type,
+              'who': person,
+              'time': DateTime.now().toUtc().toIso8601String(),
+            }),
+          );
+        }
+        _schedule(session);
+      }
+      return;
+    }
     if (event is PluginHaStateChanged) {
       final name = 'ha.entity.${event.entityId}';
       for (final session in _sessions.values) {
@@ -1452,6 +2485,32 @@ class PluginHostApi {
         if (utf8.encode(jsonEncode(event.data)).length > 30000) continue;
         session.pending[name] = {
           ...event.data,
+          'time': DateTime.now().toUtc().toIso8601String(),
+        };
+        _schedule(session);
+      }
+      return;
+    }
+    if (event is ActiveUserChanged || event is UsersDirectoryChanged) {
+      _onCalendars();
+      _onTodo();
+      unawaited(_pushActiveUser());
+      return;
+    }
+    // The timers carry a list, so they go around the scalar check below.
+    if (event is TimersStateChanged) {
+      final state = timersState(event.status);
+      final signature = _timersSignature(state);
+      if (signature == _timersSent) return;
+      _timersSent = signature;
+      if (utf8.encode(jsonEncode(state)).length > 30000) return;
+      for (final session in _sessions.values) {
+        if (!session.canRead ||
+            !session.subscriptions.contains('timers.state')) {
+          continue;
+        }
+        session.pending['timers.state'] = {
+          ...state,
           'time': DateTime.now().toUtc().toIso8601String(),
         };
         _schedule(session);
@@ -1471,10 +2530,37 @@ class PluginHostApi {
       if (value == _intercomSent) return;
       _intercomSent = value;
     }
+    // The alarms' status also changes with every edit to the list.
+    if (projected.$1 == 'alarm.state') {
+      final value = jsonEncode(projected.$2);
+      if (value == _alarmSent) return;
+      _alarmSent = value;
+    }
     for (final session in _sessions.values) {
       if (!session.subscriptions.contains(projected.$1)) continue;
       session.pending[projected.$1] = {
         ...projected.$2,
+        'time': DateTime.now().toUtc().toIso8601String(),
+      };
+      _schedule(session);
+    }
+  }
+
+  Future<void> _pushActiveUser() async {
+    if (_disposed) return;
+    final result = await commands.execute('getActiveUser', const {});
+    if (_disposed || !result.ok || result.data is! Map) return;
+    final state = activeUserState(result.data as Map);
+    final sig = jsonEncode(state);
+    if (sig == _userSent) return;
+    _userSent = sig;
+    if (utf8.encode(sig).length > 30000) return;
+    for (final session in _sessions.values) {
+      if (!session.canRead || !session.subscriptions.contains('user.state')) {
+        continue;
+      }
+      session.pending['user.state'] = {
+        ...state,
         'time': DateTime.now().toUtc().toIso8601String(),
       };
       _schedule(session);
@@ -1553,6 +2639,19 @@ class PluginHostApi {
     voice?.level.removeListener(_onVoiceLevel);
     screensaver?.view.removeListener(_onScreensaverAppearance);
     screensaver?.night.removeListener(_onScreensaverAppearance);
+    player?.nowPlaying.removeListener(_onNowPlaying);
+    player?.queue.removeListener(_onQueue);
+    player?.queueUpNext.removeListener(_onQueue);
+    pluginCardPresence.state.removeListener(_onCards);
+    pluginCardPresence.cards.removeListener(_onCardSettings);
+    dashboardPluginCards.removeListener(_onCardSettings);
+    calendar?.calendars.removeListener(_onCalendars);
+    calendar?.hidden.removeListener(_onCalendars);
+    todo?.lists.removeListener(_onTodo);
+    for (final session in _sessions.values) {
+      player?.releaseQueue(session);
+      todo?.unfollow(session);
+    }
     await _events.cancel();
   }
 
@@ -1573,6 +2672,8 @@ class _HostSession {
     this.canHa = false,
     this.canMa = false,
     this.canVoiceText = false,
+    this.canVisionMatch = false,
+    this.canVoiceMatch = false,
     this.canScreensaverMode = false,
     this.canScreensaver = false,
   });
@@ -1587,6 +2688,12 @@ class _HostSession {
   final bool canHa;
   final bool canMa;
   final bool canVoiceText;
+
+  /// vision.match: who Vision Match sees at the kiosk.
+  final bool canVisionMatch;
+
+  /// voice.match: who Voice Match placed in the voice turn.
+  final bool canVoiceMatch;
   final bool canScreensaverMode;
 
   /// The plugin publishes screensavers, so it may tint the widgets over

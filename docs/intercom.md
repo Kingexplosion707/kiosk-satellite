@@ -1,14 +1,44 @@
 # Intercom
 
-Kiosks on the same network can talk to each other. Pick a kiosk from the kiosk menu and it rings there, or announce to every kiosk at once. Each kiosk decides how it answers: ring, answer on its own after a chime, or not at all. Voice travels straight between the two kiosks through a dedicated intercom listener. Older kiosks use their remote admin port. No server and no Home Assistant sit in the path, and Home Assistant sees the state through ESPHome.
+Kiosks on the same network can talk to each other. Pick a kiosk from [Quick Controls](drawer-menu.md) or [Compass navigation](navigation.md) to ring it or announce to every kiosk at once. Each kiosk decides how it answers: ring, answer on its own after a chime or not at all. Voice travels straight between the two kiosks through a dedicated intercom listener. Older kiosks use their remote admin port. No server and no Home Assistant sit in the path. Home Assistant sees the state through ESPHome.
 
-Configure it under **Settings, Intercom** on the kiosk, or the **Intercom** tab in the remote admin. Every kiosk on the intercom needs **Remote management** and **Find other kiosks** on (under Settings, Device, Remote Administration). Kiosks find and reach each other through the remote admin, the same way [Fleet Management](fleet.md) does.
+Configure it under **Settings, Intercom** on the kiosk, or the **Intercom** tab in the remote admin.
+
+## Requirements
+
+The intercom does not need [Fleet Management](fleet.md). Kiosks that are not in a fleet can call each other. Every kiosk on the intercom needs these three settings under Settings, Device, Remote Administration:
+
+| Setting | Needed |
+| --- | --- |
+| **Remote management** | On. Calls and status checks between kiosks go through the remote admin. |
+| **Admin password** | Set. The remote admin does not serve without one. Each kiosk can have its own password. |
+| **Find other kiosks** | On, which is the default. If it is off the kiosk is not announced on the network, its **Kiosks** list stays empty and the Intercom entry leaves Quick Controls. |
+
+If one of them is missing, the Intercom page shows **The intercom needs the remote admin** at the top.
+
+## How kiosks find each other
+
+The **Kiosks** list has two sources:
+
+| Source | How it works |
+| --- | --- |
+| Network discovery | Each kiosk announces itself over mDNS and listens for the others. Multicast has to pass between the kiosks, so they need to be on the same network segment or behind an mDNS reflector. See [Kiosk switcher](remote-api.md#kiosk-switcher) for the details. |
+| Saved fleet members | Kiosks in the same fleet keep each other's addresses. They stay listed and are probed even when their mDNS announcements do not get through. |
+
+If the three settings are on and some kiosks are still missing from the list, mDNS is not reaching them. Check that every access point and switch passes multicast between the kiosks. If the network cannot be fixed, put the kiosks in a fleet so they are listed by their saved addresses:
+
+1. On one kiosk open **Settings, Fleet Management** and select **Lead this fleet**.
+2. Tap **Add a kiosk**. If the other kiosk is not discovered, choose **Add by IP** and enter its IP address and remote admin port.
+3. Pick the **Updates only** profile so every kiosk keeps its own settings. Send the invitation and accept it on the other kiosk.
+4. Paste the same intercom key on every kiosk. The Updates only profile does not sync it.
+
+The kiosks still have to reach each other's remote admin port. A fleet does not relay calls.
 
 ## Setup
 
 1. Turn on **Enable intercom**. The kiosk makes an **Intercom key** the first time.
 2. Give every other kiosk the same key. In a fleet the leader syncs it as a credential and nothing needs typing. Outside a fleet, copy the key from the box and paste it on the other kiosk through **Change key**.
-3. The **Kiosks** list includes discovered kiosks and saved fleet members with a status word. A kiosk reads **Ready** once its admin endpoint answers with intercom on, the same key and matching encryption settings. Saved fleet members remain listed and are probed even when their mDNS advertisements are missing.
+3. The **Kiosks** list includes discovered kiosks and saved fleet members with a status word. A kiosk reads **Ready** once its admin endpoint answers with intercom on, the same key and matching encryption settings. If a kiosk is missing from the list, see [How kiosks find each other](#how-kiosks-find-each-other).
 
 | Status | Meaning |
 | --- | --- |
@@ -24,11 +54,11 @@ Configure it under **Settings, Intercom** on the kiosk, or the **Intercom** tab 
 
 ## Placing a call
 
-The **Intercom** entry in the kiosk menu opens the **Call a kiosk** screen, full screen like the app launcher: **Announce to all** at the top, then every kiosk as a row with its name and status. Press the call button on a Ready kiosk to call it. Kiosks with the intercom off, on Do not disturb, on another key or offline stay on the list dimmed with the reason and have no buttons. The X, back or HOME closes the screen, and so does the screensaver.
+The **Intercom** entry in [Quick Controls](drawer-menu.md) opens the **Call a kiosk** screen, full screen like the app launcher: **Announce to all** at the top, then every kiosk as a row with its name and status. Press the call button on a Ready kiosk to call it. Kiosks with the intercom off, on Do not disturb, on another key or offline stay on the list dimmed with the reason and have no buttons. The X, back, HOME or the screensaver closes the screen.
 
 The call takes the whole screen: the kiosk's name, Calling and Cancel. Nothing plays until the other side answers. Busy, Do not disturb, no answer and a different key end the call with one line on the screen.
 
-The **Open Call a kiosk** [gesture action](gestures.md) opens the same screen, and **Call a kiosk** rings one kiosk picked when the gesture was set up. Unchecking Intercom under [Device > User Interface > Drawer menu items](drawer-menu.md) takes the entry out of the menu altogether. The restricted menu has its own Intercom switch under **Kiosk Mode, Allowed Actions**, so a wall panel can keep the entry off while a gesture still opens the screen.
+The **Open Call a kiosk** [gesture action](gestures.md) opens the same screen and **Call a kiosk** rings one kiosk picked when the gesture was set up. Unchecking Intercom under [Quick Controls items](drawer-menu.md) takes the entry out of Quick Controls while keeping gestures available. Each role's **Intercom** permission under [Users & Roles](users.md) controls whether non-admin users and locked **Guest** kiosks can use the intercom.
 
 ## A call coming in
 
@@ -59,6 +89,13 @@ During a call the kiosk holds the screensaver, the dashboard rotation and the re
 
 **Hang up button while ringing** shows once a button is picked and sets what the button does while a call rings here: **Accept** answers the call, **Decline** declines it and **Ignore**, the default, leaves the button its usual job until the call is live. With Accept, a single button handles the whole call: press to answer, press again to hang up. A button only works when Android sees it: `adb shell getevent -l` lists the keys a device reports, and a key the device's key layout leaves unmapped never reaches the app.
 
+**Hang up call by saying** ends a call with a word: **Stop word**, **Wake word** or **Stop word or wake word**. It is **Disabled** by default. Saying the picked word ends a call being placed, a live call and either end of an announcement. During a call the wake word only ends the call and starts no voice command. A ringing call and a spoken announcement from Home Assistant are left alone.
+
+> [!WARNING]
+> The stop word and the wake word will most likely trigger during a regular conversation and end the call. Two people talk near an open microphone for the whole call, and the other side's voice plays on the speaker beside it. Only enable this if you truly need to hang up by voice. A [clap or a hand gesture](gestures.md) and a hardware button end a call without false triggers.
+
+Both words need wake word detection running on the kiosk, and the stop word also needs **Stop word interruption** on under **Settings > Voice Satellite > Wake Word**. **Stop word** is the lighter pick for an Echo Show 5 or an Echo Dot: only the stop word model runs during the call, while **Wake word** keeps the wake word models running. With a timer or an alarm ringing, the stop word dismisses it and the call stays. If the alarm's **Stop word action** is **Ignore**, the stop word ends the call and the alarm keeps ringing. Each room decides for itself, so Fleet Management leaves the setting out of a new profile.
+
 Voice is raw 16 kHz audio over one WebSocket per call, about 256 kbit/s each way on the local network, and reaches the other kiosk in roughly a quarter of a second.
 
 ## Call buttons
@@ -83,7 +120,7 @@ On a device with a front and a back camera, **Switch camera** appears under the 
 
 The other kiosk's picture fills the screen on a black background. The controls, the kiosk's name and the call's length show when the call connects, then hide after 3 seconds. Tap the screen or press a button to see them again. A tap on a hidden button only brings the controls back. With **Push to talk**, tap the screen to show **Hold to talk**, which stays up for as long as you hold it. They stay on screen while a call rings. If the other kiosk turns its camera off, the call goes back to the voice screen. If the picture stops arriving, the last frame dims and the screen says the video is reconnecting. The voice carries on.
 
-**Video quality** sets what this kiosk sends: Low is 640 x 480 at 15 frames a second, Medium is 640 x 480 at 24 and High is 1280 x 720 at 30. Higher quality uses more CPU. Motion detection and the other camera features keep running during a call.
+**Video quality** sets what this kiosk sends: Low is 640 x 480 at 15 frames a second, Medium is 640 x 480 at 24 and High is 1280 x 720 at 30. If the camera supplies a larger picture than that, it is scaled down to fit inside it, so a 16:9 picture goes out at 640 x 360 on Low and Medium. Higher quality uses more CPU. Motion detection and the other camera features keep running during a call.
 
 RTSP and ONVIF streaming stop while this kiosk's camera is sending in a call, and start again when it stops. Connected viewers are dropped and have to reconnect, which most clients do on their own. The **RTSP Streaming** setting stays on throughout. A kiosk that only receives video, or is on a voice call, keeps streaming.
 
@@ -115,7 +152,7 @@ The [ESPHome](esphome.md) device carries an **Intercom enabled** switch, and wit
 | **Intercom answer mode** | select | Ring, Answer automatically, Do not disturb. |
 | **Intercom volume** | number | 0 to 100%, the same slider as **Intercom volume** under Screen & Audio. A change during a call takes effect right away. |
 
-ESPHome actions put a call through from an automation or a dashboard button. `esphome.<node name>_intercom_call` rings another kiosk from this one, named by its `kiosk` argument, the kiosk's name as the Kiosks card lists it, any case, or its IP address. The call then runs the way one placed from the kiosk menu does: this kiosk's Talk mode, the other kiosk's Answer mode, and the Intercom sensor follows it. The action answers with the `id` and `kiosk` it rang through `response_variable`, and reports an error when the intercom is off here, no kiosk goes by that name, this kiosk is already in a call or the other kiosk refused with its reason (off, on another key, Do not disturb or busy). `esphome.<node name>_intercom_hangup` ends the call, cancels one still ringing or closes an announcement, and reports an error when there is none. `esphome.<node name>_intercom_answer` and `esphome.<node name>_intercom_decline` answer or decline the call ringing on this kiosk, the same as its on-screen buttons, so a kiosk without a screen can be picked up from Home Assistant. Both report an error when nothing is ringing.
+ESPHome actions put a call through from an automation or a dashboard button. `esphome.<node name>_intercom_call` rings another kiosk from this one, named by its `kiosk` argument, the kiosk's name as the Kiosks card lists it, any case or its IP address. The call then runs the way one placed from Quick Controls does: this kiosk's Talk mode, the other kiosk's Answer mode and the Intercom sensor follows it. The action answers with the `id` and `kiosk` it rang through `response_variable` and reports an error when the intercom is off here, no kiosk goes by that name, this kiosk is already in a call or the other kiosk refused with its reason (off, on another key, Do not disturb or busy). `esphome.<node name>_intercom_hangup` ends the call, cancels one still ringing or closes an announcement and reports an error when there is none. `esphome.<node name>_intercom_answer` and `esphome.<node name>_intercom_decline` answer or decline the call ringing on this kiosk, the same as its on-screen buttons, so a kiosk without a screen can be picked up from Home Assistant. Both report an error when nothing is ringing.
 
 ```yaml
 - action: esphome.kitchen_tablet_intercom_call
@@ -133,7 +170,8 @@ Ask the kiosk you are talking to for a call, like "call the kitchen" or "call th
 
 The built-in **Home Assistant** conversation agent does not work for this, since it cannot fill in the script's fields. An LLM agent with **Prefer handling commands locally** turned on works fine.
 
-> **Info:** The long-lived token under **Settings, Home Assistant** must belong to a Home Assistant administrator. This applies to every request the script handles, including questions such as "Which kiosks can I call?". Calls started on the kiosk work with any user's token. The kiosk listens for the script over its own Home Assistant connection. Home Assistant only lets administrators fire and follow the events the script runs on.
+> [!NOTE]
+> The long-lived token under **Settings, Home Assistant** must belong to a Home Assistant administrator. This applies to every request the script handles, including questions such as "Which kiosks can I call?". Calls started on the kiosk work with any user's token. The kiosk listens for the script over its own Home Assistant connection. Home Assistant only lets administrators fire and follow the events the script runs on.
 
 1. Import the blueprint:
 
@@ -144,7 +182,7 @@ The built-in **Home Assistant** conversation agent does not work for this, since
 
 Name the kiosk the way you think of it: its name, the name its device has in Home Assistant or the area Home Assistant puts it in. "Call the master bedroom" finds the kiosk in the Master Bedroom area. The kiosk checks the other kiosk first, and the agent tells you when it is on Do not disturb, has its intercom off or cannot be reached. When the name fits several kiosks, like two kiosks in one room, the agent asks which one, and "which kiosks can I call?" lists them with their areas. The call rings once the agent has finished its answer, so the reply is never cut off. A [realtime conversation](voice-satellite.md#realtime-conversations) ends right after its answer instead of waiting out its closing silence.
 
-Wake word detection pauses for the whole call, so the kiosk cannot hear "hang up". To end a call without touching the screen, map claps or Show fingers to the **End the intercom call** [gesture action](gestures.md), or pick a hardware button under **Hang up call when pressing this button**. The **Accept intercom call** and **Decline intercom call** gesture actions answer a ringing call the same way.
+Wake word detection pauses for the whole call, so the kiosk cannot hear "hang up". To end a call without touching the screen, map claps or Show fingers to the **End the intercom call** [gesture action](gestures.md), or pick a hardware button under **Hang up call when pressing this button**. **Hang up call by saying** ends a call with the stop word or the wake word. Read the warning under [In a call](#in-a-call) before turning it on. The **Accept intercom call** and **Decline intercom call** gesture actions answer a ringing call the same way.
 
 The call goes out from the kiosk you are talking to. A request typed into Home Assistant's own chat reaches no kiosk until it names the one that should call, as in "call the kitchen from the bedroom kiosk", which matches the kiosk's device name or ESPHome name.
 
@@ -161,7 +199,7 @@ response_variable: result
 
 ## Fleet Management
 
-The Intercom category syncs like the others. The key travels only as a credential, on by default in new profiles, so a fleet shares one key without anyone typing it. The intercom volume stays out of new profiles like the other volumes. So does the answer mode, so Do not disturb on one kiosk never mutes the rest of the fleet. Add **Answer mode** back to a profile to share it.
+The Intercom category syncs like the others. The key travels only as a credential, on by default in new profiles, so a fleet shares one key without anyone typing it. The intercom volume stays out of new profiles like the other volumes. So does the answer mode, so Do not disturb on one kiosk never mutes the rest of the fleet. Add **Answer mode** back to a profile to share it. **Hang up call by saying** stays out of new profiles too, since it belongs on the kiosks that need it.
 
 ## Remote API
 
@@ -169,9 +207,9 @@ The intercom's routes sit in front of the admin login. Every one of them except 
 
 | Endpoint | Method | Description |
 | --- | --- | --- |
-| `/api/intercom/identity` | GET | `{id, name, version, enabled, key, dnd, video, endpoint: {port, tls}}`. `key` is the first eight hex digits of the key's SHA-256, what the status words compare. Public, one probe a second per client. |
-| `/api/intercom/call` | POST | `{call, kind: call or broadcast, from: {id, name, address, port, version, tls}, video: {camera}, actions}` answers `{status, video}`: `ringing`, `auto`, `listening`, `busy`, `dnd`, `off`, 409 with `status: tls` for incompatible encryption or 403 for another key. Plaintext requests are refused with 426 when encryption is required. |
-| `/api/intercom/call/<id>` | POST | `{action}`: `answer`, `decline`, `missed` from the callee, `cancel` and `hangup` from the caller. A tap on one of the caller's buttons sends `{action: custom, id}` from the callee. |
+| `/api/intercom/identity` | GET | `{id, name, version, enabled, key, dnd, video, resume, endpoint: {port, tls}}`. `key` is the first eight hex digits of the key's SHA-256, what the status words compare. `resume` is true on a kiosk that takes the `resume` signal. Public, one probe a second per client. |
+| `/api/intercom/call` | POST | `{call, kind: call or broadcast, from: {id, name, address, port, version, tls, reconnects}, video: {camera}, actions}` answers `{status, video, reconnects}`: `ringing`, `auto`, `listening`, `busy`, `dnd`, `off`, 409 with `status: tls` for incompatible encryption or 403 for another key. Plaintext requests are refused with 426 when encryption is required. |
+| `/api/intercom/call/<id>` | POST | `{action}`: `answer`, `decline`, `missed` from the callee, `cancel` and `hangup` from the caller. A tap on one of the caller's buttons sends `{action: custom, id}` from the callee. A side whose network changed sends `{action: resume, from: {port, tls}}`, see [Resuming a call](#resuming-a-call). |
 | `/api/intercom/audio/<id>` | WebSocket | `?token=` as above. Binary frames are 80 ms of PCM16 mono 16 kHz from the sender's microphone. Text frames: `{"type": "talk", "on": true}` and `{"type": "end"}`. |
 | `/api/intercom/video/<id>` | WebSocket | `?token=` as above. Opened by the caller as soon as the call rings, when both kiosks take video. Binary frames carry one H.264 frame in Annex B form after a 9 byte header: flags (bit 0 marks a key frame, which carries its SPS and PPS), width and height as 16 bit values and the capture time in milliseconds as a 32 bit value, all big endian. Text frames: `{"type": "camera", "on": true}`, `{"type": "ack", "n": 12}` for each frame received and `{"type": "key"}` to ask for a key frame. A sender with six frames unacknowledged drops frames until the next key frame. |
 
@@ -187,8 +225,34 @@ A kiosk sends its [Call buttons](#call-buttons) this way. A caller that bridges 
 
 Both pages use the commands `intercomStatus`, `intercomKiosks`, `intercomCall {id}` or `{kiosk}` (a name or address), `intercomBroadcast`, `intercomHangup`, `intercomTalk {on}`, `intercomMute {on}`, `intercomSwitchCamera`, `intercomOpen`, `intercomSetDnd {on}`, `intercomSetKey {key}` or `{regenerate: true}`, `intercomAction {id}` and `intercomDismiss`. `intercomAnswer`, `intercomDecline`, `intercomVideoCall {id}` and `intercomCamera {on}` are refused over the remote API: only the kiosk screen answers or turns the camera on. The WebSocket feed carries an `intercom` event with the whole status on every change.
 
+### Resuming a call
+
+A caller that is not a kiosk, such as a phone app that leaves the Wi-Fi and comes back through a relay, can keep its call through the change of network. A kiosk that reports `resume: true` in its identity supports this. Calls between two kiosks never use it, and announcements cannot be resumed.
+
+**Say so when the call starts.** Send `"reconnects": true` in `from` on `/api/intercom/call`, or in the answer to a call the kiosk places. The kiosk then pings the call's sockets every 5 seconds and closes one whose ping stays unanswered for 5 seconds, so a link that died without a word is noticed within 10 seconds. If the audio socket closes without an `end` frame, the kiosk holds the call for 30 seconds. The microphone, the call timer and the time limit keep running, the call screen shows **Reconnecting…** and the call's `reconnecting` is true in `intercomStatus`. Without `reconnects` a lost socket ends the call at once.
+
+**Send `resume` from the new network.** `POST /api/intercom/call/<id>` with a bearer token like the other signals, signed with the id the call started with in its `from` claim:
+
+```json
+{"action": "resume", "from": {"port": 2331, "tls": false}}
+```
+
+| Answer | Meaning |
+| --- | --- |
+| 200 `{"status": "resumed", "state": "in_call"}` | The call moved. `state` is `calling`, `ringing` or `in_call`. |
+| 404 `{"status": "gone"}` | The call is over on the kiosk. End it on the other side too. |
+| 409 `{"status": "tls"}` | `from.tls` differs from the call's. A call keeps its encryption. |
+| 403 | The token is not from the other side of this call, or the call is an announcement. |
+
+From then on the kiosk sends its signals to the address the request came from and the port in `from.port`. On a call the kiosk placed, it opens the audio socket there when the call is answered and retries the video socket there.
+
+**Open the sockets again.** Open a new audio socket for the same call id, and a new video socket if the call had one, each with a fresh token. A new socket replaces the old one, whether the kiosk has noticed the old one is dead or not. If no audio socket arrives within 30 seconds the call ends with **The connection was lost**.
+
+Open the audio socket again after any close without an `end` frame, not only after a network change. A ping answered late closes the socket too.
+
 ## Notes
 
+- If the other side is an app that said it reconnects, a call that loses its connection shows **Reconnecting…** for up to 30 seconds while the app comes back, then ends with **The connection was lost**.
 - One call at a time per kiosk. A second caller gets Busy. A broadcast reaching a kiosk in a call skips that kiosk.
 - Without the microphone permission a kiosk still takes calls and hears the other side. The screen says it is listening only.
 - A dashboard that holds the microphone itself, such as Voice Satellite streaming to Home Assistant for its wake word, is asked to let go for the call and gets it back when the call ends. Voice Satellite 2026.9.7 and later do that. An older one keeps it and the call is listen only, which the screen says. A page that takes the microphone during a call ends the call.
@@ -199,3 +263,9 @@ Both pages use the commands `intercomStatus`, `intercomKiosks`, `intercomCall {i
 Turn on **Encrypt communications** under **Settings > Intercom > TLS** on each participating kiosk. This uses a separate HTTPS and WSS listener without changing Remote Administration. Kiosks discover its port automatically. Changing this setting ends active calls. See [TLS encryption](tls.md) for connection behavior, network requirements and certificate management.
 
 Kiosks with different intercom encryption settings show **Encryption mismatch** and cannot call each other. Enable **Encrypt communications** on all participating kiosks for encrypted calls. **Announce to all** skips kiosks with incompatible encryption settings. The app never sends intercom credentials or audio over plaintext when encryption is enabled. Home Assistant announcements that play only on this kiosk keep their existing behavior.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| The agent says it cannot call another kiosk or has no intercom tool | The agent only gets scripts that are exposed to Assist, and importing the blueprint does not create one. Check that a script made from the blueprint exists under **Settings, Automations & scenes, Scripts** in Home Assistant and that it is exposed under **Settings, Voice assistants, Expose**. |

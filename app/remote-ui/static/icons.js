@@ -16,6 +16,9 @@ export const SUBPAGE_ICONS = {
   'Plugins': svg('<path d="M20 11h-1V7a2 2 0 0 0-2-2h-4V4a3 3 0 0 0-6 0v1H3a2 2 0 0 0-2 2v3.8h1.5a3.25 3.25 0 0 1 0 6.5H1V21a2 2 0 0 0 2 2h3.8v-1.5a3.25 3.25 0 0 1 6.5 0V23H17a2 2 0 0 0 2-2v-4h1a3 3 0 0 0 0-6z"/>', 'fill="currentColor"'),
   // Home Assistant.
   'Localization Credits': svg('<path d="M3 5h12M9 3v2M5 5c0 6 6 10 6 10M13 5c0 5-4 9-9 11M13 21l4-10 4 10M14.5 17h5"/>'),
+  // Native Dashboards: the skin, sizes, haptics and tap sounds.
+  'Native Dashboards/User Interface': svg('<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/>'
+    + '<circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'),
   'User Interface': svg('<rect x="3" y="3" width="7" height="9" rx="1.5"/>'
     + '<rect x="14" y="3" width="7" height="5" rx="1.5"/>'
     + '<rect x="14" y="12" width="7" height="9" rx="1.5"/>'
@@ -52,8 +55,9 @@ export const SUBPAGE_ICONS = {
     + ' 2.6 0 4.6-1.6 4.6-3.7 0-1.8-1.1-3.3-2.5-3.3z"/>'),
   'Assistant': svg('<path d="M4 5h11v8H8l-4 3z"/><path d="M9 16v1h7l4 3V9h-5"/>'),
   'Realtime': svg('<path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/>'),
-  'Ground Control Voice Match': svg('<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M18 5a5 5 0 0 1 0 7M21 3a9 9 0 0 1 0 11"/>'),
+  'Voice Match': svg('<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M18 5a5 5 0 0 1 0 7M21 3a9 9 0 0 1 0 11"/>'),
   'Conversation': svg('<path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/>'),
+  'Companion screens': svg('<rect x="2" y="4" width="14" height="10" rx="2"/><path d="M6 18h6M9 14v4"/><rect x="18" y="8" width="4" height="10" rx="1"/>'),
   // Screen & Audio.
   'Microphone settings': svg('<rect x="9" y="3" width="6" height="11" rx="3"/>'
     + '<path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3M9 21h6"/>'),
@@ -114,6 +118,7 @@ export const SUBPAGE_ICONS = {
   'Person Sensor': svg('<circle cx="12" cy="7" r="3"/>'
     + '<path d="M6 21v-2a6 6 0 0 1 12 0v2"/>'
     + '<path d="M3 10a9 9 0 0 1 0 5m18-5a9 9 0 0 1 0 5"/>'),
+  'Vision Match': svg('<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'),
   'Proximity Detection': svg('<circle cx="12" cy="12" r="1.5"/>'
     + '<path d="M8.5 8.5a5 5 0 0 0 0 7m7-7a5 5 0 0 1 0 7"/>'
     + '<path d="M5.6 5.6a9 9 0 0 0 0 12.8m12.8-12.8a9 9 0 0 1 0 12.8"/>'),
@@ -152,14 +157,22 @@ export const SUBPAGE_ICONS = {
   'Advanced settings': svg('<path d="M4 7h10m4 0h2M4 12h2m4 0h10M4 17h8m4 0h4"/>'
     + '<circle cx="16" cy="7" r="2"/><circle cx="8" cy="12" r="2"/>'
     + '<circle cx="14" cy="17" r="2"/>'),
-  // Kiosk.
-  'Allowed Actions': svg('<path d="m3 6 1.5 1.5L7.5 4.5M3 12l1.5 1.5 3-3'
-    + 'M3 18l1.5 1.5 3-3"/><path d="M11 6h10M11 12h10M11 18h10"/>'),
+  // Timers.
+  'Full screen view': svg('<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/>'
+    + '<path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>'),
+  'Pills': svg('<rect x="3" y="5" width="18" height="14" rx="2"/>'
+    + '<rect x="12" y="11" width="7" height="5" rx="1"/>'),
+  'Shared timers': svg('<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/>'
+    + '<path d="m8.2 10.9 7.6-3.8M8.2 13.1l7.6 3.8"/>'),
+  'When a timer ends': svg('<path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15z"/>'
+    + '<path d="M10 20a2 2 0 0 0 4 0"/><path d="M3.5 8.5a8.5 8.5 0 0 1 2-4M20.5 8.5a8.5 8.5 0 0 0-2-4"/>'),
   // Device.
   'Kiosk Satellite Service': svg('<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>'),
   'TLS': svg('<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><path d="M12 14v3"/>'),
   'Remote Administration': svg('<rect x="3" y="4" width="18" height="12" rx="2"/>'
     + '<path d="M8 20h8m-4-4v4"/>'),
+  'Battery Saver Mode': svg('<rect x="6" y="4" width="12" height="18" rx="2"/>'
+    + '<path d="M10 2h4M12 10v6m-3-3h6"/>'),
   'Updates': svg('<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v5h-5"/>'
     + '<path d="M12 7v5l3 2"/>'),
   'Shizuku': svg('<path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/>'),

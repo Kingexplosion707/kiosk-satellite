@@ -50,12 +50,17 @@ try:
         languages = [("English", "jxlarrea"), ("Español", "jxlarrea"), ("Français", "Limoniak")]
         if german:
             languages.insert(0, ("Deutsch", "Dee-san"))
+        languages.append(("Magyar", "gnagy78"))
+        languages.append(("Italiano", "spita90"))
         languages.append(("Nederlands", "rononline"))
+        languages.append(("Polski", "ThePnx"))
         languages.append(("Русский", "MrYadro"))
+        languages.append(("Slovenščina", "vednolacni"))
         languages.append(("Українська", "kdinya"))
+        languages.append(("Tiếng Việt", "vinhtantran"))
         languages.append(("简体中文", "panda-star357"))
         # Contributors credited under a name other than their login.
-        credit_names = {"jxlarrea": "Xavier Larrea", "MrYadro": "Iaroslav Iadryshnikov"}
+        credit_names = {"jxlarrea": "Xavier Larrea", "MrYadro": "Iaroslav Iadryshnikov", "vinhtantran": "Tan Tran"}
         expect(credits.locator("h2")).to_have_text([name for name, _ in languages])
         for index, (_, login) in enumerate(languages):
             names = [credit_names.get(login, login)]
@@ -70,9 +75,14 @@ try:
             locales.append(("es", "Créditos de traducción"))
         if german:
             locales.append(("de", "Mitwirkende an der Übersetzung"))
+        locales.append(("hu", "Lokalizációs közreműködők"))
+        locales.append(("it", "Crediti della traduzione"))
         locales.append(("nl", "Vertalers"))
+        locales.append(("pl", "Autorzy tłumaczeń"))
         locales.append(("ru", "Авторы локализации"))
+        locales.append(("sl", "Zasluge za prevode"))
         locales.append(("uk", "Автори перекладу"))
+        locales.append(("vi", "Ghi công bản địa hóa"))
         locales.append(("zh-CN", "翻译贡献者"))
         locales.append(("fr", "Crédits de traduction"))
         for locale, title in locales:

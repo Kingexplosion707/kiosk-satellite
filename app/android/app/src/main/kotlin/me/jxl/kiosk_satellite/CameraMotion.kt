@@ -42,6 +42,27 @@ private const val VISION_ACTIVITY_CELLS = 4
 internal fun isVisionActivity(changedCells: Int, illumination: Boolean): Boolean =
     changedCells >= VISION_ACTIVITY_CELLS && !illumination
 
+/** A frame darker than this on average, out of 255, is a dark room: someone
+ *  standing in it changes too few cells to open the vision gate. A Tab S8's
+ *  front camera gave 5 to 13 with the lights off and 68 and more with one
+ *  lamp on. */
+internal const val DARK_FRAME_MEAN = 40
+
+/** Look for faces in the dark: how far apart the face looks are that go to
+ *  Ground Control with nothing moving. */
+internal const val DARK_LOOK_INTERVAL_NS = 1_000_000_000L
+
+/**
+ * Look for faces in the dark: whether a face look is due with no activity
+ * on the grid. The motion gate needs four changed cells, which a person
+ * standing in a nearly black frame does not give, so the kiosk never looked
+ * at someone waiting in front of it in the dark until they moved a hand
+ * past the camera. [frameMean] is the grid's average, negative before the
+ * first frame.
+ */
+internal fun darkLookDue(enabled: Boolean, frameMean: Int, sinceLastLookNs: Long): Boolean =
+    enabled && frameMean in 0 until DARK_FRAME_MEAN && sinceLastLookNs >= DARK_LOOK_INTERVAL_NS
+
 /**
  * Camera motion detection that stays cheap enough to leave running.
  *
@@ -192,6 +213,7 @@ class CameraMotion(
         // wake-up that still feels immediate.
         private const val VISION_ACTIVITY_WINDOW_NS = 3_000_000_000L
         private const val VISION_MIN_INTERVAL_NS = 500_000_000L
+        private const val ENROLL_INTERVAL_NS = 250_000_000L
         private const val VISION_DUTY = 5L
 
         // While a raised hand is being timed, the pace tightens: for the
@@ -221,16 +243,26 @@ class CameraMotion(
         private const val PALM_BACKDATE_NS = 3_000_000_000L
 
 
-        // Adaptive exposure while hands are wanted: a front camera meters
-        // the whole room and left the analysis frames at a tenth of full
-        // scale in a lit bedroom, while a fixed two stops over-exposed
-        // them (and the snapshots) once every light was on. The frame's
-        // own mean luminance (the grid's average) steers the camera's
-        // exposure compensation a step at a time, between no
+        // Adaptive exposure while faces or hands are wanted: a front
+        // camera meters the whole room and left the analysis frames at a
+        // tenth of full scale in a lit bedroom, while a fixed two stops
+        // over-exposed them (and the snapshots) once every light was on.
+        // The frame's own mean luminance (the grid's average) steers the
+        // camera's exposure compensation a step at a time, between no
         // compensation and what the camera offers, checked this often.
+        // Faces need it as much as hands do (issue #1739): a tablet whose
+        // auto exposure settles on a frame near black in a lit room gives
+        // the face model nothing to find. Motion alone is left at the
+        // camera's own exposure, since the grid's noise model already
+        // works on dark frames.
         private const val EXPOSURE_CHECK_NS = 2_000_000_000L
         private const val EXPOSURE_DARK = 60
         private const val EXPOSURE_BRIGHT = 150
+
+        // Exposure steps written to App Logs per session. A light that
+        // keeps crossing the thresholds must not fill the journal.
+        private const val EXPOSURE_RECORD_LIMIT = 8
+        private const val EXPOSURE_LIMIT_CHECKS = 3
 
         // A hand coming up changes 11 to 46 of the grid's 192 cells in
         // one frame (measured on an Echo Show 8, arm's length to a few
@@ -338,10 +370,17 @@ class CameraMotion(
      *  [analysisExecutor]. */
     @Volatile private var paused = false
 
+    /** Lockdown Mode or kiosk mode's Disable Gestures holds the finger
+     *  gestures: a session set up for hands keeps its frame rate and
+     *  analysis size but looks for no hand, here or on Ground Control.
+     *  Lifting it is instant, with no rebind. Set from the main thread,
+     *  read on [analysisExecutor]. */
+    @Volatile private var handsHeld = false
+
     private val rtspChannel = MethodChannel(messenger, "kiosk_satellite/camera/rtsp")
     private var rtsp: CameraRtspServer? = null
     private var onvifDiscovery: CameraOnvifDiscovery? = null
-    private var onvifMulticastLock: android.net.wifi.WifiManager.MulticastLock? = null
+    private var onvifMulticastLock: ManagedMulticastLock? = null
     private var onvifDiscoveryError: String? = null
     // Motion events for ONVIF clients (issue #1098): kept here, outside the
     // stream config, so they reach each new listener without restarting it.
@@ -356,9 +395,12 @@ class CameraMotion(
     @Volatile private var diagnosticSession = CameraDiagnostics.session("camera")
     private var listenerSession = CameraDiagnostics.session("rtsp")
     private val capturePolicy = CameraCapturePolicy()
+    private val legacyAnalysis by lazy { CameraLegacyAnalysis.of(context) }
     private var captureCameraId: String? = null
     private var closingCamera: CameraInfo? = null
     private var closingEncoder: CameraRtspEncoder? = null
+    private var previewAnalysis: CameraPreviewAnalysis? = null
+    private var closingPreviewAnalysis: CameraPreviewAnalysis? = null
     private var boundRtsp = false
     private var boundRtspServer: CameraRtspServer? = null
     private var boundVideoConfig: Map<*, *>? = null
@@ -468,6 +510,19 @@ class CameraMotion(
      *  [analysisExecutor], read on the main thread. */
     @Volatile private var lastFrameAtMs = 0L
 
+    /** A HAL1 camera's analysis stream stops between analyzed frames (see
+     *  [LegacyStreamPause]). Whether the bound session's camera is one,
+     *  set at bind and read on [analysisExecutor]. The lead, analyzer
+     *  state. The session's restart and when its stream first stopped or
+     *  last restarted, main thread only. When a restart is still waiting
+     *  for its first frame, written on the main thread and read on
+     *  [analysisExecutor]. */
+    @Volatile private var legacyStream = false
+    private var streamPause = LegacyStreamPause()
+    private var streamRestart: Runnable? = null
+    private var streamRestartedAtMs = 0L
+    @Volatile private var streamRestartNs = 0L
+
     /** Face detection (issue #304) and hand detection (the Raise a hand
      *  gesture): each built on the first analyzed frame that asks for it
      *  and kept for the handler's lifetime (the models are megabytes;
@@ -475,6 +530,36 @@ class CameraMotion(
      *  only on [analysisExecutor]. */
     private var faceDetector: FaceDetector? = null
     private var handTracker: HandTracker? = null
+
+    /**
+     * Vision Match: the face looks go to Ground Control instead of
+     * [faceDetector], the hand looks instead of [handTracker], each by its
+     * own switch (see [GroundControlVision]). Set at bind time like the
+     * other legs.
+     */
+    @Volatile private var remoteFaces = false
+
+    /** Look for faces in the dark (see [darkLookDue]): a session option. */
+    @Volatile private var darkLooks = false
+
+    /** The grid's average brightness in the last analyzed frame, out of
+     *  255, or -1 before the first one. Read by [nudgeVision] for the Dart
+     *  side, which asks whether the room is dark. */
+    @Volatile private var frameMean = -1
+
+    /** Until when the vision gate is held open from outside (see
+     *  [nudgeVision]), in [System.nanoTime]. */
+    @Volatile private var nudgeUntilNs = 0L
+    @Volatile private var remoteHands = false
+
+    /**
+     * Face Recognition's guided capture: while it runs, a frame goes to
+     * Ground Control every [ENROLL_INTERVAL_NS] whatever moves, one waiting
+     * at a time, and nothing else is analyzed.
+     */
+    @Volatile private var enrollFrames = false
+    private var lastEnrollNs = 0L
+    private val groundControl = GroundControlVision()
 
     /** What this listen wants emitted: motion ticks, face sightings,
      *  raised hands, any mix. Set in onListen before the bind, read on
@@ -499,6 +584,10 @@ class CameraMotion(
 
     /** Face sightings get their own 1/s rate limit, independent of motion's. */
     private var lastFaceEmitNs = 0L
+
+    /** Whether the last face position reported was a face, so a run that
+     *  finds none reports it gone once. Analyzer state. */
+    private var facePositionShown = false
 
     /** The camera preview (see [PREVIEW_MIN_INTERVAL_NS]): whether the
      *  session was bound with it in mind (the analysis stream is sized
@@ -541,6 +630,12 @@ class CameraMotion(
     @Volatile private var boundCamera: androidx.camera.core.Camera? = null
     private var exposureIndex = 0
     private var lastExposureCheckNs = 0L
+
+    /** Exposure steps recorded for this session (see
+     *  [EXPOSURE_RECORD_LIMIT]) and the checks in a row that found a dark
+     *  frame at the top of the range. Analyzer state, reset at bind. */
+    private var exposureRecords = 0
+    private var exposureDarkAtTop = 0
 
     /** A different count seen on the last run(s), and since when (see
      *  [PALM_COUNT_RUNS]). Analyzer state. */
@@ -602,7 +697,8 @@ class CameraMotion(
         if (existing?.listening == true && sameRtspVideoConfiguration(rtspConfig, config)) {
             rtspConfig = config
             if (boundRtsp) boundVideoConfig = config
-            rtspEncoder?.updateOverlay(config["dateTime"] == true, config["dateTimeBackground"] == true)
+            rtspEncoder?.updateOverlay(config["dateTime"] == true, config["dateTimeBackground"] == true,
+                config["dateTime24h"] == true)
             result.success(rtspStatus())
             return
         }
@@ -752,12 +848,11 @@ class CameraMotion(
 
     private fun startOnvifDiscovery(deviceId: String, port: Int, deviceName: String, tls: Boolean) {
         try {
-            val wifi = context.applicationContext.getSystemService(android.content.Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-            onvifMulticastLock = wifi?.createMulticastLock("camera-onvif")?.apply { setReferenceCounted(false); acquire() }
+            onvifMulticastLock = ManagedMulticastLock(context, "camera-onvif").apply { acquire() }
             onvifDiscovery = CameraOnvifDiscovery(deviceId, port, deviceName, tls).also { it.start() }
             onvifDiscoveryError = onvifDiscovery?.error
             if (onvifDiscoveryError != null) {
-                onvifMulticastLock?.let { if (it.isHeld) it.release() }
+                onvifMulticastLock?.release()
                 onvifMulticastLock = null
             }
         } catch (e: Exception) {
@@ -769,7 +864,7 @@ class CameraMotion(
     private fun stopOnvifDiscovery() {
         onvifDiscovery?.close()
         onvifDiscovery = null
-        onvifMulticastLock?.let { if (it.isHeld) it.release() }
+        onvifMulticastLock?.release()
         onvifMulticastLock = null
         onvifDiscoveryError = null
     }
@@ -832,6 +927,10 @@ class CameraMotion(
                 setPaused((call.arguments as? Map<*, *>)?.get("paused") == true)
                 result.success(null)
             }
+            "setHandsHeld" -> {
+                setHandsHeld((call.arguments as? Map<*, *>)?.get("held") == true)
+                result.success(null)
+            }
             // The barcode scanner takes the camera next, and its own
             // CameraX binding must not meet a release still on its way.
             "release" -> {
@@ -841,6 +940,32 @@ class CameraMotion(
                     it.run()
                 }
                 result.success(null)
+            }
+            // Vision Match: Ground Control's vision socket is ready, with how
+            // many looks a second it keeps up with.
+            "visionReady" -> {
+                val args = call.arguments as? Map<*, *>
+                groundControl.setMaxLooks(
+                    (args?.get("face") as? Number)?.toDouble(),
+                    (args?.get("hands") as? Number)?.toDouble(),
+                )
+                Log.i(TAG, "Ground Control vision ready: ${args?.get("face")} face and ${args?.get("hands")} hand looks a second")
+                result.success(null)
+            }
+            // Vision Match: a look's answer, or its failure (no faces and
+            // no hand in it), from Ground Control.
+            "visionResult" -> {
+                val args = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
+                onAnalysis { onGroundControlLook(args) }
+                result.success(null)
+            }
+            // A touch on a screensaver that waits for a face, or the face
+            // light: look for faces for a while with nothing moving. The
+            // answer says how bright the frame is.
+            "visionNudge" -> {
+                val ms = ((call.arguments as? Map<*, *>)?.get("ms") as? Number)
+                    ?.toLong()?.coerceIn(0L, 30_000L) ?: 0L
+                result.success(nudgeVision(ms))
             }
             "showPreview" -> {
                 val ms = ((call.arguments as? Map<*, *>)?.get("ms") as? Number)
@@ -866,6 +991,30 @@ class CameraMotion(
         if (paused == on) return
         paused = on
         Log.i(TAG, if (on) "paused (voice interaction)" else "resumed")
+        if (on) onAnalysis { clearPresence() }
+    }
+
+    /**
+     * Hold the vision gate open for [ms] with nothing moving, so the paced
+     * face looks go on: for a touch on a screensaver only chosen people
+     * dismiss, which says someone is there, and while the face light is on,
+     * whose fade is a uniform change the gate rejects as lighting. Answers
+     * the frame's average brightness out of 255 ([frameMean]), or null with
+     * no frame analyzed yet.
+     */
+    private fun nudgeVision(ms: Long): Map<String, Any?> {
+        nudgeUntilNs = System.nanoTime() + ms * 1_000_000L
+        val mean = frameMean
+        Log.d(TAG, "vision nudged for ${ms}ms, frame mean $mean")
+        return mapOf("mean" to if (mean >= 0) mean else null)
+    }
+
+    /** Hold or release the hand looks (see [handsHeld]). Holding forgets the
+     *  tracked hand, as a pause does. */
+    private fun setHandsHeld(on: Boolean) {
+        if (handsHeld == on) return
+        handsHeld = on
+        Log.i(TAG, if (on) "hands held" else "hands released")
         if (on) onAnalysis { clearPresence() }
     }
 
@@ -896,8 +1045,9 @@ class CameraMotion(
         val sameRtsp = boundRtsp && wantsRtsp && boundRtspServer === rtsp && boundVideoConfig == rtspConfig
         val sameIntercom = !boundRtsp && !wantsRtsp && boundIntercom != null && boundIntercom == wantsIntercom
         val canReuse = (sameRtsp || sameIntercom) && boundCamera != null &&
-            listOf("camera", "snapshotWidth", "snapshotHeight", "plugin").all { boundArguments?.get(it) == args?.get(it) }
+            listOf("camera", "rotation", "snapshotWidth", "snapshotHeight", "plugin").all { boundArguments?.get(it) == args?.get(it) }
         if (!canReuse) releaseCamera()
+        CameraRotation.apply(args?.get("rotation"))
         boundArguments = args
         boundRtsp = wantsRtsp
         boundIntercom = wantsIntercom
@@ -918,6 +1068,7 @@ class CameraMotion(
         // Controls remain on the UI thread so a later voice pause or preview
         // command cannot be overwritten by queued analyzer configuration.
         paused = args?.get("paused") == true
+        handsHeld = args?.get("handsHeld") == true
         previewUntilNs = 0L
         onAnalysis {
             if (listenGeneration != myListen) return@onAnalysis
@@ -926,9 +1077,18 @@ class CameraMotion(
             facesWanted = allowAnalysis && args?.get("faces") == true
             fingersWanted = allowAnalysis && args?.get("fingers") == true
             palmsWanted = fingersWanted
+            remoteFaces = args?.get("remoteFaces") == true
+            remoteHands = args?.get("remoteHands") == true
+            darkLooks = args?.get("darkLooks") == true
+            frameMean = -1
+            nudgeUntilNs = 0L
+            enrollFrames = args?.get("enroll") == true
+            lastEnrollNs = 0L
+            groundControl.reset()
             faceMinWidth =
                 ((args?.get("faceMinWidth") as? Number)?.toFloat() ?: 0.1f).coerceIn(0.01f, 1f)
             lastFaceEmitNs = 0L
+            facePositionShown = false
             previewWanted = allowAnalysis && args?.get("preview") == true
             pluginFrames = (args?.get("plugin") as? Map<*, *>)?.let { plugin ->
                 val width = (plugin["width"] as? Number)?.toInt() ?: 640
@@ -999,17 +1159,19 @@ class CameraMotion(
             val cameraClosed = closingCamera == null ||
                 closingCamera?.cameraState?.value?.type == CameraState.Type.CLOSED
             val encoderClosed = closingEncoder == null || closingEncoder?.isClosed == true
-            if (cameraClosed && encoderClosed) {
-                if (closingCamera != null || closingEncoder != null) {
+            val previewClosed = closingPreviewAnalysis == null || closingPreviewAnalysis?.isClosed == true
+            if (cameraClosed && encoderClosed && previewClosed) {
+                if (closingCamera != null || closingEncoder != null || closingPreviewAnalysis != null) {
                     CameraDiagnostics.record(diagnosticId, "previous session closed", "waitMs=${SystemClock.elapsedRealtime() - startedAt}")
                 }
                 closingCamera = null
                 closingEncoder = null
+                closingPreviewAnalysis = null
                 bindCamera(facing, sink, mySession)
             } else if (SystemClock.elapsedRealtime() >= deadline) {
                 sink.error("camera", "previous camera session has not finished closing: " +
                     "cameraClosed=$cameraClosed, cameraState=${closingCamera?.cameraState?.value?.type}, " +
-                    "encoderClosed=$encoderClosed, waitMs=${SystemClock.elapsedRealtime() - startedAt}", null)
+                    "encoderClosed=$encoderClosed, previewClosed=$previewClosed, waitMs=${SystemClock.elapsedRealtime() - startedAt}", null)
             } else mainHandler.postDelayed(awaitClose, 50L)
         }
         awaitClose.run()
@@ -1030,6 +1192,51 @@ class CameraMotion(
         activeFacing = facing
         start(facing, sink)
         return true
+    }
+
+    private fun retryLegacyPreviewAnalysis(
+        facing: CameraSelector,
+        sink: EventChannel.EventSink,
+        cameraId: String,
+        reason: String,
+    ): Boolean {
+        if (!legacyAnalysis.remember(cameraId)) return false
+        val wasRtsp = boundRtsp
+        val intercom = boundIntercom
+        val server = boundRtspServer
+        Log.w(TAG, "camera $cameraId could not start ImageAnalysis; switching to SurfaceTexture preview analysis: $reason")
+        CameraDiagnostics.record(
+            diagnosticSession,
+            "legacy analysis fallback",
+            "camera=$cameraId, switching to SurfaceTexture preview: $reason",
+        )
+        releaseCamera(keepPendingRtspClients = true)
+        boundRtsp = wasRtsp
+        boundRtspServer = server
+        boundIntercom = intercom
+        activeFacing = facing
+        start(facing, sink)
+        return true
+    }
+
+    private fun shouldSamplePreviewFrame(now: Long, waitingFirstFrame: Boolean): Boolean {
+        if (waitingFirstFrame) return true
+        if (deviceCamera?.hasPendingAnalysisSnapshot() == true) return true
+        if (!motionWanted && !facesWanted && !fingersWanted && !previewWanted && pluginFrames == null && !enrollFrames) {
+            return false
+        }
+        if (enrollFrames) {
+            return !paused && now - lastEnrollNs >= ENROLL_INTERVAL_NS && !groundControl.busy(now)
+        }
+        if (pluginFrames != null && !paused) return true
+        if (previewUntilNs > now && !paused && now - lastPreviewNs >= previewIntervalNs) return true
+        if (remoteFaces && facesWanted && !paused && !(remoteHands && fingersWanted && !handsHeld) &&
+            groundControl.hurried(now)
+        ) {
+            val every = max(GroundControlVision.UNNAMED_INTERVAL_NS, groundControl.faceIntervalNs)
+            if (now - lastVisionRunNs >= every && !groundControl.busy(now)) return true
+        }
+        return lastProcessedNs == 0L || now - lastProcessedNs >= frameIntervalNs
     }
 
     /** A new session for a call's video, at the shape the device turned to. */
@@ -1112,6 +1319,13 @@ class CameraMotion(
             @OptIn(ExperimentalCamera2Interop::class)
             val cameraId = Camera2CameraInfo.from(cameraInfo).cameraId
             captureCameraId = cameraId
+            // Only the HAL1 compatibility layer reports this level. Android
+            // 12 no longer has it.
+            @OptIn(ExperimentalCamera2Interop::class)
+            val legacyCamera = Build.VERSION.SDK_INT <= Build.VERSION_CODES.R &&
+                Camera2CameraInfo.from(cameraInfo).getCameraCharacteristic(
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL,
+                ) == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
             CameraDiagnostics.record(diagnosticId, "camera inventory", cameraInventory(context))
             if (boundVideo && capturePolicy.level(cameraId) >= 3) {
                 CameraDiagnostics.record(diagnosticId, "RTSP exhausted", "camera=$cameraId, continuing with detection and snapshots")
@@ -1136,24 +1350,23 @@ class CameraMotion(
             val jpegHung = deviceCamera?.jpegHung(cameraId) == true
             val legSize =
                 if (captureLevel >= 2) Size(320, 240)
-                else if (palmsWanted || previewWanted || boundVideo) Size(640, 480) else Size(320, 240)
+                else if (palmsWanted || previewWanted || boundVideo || (remoteFaces && facesWanted) || enrollFrames) Size(640, 480)
+                else Size(320, 240)
             val analysisSize = listOfNotNull(
                 legSize,
                 pluginSize?.takeIf { captureLevel < 2 },
                 snapshotTarget?.takeIf { jpegHung && includeAnalysis && captureLevel < 2 },
             ).maxBy { it.width * it.height }
             val resolution = streamAnalysisResolutionSelector(analysisSize)
+            val usePreviewAnalysis = legacyCamera && legacyAnalysis.marked(cameraId)
+            val videoServer = if (boundRtsp) rtsp else null
+            val videoConfig = if (videoServer != null) rtspConfig else boundIntercom
 
-            val analysisBuilder = ImageAnalysis.Builder()
-                .setResolutionSelector(resolution)
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            if (boundVideo) applyStreamingExposure(analysisBuilder, cameraProvider, selector)
-            else applyLowLightExposure(analysisBuilder, cameraProvider, selector)
-            val imageAnalysis = analysisBuilder.build()
-            var firstFrame = true
-            imageAnalysis.setAnalyzer(analysisExecutor) { image ->
-                if (session == mySession && firstFrame) {
-                    firstFrame = false
+            val firstFrame = java.util.concurrent.atomic.AtomicBoolean(true)
+            var imageAnalysis: ImageAnalysis? = null
+            val analyzer = ImageAnalysis.Analyzer { image ->
+                if (session == mySession && firstFrame.compareAndSet(true, false)) {
+                    streamPause = LegacyStreamPause()
                     prevGrid = null
                     recentGrids.clear()
                     noiseGrid = null
@@ -1164,18 +1377,156 @@ class CameraMotion(
                     // The shim's thread exists only once a camera is open, so
                     // the first frame is the earliest a HAL1 device shows.
                     LegacyCameraShim.of(context).markIfShim()
-                    Log.i(TAG, "camera $cameraId first frame ${image.width}x${image.height}, " +
+                    val sourceKind = if (usePreviewAnalysis) "SurfaceTexture" else "ImageAnalysis"
+                    Log.i(TAG, "camera $cameraId first frame ${image.width}x${image.height} ($sourceKind), " +
                         "capture fallback=$captureLevel, RTSP=$boundRtsp")
                     CameraDiagnostics.record(diagnosticId, if (captureLevel > 0) "analysis recovered" else "first analysis frame", "camera=$cameraId, " +
-                        "actual=${image.width}x${image.height}, rotation=${image.imageInfo.rotationDegrees}, " +
+                        "source=$sourceKind, actual=${image.width}x${image.height}, rotation=${image.imageInfo.rotationDegrees}, extraRotation=${CameraRotation.extraDegrees}, " +
                         "fallback=$captureLevel, RTSP=$boundRtsp")
+                    mainHandler.post {
+                        if (session == mySession) sink.success(mapOf("ready" to true))
+                    }
                 }
                 analyze(image, sink, mySession)
+                val boundAnalysis = imageAnalysis
+                if (legacyStream && boundAnalysis != null) stopStreamUntilNextSlot(boundAnalysis, mySession, cameraId)
             }
-            analysis = if (includeAnalysis) imageAnalysis else null
 
-            val videoServer = if (boundRtsp) rtsp else null
-            val videoConfig = if (videoServer != null) rtspConfig else boundIntercom
+            if (includeAnalysis && !usePreviewAnalysis) {
+                val analysisBuilder = ImageAnalysis.Builder()
+                    .setResolutionSelector(resolution)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                if (boundVideo) applyStreamingExposure(analysisBuilder, cameraProvider, selector)
+                else applyLowLightExposure(analysisBuilder, cameraProvider, selector)
+                imageAnalysis = analysisBuilder.build().also { built ->
+                    // The frames' rotationDegrees is relative to this. Left unset,
+                    // CameraX took ROTATION_0 on a tablet held in landscape whose
+                    // natural orientation is portrait (Tab S8: front sensor at 270,
+                    // display at ROTATION_90), so upright frames came labeled 270
+                    // and every reader of the label turned them on their side: the
+                    // face and hand models, the camera preview and Ground Control.
+                    // It follows the display for the whole session too: a session
+                    // bound as the app starts can meet the display still in its
+                    // natural orientation, before the Activity turns it.
+                    built.targetRotation = currentDisplayRotation()
+                    built.setAnalyzer(analysisExecutor, analyzer)
+                }
+            }
+            analysis = imageAnalysis
+
+            val standaloneAnalysisPreview = if (includeAnalysis && usePreviewAnalysis && videoConfig == null) {
+                val previewBuilder = androidx.camera.core.Preview.Builder()
+                    .setResolutionSelector(resolution)
+                applyLowLightExposure(previewBuilder, cameraProvider, selector)
+                previewBuilder.build().also { preview ->
+                    preview.targetRotation = currentDisplayRotation()
+                    val executor = ContextCompat.getMainExecutor(context)
+                    preview.setSurfaceProvider(executor) { request ->
+                        if (session != mySession) {
+                            request.willNotProvideSurface()
+                            return@setSurfaceProvider
+                        }
+                        var finished = false
+                        var prepared: CameraPreviewAnalysis? = null
+                        var preparing = false
+                        var latestRawTransform: RtspVideoTransform? = null
+                        var latestRotation = 0
+                        val scaled = videoPictureSize(
+                            analysisSize.width to analysisSize.height,
+                            request.resolution.width to request.resolution.height,
+                        ).let { (w, h) -> Size(w, h) }
+                        fun finishRequest() {
+                            finished = true
+                            request.clearTransformationInfoListener()
+                        }
+                        request.addRequestCancellationListener(executor) { finishRequest() }
+                        request.setTransformationInfoListener(executor) { info ->
+                            if (finished) return@setTransformationInfoListener
+                            if (session != mySession) {
+                                request.willNotProvideSurface()
+                                finishRequest()
+                                return@setTransformationInfoListener
+                            }
+                            val rawTransform = RtspVideoTransform(
+                                info.rotationDegrees,
+                                cameraInfo.sensorRotationDegrees,
+                                cameraInfo.lensFacing == CameraSelector.LENS_FACING_FRONT,
+                                info.hasCameraTransform(),
+                            )
+                            val existing = prepared
+                            if (existing != null) {
+                                existing.updateTransform(rawTransform, info.rotationDegrees)
+                                return@setTransformationInfoListener
+                            }
+                            latestRawTransform = rawTransform
+                            latestRotation = info.rotationDegrees
+                            if (preparing) return@setTransformationInfoListener
+                            preparing = true
+                            val bridge = CameraPreviewAnalysis(
+                                request.resolution,
+                                scaled,
+                                rawTransform,
+                                info.rotationDegrees,
+                                shouldSample = { nowNs -> shouldSamplePreviewFrame(nowNs, firstFrame.get()) },
+                                analysisExecutor = analysisExecutor,
+                                diagnosticSession = diagnosticId,
+                                onAlive = {
+                                    if (session == mySession) lastFrameAtMs = SystemClock.elapsedRealtime()
+                                },
+                                onError = { message ->
+                                    mainHandler.post {
+                                        if (session == mySession) sink.error("camera", message, null)
+                                    }
+                                },
+                                onFrame = { image -> analyzer.analyze(image) },
+                            )
+                            kotlin.concurrent.thread(name = "camera-preview-setup") {
+                                val made = try {
+                                    Result.success(bridge.surface())
+                                } catch (e: Exception) {
+                                    Result.failure(e)
+                                }
+                                executor.execute {
+                                    preparing = false
+                                    val surface = made.getOrElse { e ->
+                                        request.willNotProvideSurface()
+                                        if (!finished) finishRequest()
+                                        CameraDiagnostics.record(
+                                            diagnosticId, "preview analysis surface failure",
+                                            "requested=$analysisSize, actual=${request.resolution}", true, e,
+                                        )
+                                        if (session == mySession) {
+                                            sink.error("camera", "could not start camera preview analysis: ${e.message}", null)
+                                        }
+                                        return@execute
+                                    }
+                                    if (finished || session != mySession) {
+                                        request.willNotProvideSurface()
+                                        if (!finished) finishRequest()
+                                        kotlin.concurrent.thread(name = "camera-preview-release") { bridge.close() }
+                                        return@execute
+                                    }
+                                    prepared = bridge
+                                    previewAnalysis = bridge
+                                    val latest = latestRawTransform
+                                    if (latest != null && (latest != rawTransform || latestRotation != info.rotationDegrees)) {
+                                        bridge.updateTransform(latest, latestRotation)
+                                    }
+                                    request.provideSurface(surface, executor) {
+                                        finishRequest()
+                                        if (previewAnalysis === bridge) previewAnalysis = null
+                                        kotlin.concurrent.thread(name = "camera-preview-release") { bridge.close() }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else null
+            if (videoConfig == null) {
+                followDisplayRotation(mySession, imageAnalysis, standaloneAnalysisPreview)
+            }
+
             val videoPreview = videoConfig?.let { config ->
                 val height = if (captureLevel >= 2) 480 else (config["height"] as? Number)?.toInt() ?: 480
                 val width = if (captureLevel >= 2) 640 else (config["width"] as? Number)?.toInt() ?: 640
@@ -1188,7 +1539,7 @@ class CameraMotion(
                 val previewBuilder = androidx.camera.core.Preview.Builder()
                     .setTargetRotation(displayRotation())
                     .setResolutionSelector(videoResolutionSelector(Size(width, height), exact = captureLevel < 2))
-                if (!includeAnalysis) applyStreamingPreviewExposure(previewBuilder, cameraProvider, selector)
+                if (!includeAnalysis || usePreviewAnalysis) applyStreamingPreviewExposure(previewBuilder, cameraProvider, selector)
                 previewBuilder.build().also { preview ->
                         val executor = ContextCompat.getMainExecutor(context)
                         preview.setSurfaceProvider(executor) { request ->
@@ -1198,13 +1549,23 @@ class CameraMotion(
                             var prepared: CameraRtspEncoder? = null
                             var preparing = false
                             var latestTransform: RtspVideoTransform? = null
+                            var latestRawTransform: RtspVideoTransform? = null
+                            var latestRawRotation = 0
+                            // The camera can hand over more than it was asked for.
+                            val scaled = videoPictureSize(width to height,
+                                request.resolution.width to request.resolution.height)
+                                .let { (scaledWidth, scaledHeight) -> Size(scaledWidth, scaledHeight) }
+                            val analysisScaled = videoPictureSize(
+                                analysisSize.width to analysisSize.height,
+                                request.resolution.width to request.resolution.height,
+                            ).let { (w, h) -> Size(w, h) }
                             val listener = object : DisplayManager.DisplayListener {
                                 override fun onDisplayAdded(id: Int) {}
                                 override fun onDisplayRemoved(id: Int) {}
                                 override fun onDisplayChanged(id: Int) {
                                     if (!finished && session == mySession) {
                                         val rotation = displayRotation()
-                                        imageAnalysis.targetRotation = rotation
+                                        imageAnalysis?.targetRotation = rotation
                                         preview.targetRotation = rotation
                                     }
                                 }
@@ -1223,10 +1584,15 @@ class CameraMotion(
                                     finishRequest()
                                     return@setTransformationInfoListener
                                 }
-                                val transform = RtspVideoTransform(info.rotationDegrees,
+                                val rawTransform = RtspVideoTransform(
+                                    info.rotationDegrees,
                                     cameraInfo.sensorRotationDegrees,
                                     cameraInfo.lensFacing == CameraSelector.LENS_FACING_FRONT,
-                                    info.hasCameraTransform())
+                                    info.hasCameraTransform(),
+                                )
+                                val transform = rawTransform.copy(
+                                    rotationDegrees = CameraRotation.turned(info.rotationDegrees),
+                                )
                                 val existing = prepared
                                 if (existing != null) {
                                     // An encoder's size is fixed, so a turned
@@ -1234,33 +1600,47 @@ class CameraMotion(
                                     // A call can take the short gap of a new
                                     // session. RTSP viewers keep their stream.
                                     val (turnedWidth, turnedHeight) = transform.outputDimensions(
-                                        request.resolution.width, request.resolution.height)
-                                    val size = existing.outputSize
+                                        scaled.width, scaled.height)
+                                    val size = existing.pictureSize
                                     if (videoServer == null && size != null &&
                                         (size.width != turnedWidth || size.height != turnedHeight)) {
                                         restartIntercomVideo(mySession)
                                         return@setTransformationInfoListener
                                     }
                                     existing.updateTransform(transform)
+                                    existing.updateAnalysisTransform(rawTransform, info.rotationDegrees)
                                     return@setTransformationInfoListener
                                 }
                                 latestTransform = transform
+                                latestRawTransform = rawTransform
+                                latestRawRotation = info.rotationDegrees
                                 if (preparing) return@setTransformationInfoListener
                                 preparing = true
+                                val analysisTap = if (includeAnalysis && usePreviewAnalysis) {
+                                    GlAnalysisTap(
+                                        analysisScaled,
+                                        rawTransform,
+                                        info.rotationDegrees,
+                                        shouldSample = { nowNs -> shouldSamplePreviewFrame(nowNs, firstFrame.get()) },
+                                        analysisExecutor = analysisExecutor,
+                                        onFrame = { image -> analyzer.analyze(image) },
+                                    )
+                                } else null
                                 val encoder = CameraRtspEncoder(fps, bitrate,
                                     { units -> if (session == mySession) {
                                         videoServer?.config(units)
                                         IntercomVideoHub.config(units)
                                     } },
                                     { units, time -> if (session == mySession) {
-                                        if (!includeAnalysis) lastFrameAtMs = SystemClock.elapsedRealtime()
+                                        if (!includeAnalysis || usePreviewAnalysis) lastFrameAtMs = SystemClock.elapsedRealtime()
                                         videoServer?.frame(units, time)
                                         IntercomVideoHub.frame(units, time)
                                     } },
                                     diagnosticSession = diagnosticId,
                                     overlayContext = context.applicationContext,
                                     dateTime = videoServer != null && rtspConfig["dateTime"] == true,
-                                    dateTimeBackground = rtspConfig["dateTimeBackground"] == true) { message ->
+                                    dateTimeBackground = rtspConfig["dateTimeBackground"] == true,
+                                    dateTime24Hour = rtspConfig["dateTime24h"] == true) { message ->
                                     mainHandler.post { if (session == mySession) {
                                         videoServer?.fail(message)
                                         IntercomVideoHub.fail(message)
@@ -1274,7 +1654,7 @@ class CameraMotion(
                                 // so the whole setup can happen here.
                                 kotlin.concurrent.thread(name = "camera-rtsp-setup") {
                                     val made = try {
-                                        Result.success(encoder.surface(request.resolution, transform))
+                                        Result.success(encoder.surface(request.resolution, transform, scaled, analysisTap))
                                     } catch (e: Exception) {
                                         Result.failure(e)
                                     }
@@ -1302,6 +1682,10 @@ class CameraMotion(
                                         IntercomVideoHub.attach(encoder)
                                         if (!includeAnalysis) deviceCamera?.sharedVideoSnapshot = encoder::snapshot
                                         latestTransform?.takeIf { it != transform }?.let(encoder::updateTransform)
+                                        val latestRaw = latestRawTransform
+                                        if (latestRaw != null && (latestRaw != rawTransform || latestRawRotation != info.rotationDegrees)) {
+                                            encoder.updateAnalysisTransform(latestRaw, latestRawRotation)
+                                        }
                                         request.provideSurface(surface, executor) {
                                             finishRequest()
                                             IntercomVideoHub.detach(encoder)
@@ -1325,52 +1709,76 @@ class CameraMotion(
                 val target = snapshotTarget
                 if (target != null) it.buildCapture(target) else it.buildCapture()
             }
+            // A video stream keeps the repeating request running whatever
+            // the analyzer does, so there is nothing to stop. SurfaceTexture
+            // preview analysis already skips readback between slots itself.
+            legacyStream = legacyCamera && videoPreview == null && !usePreviewAnalysis
+            streamRestartedAtMs = 0L
+            streamRestartNs = 0L
+            streamRestart = imageAnalysis?.let { boundAnalysis ->
+                Runnable {
+                    if (session != mySession) return@Runnable
+                    streamRestartedAtMs = SystemClock.elapsedRealtime()
+                    streamRestartNs = System.nanoTime()
+                    boundAnalysis.setAnalyzer(analysisExecutor, analyzer)
+                }
+            }
+            val analysisUseCase: androidx.camera.core.UseCase? = imageAnalysis ?: standaloneAnalysisPreview
             try {
                 cameraProvider.unbindAll()
                 val camera = if (videoPreview != null) {
                     try {
                         val uses = mutableListOf<androidx.camera.core.UseCase>(videoPreview)
-                        if (includeAnalysis) uses.add(imageAnalysis)
+                        if (imageAnalysis != null) uses.add(imageAnalysis)
                         if (imageCapture != null) uses.add(imageCapture)
                         cameraProvider.bindToLifecycle(owner, selector, *uses.toTypedArray())
                             .also { deviceCamera?.sharedCapture = imageCapture }
                     } catch (e: Exception) {
                         CameraDiagnostics.record(diagnosticId, "bind failure", "camera=$cameraId, fallback=$captureLevel", true, e)
+                        if (legacyCamera && includeAnalysis && !usePreviewAnalysis &&
+                            retryLegacyPreviewAnalysis(facing, sink, cameraId, e.message ?: "capture binding failed")
+                        ) return@addListener
                         if (retryRtsp(facing, sink, e.message ?: "capture binding failed")) return@addListener
                         throw e
                     }
                 } else if (imageCapture != null) {
+                    val primary = checkNotNull(analysisUseCase)
                     try {
                         cameraProvider.bindToLifecycle(
-                            owner, selector, imageAnalysis, imageCapture)
+                            owner, selector, primary, imageCapture)
                             .also { deviceCamera.sharedCapture = imageCapture }
                     } catch (e: Exception) {
                         // Reuse an analysis frame for snapshots if this camera
                         // cannot provide a separate JPEG output.
                         Log.w(TAG, "no capture alongside analysis: ${e.message}")
                         CameraDiagnostics.record(diagnosticId, "snapshot output rejected", "camera=$cameraId, using analysis snapshots", true, e)
-                        cameraProvider.bindToLifecycle(owner, selector, imageAnalysis)
+                        cameraProvider.bindToLifecycle(owner, selector, primary)
                     }
                 } else {
-                    cameraProvider.bindToLifecycle(owner, selector, imageAnalysis)
+                    cameraProvider.bindToLifecycle(owner, selector, checkNotNull(analysisUseCase))
                 }
                 boundCamera = camera
+                Flashlight.attach(camera, owner)
                 deviceCamera?.sharedCaptureCamera = camera.cameraInfo
                 deviceCamera?.sharedAnalysis = includeAnalysis && deviceCamera?.sharedCapture == null
                 deviceCamera?.sharedDiagnosticSession = diagnosticId
+                val actualAnalysisResolution = imageAnalysis?.resolutionInfo?.resolution
+                    ?: standaloneAnalysisPreview?.resolutionInfo?.resolution
                 CameraDiagnostics.record(diagnosticId, "bound", "camera=$cameraId, fallback=$captureLevel, " +
-                    "analysisRequested=$analysisSize, analysisActual=${imageAnalysis.resolutionInfo?.resolution}, " +
+                    "analysisSource=${if (!includeAnalysis) "none" else if (usePreviewAnalysis) "SurfaceTexture" else "ImageAnalysis"}, " +
+                    "analysisRequested=$analysisSize, analysisActual=$actualAnalysisResolution, " +
                     "snapshotRequested=$snapshotTarget, snapshotActual=${imageCapture?.resolutionInfo?.resolution}, " +
                     "snapshotMode=${if (!includeAnalysis) "video" else if (deviceCamera?.sharedAnalysis == true) "analysis" else "JPEG"}, " +
                     "videoActual=${videoPreview?.resolutionInfo?.resolution}")
-                Log.i(TAG, "camera $cameraId capture fallback=$captureLevel, analysis=$analysisSize, " +
+                Log.i(TAG, "camera $cameraId capture fallback=$captureLevel, analysis=$analysisSize" +
+                    (if (usePreviewAnalysis) " (SurfaceTexture)" else "") + ", " +
                     "snapshot=${if (deviceCamera?.sharedAnalysis == true) "analysis" else "JPEG"}, RTSP=$boundRtsp")
                 boundFront = try {
                     camera.cameraInfo.lensFacing != CameraSelector.LENS_FACING_BACK
                 } catch (_: Exception) {
                     facing == CameraSelector.DEFAULT_FRONT_CAMERA
                 }
-                if (fingersWanted) {
+                if (fingersWanted && !remoteHands) {
                     analysisExecutor.execute {
                         try {
                             val tracker = handTracker ?: HandTracker(context) { hands, read, atNs ->
@@ -1385,6 +1793,8 @@ class CameraMotion(
                 }
                 exposureIndex = 0
                 lastExposureCheckNs = 0L
+                exposureRecords = 0
+                exposureDarkAtTop = 0
                 deviceCamera?.motionSessionActive = true
                 owner.resume()
                 // The OS revokes a running camera the moment the app stops
@@ -1404,14 +1814,24 @@ class CameraMotion(
                     Log.w(TAG, "camera lost: $reason", err.cause)
                     CameraDiagnostics.record(diagnosticId, "camera state failure", "camera=$cameraId, " +
                         "state=${state.type}, fallback=$captureLevel: $reason", true, err.cause)
+                    if (legacyCamera && includeAnalysis && !usePreviewAnalysis && firstFrame.get() &&
+                        (err.code == CameraState.ERROR_OTHER_RECOVERABLE_ERROR ||
+                            err.code == CameraState.ERROR_STREAM_CONFIG ||
+                            err.code == CameraState.ERROR_CAMERA_FATAL_ERROR) &&
+                        retryLegacyPreviewAnalysis(facing, sink, cameraId, reason)
+                    ) return@observe
                     if ((err.code == CameraState.ERROR_STREAM_CONFIG || err.code == CameraState.ERROR_CAMERA_FATAL_ERROR ||
                             err.code == CameraState.ERROR_OTHER_RECOVERABLE_ERROR) &&
                         retryRtsp(facing, sink, reason)) return@observe
+                    val transient = err.code == CameraState.ERROR_CAMERA_IN_USE ||
+                        err.code == CameraState.ERROR_MAX_CAMERAS_IN_USE ||
+                        err.code == CameraState.ERROR_CAMERA_DISABLED ||
+                        err.code == CameraState.ERROR_DO_NOT_DISTURB_MODE_ENABLED
                     sink.error(
                         "camera",
                         "camera revoked by the OS: " +
                             "${cameraStateErrorName(err.code)} (error ${err.code})",
-                        null,
+                        if (transient) mapOf("transient" to true) else null,
                     )
                 }
                 Log.i(
@@ -1421,9 +1841,13 @@ class CameraMotion(
                         "faces=$facesWanted" +
                         (if (facesWanted) " minWidth=${"%.2f".format(faceMinWidth)}" else "") +
                         ", palms=$palmsWanted, fingers=$fingersWanted" +
-                        (if (previewWanted) ", preview" else "") + ")",
+                        (if (previewWanted) ", preview" else "") +
+                        (if (usePreviewAnalysis) ", surfaceTexture" else "") + ")",
                 )
-                armSuspendWatchdog(mySession, sink)
+                armSuspendWatchdog(mySession, sink) {
+                    legacyCamera && includeAnalysis && !usePreviewAnalysis && firstFrame.get() &&
+                        retryLegacyPreviewAnalysis(facing, sink, cameraId, "no analysis frames")
+                }
             } catch (e: Exception) {
                 // Nothing bound: drop the owner so the eventual cancel has
                 // nothing to tear down (its registry never left INITIALIZED).
@@ -1433,6 +1857,9 @@ class CameraMotion(
                 deviceCamera?.clearSharedAnalysis()
                 deviceCamera?.motionSessionActive = false
                 CameraDiagnostics.record(diagnosticId, "open failure", "camera=$cameraId, fallback=$captureLevel", true, e)
+                if (legacyCamera && includeAnalysis && !usePreviewAnalysis &&
+                    retryLegacyPreviewAnalysis(facing, sink, cameraId, e.message ?: "open failed")
+                ) return@addListener
                 sink.error("camera", "could not open camera: ${e.message}", null)
             }
         }, ContextCompat.getMainExecutor(context))
@@ -1455,7 +1882,11 @@ class CameraMotion(
      * check dies with its session: every rebind and cancel bumps
      * [session], and a stale runnable returns without rescheduling.
      */
-    private fun armSuspendWatchdog(mySession: Int, sink: EventChannel.EventSink) {
+    private fun armSuspendWatchdog(
+        mySession: Int,
+        sink: EventChannel.EventSink,
+        legacyFallback: () -> Boolean = { false },
+    ) {
         lastFrameAtMs = SystemClock.elapsedRealtime()
         val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         lateinit var check: Runnable
@@ -1468,6 +1899,7 @@ class CameraMotion(
                     CameraDiagnostics.record(diagnosticSession, "frame timeout", "screenOn=true, noFramesMs=$quiet", true)
                     val reopen = reopen@{
                         if (session != mySession) return@reopen
+                        if (legacyFallback()) return@reopen
                         val facing = activeFacing
                         if (facing != null && retryRtsp(facing, sink, "no camera frames")) return@reopen
                         sink.error(
@@ -1477,7 +1909,10 @@ class CameraMotion(
                             null,
                         )
                     }
-                    if (deviceCamera?.abortStalledJpeg(lastFrameAtMs, reopen) != true) reopen()
+                    // A JPEG request sent while the stream was stopped went
+                    // out after the last frame without being late for it.
+                    val framesUntilMs = max(lastFrameAtMs, streamRestartedAtMs)
+                    if (deviceCamera?.abortStalledJpeg(framesUntilMs, reopen) != true) reopen()
                 } else {
                     Log.w(
                         TAG,
@@ -1498,6 +1933,50 @@ class CameraMotion(
         mainHandler.postDelayed(check, SUSPEND_CHECK_MS)
     }
 
+    /**
+     * Stops a HAL1 camera's analysis stream until shortly before the next
+     * frame slot (see [LegacyStreamPause]). Only while nothing reads frames
+     * between the slots: faces, hands, the camera preview, enrollment and
+     * a plugin holding the camera all do. A snapshot is a request of its
+     * own and needs no stream. One taken from an analysis frame gets the
+     * next slot's frame. Runs on [analysisExecutor] after every frame.
+     */
+    private fun stopStreamUntilNextSlot(imageAnalysis: ImageAnalysis, boundSession: Int, cameraId: String) {
+        val now = System.nanoTime()
+        val restarted = streamRestartNs
+        if (restarted != 0L) {
+            streamRestartNs = 0L
+            streamPause.noteRestart((now - restarted) / 1_000_000L)
+            if (Log.isLoggable(TAG, Log.DEBUG)) {
+                Log.d(TAG, "stream restart took ${(now - restarted) / 1_000_000L}ms, lead ${streamPause.leadMs}ms")
+            }
+        }
+        if (facesWanted || fingersWanted || previewWanted || enrollFrames || pluginFrames != null || previewUntilNs > now) return
+        val pauseMs = streamPause.pauseMs(lastProcessedNs, frameIntervalNs, now)
+        if (pauseMs == 0L) return
+        val restartAt = SystemClock.uptimeMillis() + pauseMs
+        mainHandler.post {
+            val restart = streamRestart
+            if (session != boundSession || restart == null) return@post
+            if (streamRestartedAtMs == 0L) {
+                Log.i(TAG, "camera $cameraId runs through the HAL1 compatibility layer; stopping its stream between analyzed frames")
+                CameraDiagnostics.record(diagnosticSession, "stream pause", "camera=$cameraId, slotMs=${frameIntervalNs / 1_000_000}")
+                streamRestartedAtMs = SystemClock.elapsedRealtime()
+            }
+            imageAnalysis.clearAnalyzer()
+            // A frame already on its way asks again: one restart only.
+            mainHandler.removeCallbacks(restart)
+            mainHandler.postAtTime(restart, restartAt)
+        }
+    }
+
+    /** Ends the bound session's stream stops. Main thread. */
+    private fun forgetStreamRestart() {
+        streamRestart?.let { mainHandler.removeCallbacks(it) }
+        streamRestart = null
+        streamRestartedAtMs = 0L
+    }
+
     private fun analyze(
         image: ImageProxy,
         sink: EventChannel.EventSink,
@@ -1507,8 +1986,17 @@ class CameraMotion(
             if (session != boundSession) return
             lastFrameAtMs = SystemClock.elapsedRealtime()
             deviceCamera?.captureAnalysisFrame(image)
-            if (!motionWanted && !facesWanted && !fingersWanted && !previewWanted && pluginFrames == null) return
+            if (!motionWanted && !facesWanted && !fingersWanted && !previewWanted && pluginFrames == null && !enrollFrames) return
             val now = System.nanoTime()
+            if (enrollFrames) {
+                if (!paused && now - lastEnrollNs >= ENROLL_INTERVAL_NS && !groundControl.busy(now)) {
+                    lastEnrollNs = now
+                    groundControl.prepare(image, true, false, now)?.let { look ->
+                        mainHandler.post { sink.success(look + mapOf("enroll" to true, "mirror" to boundFront)) }
+                    }
+                }
+                return
+            }
             // A plugin holding the camera is offered every frame, never
             // during a voice turn. The bridge paces and copies them.
             if (pluginFrames != null && !paused) PluginCameraFrames.offer(image, boundFront)
@@ -1519,8 +2007,12 @@ class CameraMotion(
                 lastPreviewNs = now
                 emitPreview(image, sink)
             }
-            // Drop frames that arrive before the next slot is due.
-            if (lastProcessedNs != 0L && now - lastProcessedNs < frameIntervalNs) return
+            // Drop frames that arrive before the next slot is due, except
+            // for the face looks of someone waiting for a name.
+            if (lastProcessedNs != 0L && now - lastProcessedNs < frameIntervalNs) {
+                hurriedFaceLook(image, now, sink)
+                return
+            }
             lastProcessedNs = now
 
             val grid = sampleGrid(image)
@@ -1552,7 +2044,10 @@ class CameraMotion(
             var sumDelta = 0
             for (i in 0 until CELLS) sumDelta += grid[i] - prev[i]
             val meanDelta = sumDelta / CELLS.toFloat()
-            if (palmsWanted) steerExposure(grid, now)
+            if (palmsWanted || facesWanted) steerExposure(grid, now)
+            var sumGrid = 0L
+            for (i in 0 until CELLS) sumGrid += grid[i]
+            frameMean = (sumGrid / CELLS).toInt()
 
             var changed = 0
             var rawChanged = 0
@@ -1616,8 +2111,10 @@ class CameraMotion(
             // ... and not at all while a voice interaction runs (see
             // [paused]): the turn needs the cores, and nothing the
             // detectors could find matters until it ends.
-            if ((facesWanted || palmsWanted) && !paused) {
-                val face = if (facesWanted) {
+            if ((facesWanted || (palmsWanted && !handsHeld)) && !paused) {
+                // The hand looks, unless held (see [handsHeld]).
+                val hands = fingersWanted && !handsHeld
+                val face = if (facesWanted && !remoteFaces) {
                     faceDetector ?: FaceDetector(context).also { faceDetector = it }
                 } else null
                 if (firstAnalyzedNs == 0L) firstAnalyzedNs = now
@@ -1634,14 +2131,14 @@ class CameraMotion(
                 // 20 or more in every measured raise; at a pinned frame rate
                 // the noise model settles so low that pixel jitter of 1 or 2
                 // trips 8 to 10 cells, so the magnitude has to be real too.
-                val bigChange = palmsWanted && !illumination && changed >= BURST_CELLS &&
+                val bigChange = hands && !illumination && changed >= BURST_CELLS &&
                     changedMagnitude / changed >= BURST_MAGNITUDE
                 if (bigChange) {
                     if (lastBigChangeNs == 0L || now - lastBigChangeNs > PALM_ENTRY_GAP_NS) {
                         entryStartNs = now
                     }
                     lastBigChangeNs = now
-                    noteActivity(cx0, cy0, cx1, cy1, image.imageInfo.rotationDegrees)
+                    noteActivity(cx0, cy0, cx1, cy1, CameraRotation.of(image))
                 }
                 val entering = lastBigChangeNs != 0L && now - lastBigChangeNs <= PALM_ENTRY_NS
                 val sprinting = palmCount > 0 && now - presenceSinceNs <= PALM_SPRINT_NS
@@ -1650,12 +2147,17 @@ class CameraMotion(
                 // by their latency, and the landmark stage keeps the
                 // looks from costing anything but time.
                 val duty = when {
-                    sprinting || (fingersWanted && (entering || palmCount > 0)) -> PALM_SPRINT_DUTY
+                    sprinting || (hands && (entering || palmCount > 0)) -> PALM_SPRINT_DUTY
                     palmCount > 0 || entering -> PALM_ACTIVE_DUTY
                     else -> VISION_DUTY
                 }
                 val paced = (costMs * 1_000_000L * duty).toLong()
-                visionIntervalNs = max(VISION_MIN_INTERVAL_NS, paced)
+                // Someone in view whom Face Recognition has not named yet
+                // is looked at faster (see GroundControlVision.hurried).
+                val floor = if (remoteFaces && groundControl.hurried(now)) {
+                    GroundControlVision.UNNAMED_INTERVAL_NS
+                } else VISION_MIN_INTERVAL_NS
+                visionIntervalNs = max(floor, max(paced, if (remoteFaces) groundControl.faceIntervalNs else 0L))
                 val due = now - lastVisionRunNs >= visionIntervalNs
                 val burst = !due && burstCredit && bigChange &&
                     now - lastVisionRunNs >= VISION_MIN_INTERVAL_NS
@@ -1667,14 +2169,18 @@ class CameraMotion(
                 // past that window before a look confirmed it, still gets
                 // its paced looks while anything at all changed recently:
                 // gating on the large change alone missed half the shows.
-                val worthIt = if (fingersWanted) {
+                val worthIt = if (hands) {
                     entering || palmCount > 0 || now - lastActivityNs <= window
                 } else {
                     now - lastActivityNs <= window ||
                         now - lastSightingNs <= window ||
                         now - firstAnalyzedNs <= window
                 }
-                if (fingersWanted && worthIt) {
+                // With Vision Match the due looks go to Ground Control as one
+                // frame, after the same gate, at most one waiting at a time.
+                var remoteFace = false
+                var remoteHand = false
+                if (hands && worthIt) {
                     // The tracker's graph runs on several cores per frame
                     // (145% of one core when offered every frame), so
                     // frames are offered at a pace: four a second while a
@@ -1684,15 +2190,42 @@ class CameraMotion(
                     // gesture's latency is made of, and the user chose that
                     // over the cores it costs while someone is in view.
                     val feedEvery = if (palmCount > 0 || entering) HAND_FEED_TRACKED_NS else HAND_FEED_IDLE_NS
-                    if (now - lastHandFeedNs >= feedEvery) {
+                    if (remoteHands) {
+                        if (now - lastHandFeedNs >= max(feedEvery, groundControl.handIntervalNs) &&
+                            !groundControl.busy(now)
+                        ) {
+                            lastHandFeedNs = now
+                            remoteHand = true
+                        }
+                    } else if (now - lastHandFeedNs >= feedEvery) {
                         lastHandFeedNs = now
                         if (feedHands(image, now)) lastSightingNs = now
                     }
                 }
-                if (face != null && (due || burst) && worthIt) {
+                // Someone touched a screensaver that waits for a face, or
+                // the face light is on: the looks go on with nothing moving
+                // (see [nudgeVision]).
+                val nudged = now < nudgeUntilNs
+                if (face != null && (due || burst) && (worthIt || nudged)) {
                     burstCredit = !burst
                     lastVisionRunNs = now
                     if (detectFace(face, image, now, sink)) lastSightingNs = now
+                }
+                // Look for faces in the dark: a paced look with the gate
+                // shut (see [darkLookDue]).
+                val dark = remoteFaces && facesWanted &&
+                    darkLookDue(darkLooks, frameMean, now - lastVisionRunNs)
+                if (remoteFaces && facesWanted && (((due || burst) && (worthIt || nudged)) || dark) &&
+                    !groundControl.busy(now)
+                ) {
+                    burstCredit = !burst
+                    lastVisionRunNs = now
+                    remoteFace = true
+                }
+                if (remoteFace || remoteHand) {
+                    groundControl.prepare(image, remoteFace, remoteHand, now)?.let { look ->
+                        mainHandler.post { sink.success(look) }
+                    }
                 }
             }
 
@@ -1731,6 +2264,57 @@ class CameraMotion(
      * [PREVIEW_DUTY]). Nothing in here may take the kiosk down: it runs
      * on the analyzer's thread, so a failing frame is a skipped frame.
      */
+    /** Updates the session's analysis rotation as the display turns. Main thread. */
+    private var rotationListener: DisplayManager.DisplayListener? = null
+
+    private fun followDisplayRotation(
+        mySession: Int,
+        imageAnalysis: ImageAnalysis?,
+        analysisPreview: androidx.camera.core.Preview? = null,
+    ) {
+        stopFollowingDisplayRotation()
+        if (imageAnalysis == null && analysisPreview == null) return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(id: Int) {}
+            override fun onDisplayRemoved(id: Int) {}
+            override fun onDisplayChanged(id: Int) {
+                if (session != mySession) return
+                val rotation = currentDisplayRotation()
+                var updated = false
+                if (imageAnalysis != null && imageAnalysis.targetRotation != rotation) {
+                    imageAnalysis.targetRotation = rotation
+                    updated = true
+                }
+                if (analysisPreview != null && analysisPreview.targetRotation != rotation) {
+                    analysisPreview.targetRotation = rotation
+                    updated = true
+                }
+                if (updated) Log.i(TAG, "analysis rotation follows the display: $rotation")
+            }
+        }
+        try {
+            (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
+                .registerDisplayListener(listener, mainHandler)
+            rotationListener = listener
+        } catch (e: Exception) {
+            Log.w(TAG, "display rotation not followed: $e")
+        }
+    }
+
+    private fun stopFollowingDisplayRotation() {
+        val listener = rotationListener ?: return
+        rotationListener = null
+        try {
+            (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(listener)
+        } catch (_: Exception) {}
+    }
+
+    /** The default display's rotation now, ROTATION_0 when it can't be read. */
+    private fun currentDisplayRotation(): Int = try {
+        @Suppress("DEPRECATION")
+        (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.rotation
+    } catch (_: Exception) { Surface.ROTATION_0 }
+
     private fun emitPreview(image: ImageProxy, sink: EventChannel.EventSink) {
         try {
             val startNs = SystemClock.elapsedRealtimeNanos()
@@ -1741,7 +2325,7 @@ class CameraMotion(
             val bytes = out.toByteArray()
             val costNs = SystemClock.elapsedRealtimeNanos() - startNs
             previewIntervalNs = max(PREVIEW_MIN_INTERVAL_NS, costNs * PREVIEW_DUTY)
-            val rotation = image.imageInfo.rotationDegrees
+            val rotation = CameraRotation.of(image)
             val mirror = boundFront
             mainHandler.post {
                 sink.success(mapOf("preview" to bytes, "rotation" to rotation, "mirror" to mirror))
@@ -1767,7 +2351,15 @@ class CameraMotion(
         now: Long,
         sink: EventChannel.EventSink,
     ): Boolean {
-        val face = detector.detect(image, image.imageInfo.rotationDegrees) ?: return false
+        val sighting = detector.detect(image, CameraRotation.of(image))
+        val nearest = sighting?.nearest
+        reportFacePosition(
+            nearest?.let {
+                facePosition(it.x, it.y, it.boxWidth, it.boxHeight, it.frontal, it.score)
+            },
+            sink,
+        )
+        val face = sighting?.frontal ?: return false
         Log.d(
             TAG,
             "face: width=${"%.2f".format(face.width)} score=${"%.2f".format(face.score)} " +
@@ -1778,6 +2370,95 @@ class CameraMotion(
         lastFaceEmitNs = now
         mainHandler.post { sink.success(mapOf("face" to face.width.toDouble())) }
         return true
+    }
+
+    /**
+     * Where the largest face in view is, for pages that follow the person
+     * (the JavaScript API's face-position event), on every run that looks
+     * for faces: {"facePosition": {x, y, width, height, frontal, score}},
+     * or {"facePosition": null} once when the face is gone. Not gated by
+     * the Face sensitivity or the sighting rate limit: the runs are paced
+     * already. The box is mirrored for a camera facing the person, so x
+     * runs the way the person moves in front of the screen.
+     */
+    private fun reportFacePosition(position: Map<String, Any>?, sink: EventChannel.EventSink) {
+        if (position == null && !facePositionShown) return
+        facePositionShown = position != null
+        mainHandler.post { sink.success(mapOf("facePosition" to position)) }
+    }
+
+    private fun facePosition(
+        x: Float,
+        y: Float,
+        width: Float,
+        height: Float,
+        frontal: Boolean,
+        score: Float,
+    ): Map<String, Any> = mapOf(
+        "x" to (if (boundFront) 1f - x else x).toDouble(),
+        "y" to y.toDouble(),
+        "width" to width.toDouble(),
+        "height" to height.toDouble(),
+        "frontal" to frontal,
+        "score" to score.toDouble(),
+    )
+
+    /**
+     * Vision Match with Face Recognition: a face look from a frame between
+     * two analysis slots, while someone in view waits for a name (see
+     * [GroundControlVision.hurried]). The slots are as far apart as the
+     * Motion frame rate asks, half a second by default, which is the pace
+     * the faster looks are there to beat. Nothing else reads this frame:
+     * the motion grid keeps its own rate. With the hand looks on Ground
+     * Control the slots are a quarter second apart already and a face look
+     * rides with a hand look there, so none is sent from here: one waiting
+     * for its answer would hold up the hand look of the next slot.
+     */
+    private fun hurriedFaceLook(image: ImageProxy, now: Long, sink: EventChannel.EventSink) {
+        if (!remoteFaces || !facesWanted || paused) return
+        if (remoteHands && fingersWanted && !handsHeld) return
+        if (!groundControl.hurried(now)) return
+        val every = max(GroundControlVision.UNNAMED_INTERVAL_NS, groundControl.faceIntervalNs)
+        if (now - lastVisionRunNs < every || groundControl.busy(now)) return
+        lastVisionRunNs = now
+        groundControl.prepare(image, true, false, now)?.let { look ->
+            mainHandler.post { sink.success(look) }
+        }
+    }
+
+    /**
+     * Vision Match: Ground Control's answer to a look, on the analyzer
+     * thread. Faces go through the same size check and rate limit as the
+     * on-device detector's, the hand through [onHandResult]. A failed look
+     * ("failed": true) only frees the slot for the next one.
+     */
+    private fun onGroundControlLook(args: Map<*, *>) {
+        val id = (args["id"] as? Number)?.toInt() ?: return
+        val look = groundControl.answered(id) ?: return
+        if (paused || args["failed"] == true) return
+        val now = System.nanoTime()
+        val sink = activeSink ?: return
+        if (look.face) {
+            val faces = args["faces"] as? List<*> ?: emptyList<Any>()
+            if (faces.isNotEmpty()) lastSightingNs = now
+            reportFacePosition(GroundControlVision.nearest(faces)?.let {
+                facePosition(it.x, it.y, it.width, it.height, it.frontal, it.score)
+            }, sink)
+            groundControl.faceLook(faces.isNotEmpty(), GroundControlVision.nobodyNamed(args), now)
+            val width = GroundControlVision.frontalWidth(faces, look.uprightWidth, look.uprightHeight)
+            if (width != null) {
+                Log.d(TAG, "face (Ground Control): width=${"%.2f".format(width)}")
+                if (width >= faceMinWidth && now - lastFaceEmitNs >= EMIT_INTERVAL_NS) {
+                    lastFaceEmitNs = now
+                    mainHandler.post { sink.success(mapOf("face" to width.toDouble())) }
+                }
+            }
+        }
+        if (look.hands) {
+            val (hands, read) = GroundControlVision.handReport(args["hand"] as? Map<*, *>)
+            onHandResult(hands, read, look.sentAtNs)
+            if (palmCount > 0) lastSightingNs = now
+        }
     }
 
     /**
@@ -1807,7 +2488,7 @@ class CameraMotion(
                     handCropSide = 0f
                 }
             }
-            tracker.feed(image, image.imageInfo.rotationDegrees, now, handCropU, handCropV, handCropSide)
+            tracker.feed(image, CameraRotation.of(image), now, handCropU, handCropV, handCropSide)
         } catch (e: Throwable) {
             // Nothing in here may take the analyzer down (a missing native
             // library on some ABI would surface here as an Error).
@@ -1839,7 +2520,7 @@ class CameraMotion(
         val sink = activeSink ?: return
         // A result the tracker still had in flight at the pause would
         // resurrect the presence clearPresence just forgot.
-        if (paused) return
+        if (paused || handsHeld) return
         val now = System.nanoTime()
         var fingers = -1
         if (hands > 0 && read != null) {
@@ -1942,9 +2623,31 @@ class CameraMotion(
         var wanted = exposureIndex
         if (mean < EXPOSURE_DARK && exposureIndex < range.upper) wanted = minOf(range.upper, exposureIndex + perEv)
         if (mean > EXPOSURE_BRIGHT && exposureIndex > 0) wanted = maxOf(0, exposureIndex - perEv)
-        if (wanted == exposureIndex) return
+        if (wanted == exposureIndex) {
+            // Still dark with nothing left to add: the one line that says
+            // compensation was not enough on this camera. Written on the
+            // third check, once auto exposure has had time to settle on
+            // the last step.
+            if (mean < EXPOSURE_DARK && exposureIndex > 0) {
+                if (++exposureDarkAtTop == EXPOSURE_LIMIT_CHECKS) {
+                    CameraDiagnostics.record(diagnosticSession, "exposure limit",
+                        "frame mean $mean of 255 at the highest compensation, index $exposureIndex " +
+                            "(step $step EV)")
+                }
+            } else {
+                exposureDarkAtTop = 0
+            }
+            return
+        }
+        exposureDarkAtTop = 0
         exposureIndex = wanted
         Log.i(TAG, "exposure: frame mean $mean, compensation index $wanted of ${range.lower}..${range.upper}")
+        if (exposureRecords < EXPOSURE_RECORD_LIMIT) {
+            exposureRecords++
+            CameraDiagnostics.record(diagnosticSession, "exposure",
+                "frame mean $mean of 255, compensation index $wanted of ${range.lower}..${range.upper} " +
+                    "(step $step EV)")
+        }
         mainHandler.post {
             try {
                 camera.cameraControl.setExposureCompensationIndex(wanted)
@@ -1956,6 +2659,7 @@ class CameraMotion(
 
     /** Fresh gate and presence state for a (re)bound session. */
     private fun resetVisionGate() {
+        groundControl.reset()
         lastActivityNs = 0L
         lastVisionRunNs = 0L
         lastSightingNs = 0L
@@ -2001,12 +2705,15 @@ class CameraMotion(
         // The teardown half of onCancel; start() bumps the session, so
         // callbacks of the torn-down bind die on their session checks.
         boundCamera?.let { closingCamera = it.cameraInfo }
+        previewAnalysis?.let { closingPreviewAnalysis = it }
+        previewAnalysis = null
         boundCamera = null
         deviceCamera?.sharedCapture = null
         deviceCamera?.sharedVideoSnapshot = null
         deviceCamera?.clearSharedAnalysis()
         deviceCamera?.sharedDiagnosticSession = null
         deviceCamera?.motionSessionActive = false
+        forgetStreamRestart()
         analysis?.clearAnalyzer()
         lifecycle?.destroy()
         lifecycle = null
@@ -2041,7 +2748,7 @@ class CameraMotion(
      */
     @OptIn(ExperimentalCamera2Interop::class)
     private fun applyLowLightExposure(
-        builder: ImageAnalysis.Builder,
+        builder: androidx.camera.core.ExtendableBuilder<*>,
         cameraProvider: ProcessCameraProvider,
         selector: CameraSelector,
     ) {
@@ -2232,6 +2939,7 @@ class CameraMotion(
         session++
         boundCamera?.let { closingCamera = it.cameraInfo }
         rtspEncoder?.let { closingEncoder = it }
+        previewAnalysis?.let { closingPreviewAnalysis = it }
         if (boundRtsp && boundRtspServer?.demand == true) {
             boundRtspServer?.resetVideo(keepPendingRtspClients)
         }
@@ -2242,11 +2950,14 @@ class CameraMotion(
         deviceCamera?.sharedDiagnosticSession = null
         deviceCamera?.motionSessionActive = false
         boundCamera = null
+        stopFollowingDisplayRotation()
+        forgetStreamRestart()
         analysis?.clearAnalyzer()
         lifecycle?.destroy()
         lifecycle = null
         provider?.unbindAll()
         analysis = null
+        previewAnalysis = null
         rtspEncoder = null
         boundRtsp = false
         boundRtspServer = null

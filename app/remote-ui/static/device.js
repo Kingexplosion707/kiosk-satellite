@@ -199,6 +199,75 @@ function renderUploadInstall(panel) {
   }).catch(() => {});
 }
 
+/* ---- Battery Saver Mode ---- */
+export const BATTERY_SAVER_DOCS_URL =
+  'https://kiosksatellite.com/docs/battery-saver/';
+
+let stopBatterySaverWatch = null;
+
+export function renderBatterySaverPage(panel) {
+  stopBatterySaverWatch?.();
+  stopBatterySaverWatch = null;
+  if (!panel) return;
+
+  const masterRow = panel.querySelector('[data-key="battery_saver.enabled"]');
+  const topCard = masterRow?.closest('.card');
+  const statusCard = document.createElement('div');
+  statusCard.className = 'card';
+  statusCard.style.display = 'none';
+  if (topCard) topCard.after(statusCard);
+
+  const docsCard = document.createElement('div');
+  docsCard.className = 'card';
+  const docs = readOnlyRow(
+    deviceText('Battery Saver Mode guide'),
+    deviceText('Read how each lock and background option behaves across Android manufacturers.'),
+    '',
+  );
+  docs.querySelector('span').remove();
+  docs.dataset.searchId = 'x:battery_saver_docs';
+  const link = document.createElement('a');
+  link.className = 'btn-ghost';
+  link.textContent = deviceText('Open guide');
+  link.href = BATTERY_SAVER_DOCS_URL;
+  link.target = '_blank';
+  link.rel = 'noreferrer';
+  docs.appendChild(link);
+  docsCard.appendChild(docs);
+  panel.appendChild(docsCard);
+
+  const paintStatus = (st) => {
+    if (!st || !st.enabled) {
+      statusCard.style.display = 'none';
+      statusCard.replaceChildren();
+      return;
+    }
+    statusCard.style.display = '';
+    const paused = st.pausedWhilePlugged === true;
+    const levelSuffix = st.batteryLevel != null ? ` (${st.batteryLevel}%)` : '';
+    const row = readOnlyRow(
+      `${deviceText('Battery Saver status')}${levelSuffix}`,
+      paused
+        ? deviceText('Paused while plugged in at or above the minimum battery level.')
+        : deviceText('Active. Selected locks and background features follow Battery Saver Mode.'),
+      paused ? deviceText('Paused') : deviceText('Active'),
+    );
+    statusCard.replaceChildren(row);
+  };
+
+  const refresh = async () => {
+    try {
+      const r = await cmd('getBatterySaverStatus');
+      paintStatus(r?.ok ? r.data : null);
+    } catch (_) {
+      paintStatus(null);
+    }
+  };
+
+  stopBatterySaverWatch = watchUpdates(['batterySaver', 'settings'], refresh, { owner: panel });
+  refresh();
+}
+
 /* ---- Device Info ---- */
 // What this device is and what it is doing, read fresh each time the tab is
 // opened. Everything here comes from the device itself; nothing is inferred
@@ -308,9 +377,14 @@ export async function loadDeviceInfo() {
     [deviceText('Screen brightness'), info?.brightness == null ? '-'
       : `${Math.round(info.brightness * 100)}% (${Math.round(info.brightness * 255)}/255)`],
     [deviceText('Screen status'), yn(screenOn)],
+    // The logical size first, as native dashboards and their editor give
+    // it, then the panel's pixels and scale.
     [deviceText('Screen size'), det?.screen?.width == null ? '-'
-      : `${det.screen.width}x${det.screen.height} px` +
-        (det.screen.density ? ` @${det.screen.density}x` : '')],
+      : det.screen.density
+        ? `${Math.round(det.screen.width / det.screen.density)} × ` +
+          `${Math.round(det.screen.height / det.screen.density)} ` +
+          `(${det.screen.width} × ${det.screen.height} px @${+det.screen.density.toFixed(2)}x)`
+        : `${det.screen.width} × ${det.screen.height} px`],
     [deviceText('RAM (free/total)'), pair(mb(det?.ram?.free), mb(det?.ram?.total), 'MB') +
       (det?.ram?.low ? `, ${deviceText('low')}` : '')],
     [deviceText('Internal storage (free/total)'),
@@ -568,7 +642,14 @@ export function attachUpdateInstall(btn, getUpdate) {
   btn.onclick = () => {
     const upd = getUpdate();
     if (!upd?.availableVersion) return;
-    releaseNotesModal(upd.availableVersion, upd.availableNotes, 'aboutInstallHelp', () => run(upd));
+    // The hint answers where the install is confirmed the way the
+    // Overview's notice does: a kiosk that installs silently has no
+    // confirmation and a device without a screen has nowhere to show one
+    // (#1809).
+    const hintId = upd.silent ? 'overviewInstallSilentHelp'
+      : isHeadless() ? 'overviewInstallHeadlessHelp' : 'aboutInstallHelp';
+    releaseNotesModal(upd.availableVersion, upd.availableNotes, hintId, () => run(upd),
+      {version: upd.availableVersion});
   };
   // A download already in flight when this tab renders (started from the
   // device, or the page reloaded mid-download): attach to it right away
@@ -578,8 +659,9 @@ export function attachUpdateInstall(btn, getUpdate) {
 }
 
 /* The release notes of an update about to be installed, with a hint
-   under them and Cancel and Update buttons. Update calls onOk. */
-function releaseNotesModal(version, notesText, hintId, onOk) {
+   under them and Cancel and Update buttons. Update calls onOk.
+   hintValues fills the hint's placeholders. */
+function releaseNotesModal(version, notesText, hintId, onOk, hintValues = {}) {
   const shell = modalShell({
     title: t('drawerUpdateTo', {version}),
     width: 520,
@@ -615,7 +697,7 @@ function releaseNotesModal(version, notesText, hintId, onOk) {
   }
   // The hint stays visible under the notes, above the fixed actions.
   const hint = document.createElement('div');
-  setAboutLabel(hint, hintId);
+  setAboutLabel(hint, hintId, hintValues);
   hint.style.cssText =
     'flex:none; margin:14px 0 0; font-size:12.5px; color:var(--muted);';
   shell.card.insertBefore(hint, shell.foot);
@@ -824,8 +906,8 @@ export async function loadAboutInfo() {
 
   // Which build this is decides where its logs go: a release build reports
   // to this page and stays silent on logcat.
-  // The version doubles as a manual "check now" (the periodic check runs
-  // only twice a day): tap it, the tab re-renders with the outcome.
+  // The version doubles as a manual "check now" (the scheduled check runs
+  // twice a day at most): tap it, the tab re-renders with the outcome.
   const versionEl = document.createElement('a');
   versionEl.textContent = `${or(info?.appVersion)} (${or(info?.buildNumber, '-')})`;
   versionEl.href = '#';

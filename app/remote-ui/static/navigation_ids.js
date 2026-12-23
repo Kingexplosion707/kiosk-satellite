@@ -72,11 +72,19 @@ export const navigationMessageIds = {
   "Household": "settingsGroupHousehold",
   "Kiosk Satellite": "settingsGroupKioskSatellite",
   "Navigation": "settingsMenuNavigation",
-  "Classic or Compass": "settingsMenuNavigationSummary",
   "Navigation style": "navigationStyleSection",
   "Compass layout": "navigationLayoutSection",
   "Compass options": "navigationOptionsSection",
   "Full screen view, pills, shared timers": "settingsMenuTimersSummary",
   "Ground Control": "settingsMenuGroundControl",
-  "Voice Match on a capable machine": "settingsMenuGroundControlSummary"
+  "Voice Match and Vision Match": "settingsMenuGroundControlFeatures",
+  "Flashlight": "cameraFlashlightHeading",
+  "Native Dashboards": "settingsMenuNativeDashboards",
+  "Dashboards and user interface": "settingsMenuNativeDashboardsSummary",
+  "To-do": "todoTitle",
+  "To-do lists from Home Assistant": "settingsMenuTodoSummary",
+  "Users & Roles": "usersTitle",
+  "Local users, roles and account links": "settingsMenuUsersSummary",
+  "Compass layout and Quick Controls": "settingsMenuNavigationSummaryQc",
+  "Profile Switching on This Kiosk": "usersSectionThisKiosk"
 };

@@ -6,6 +6,10 @@
   "settingCalendarWeekStartAppLanguageDescription": "Как в языке приложения, если не задано иное.",
   "settingCalendarWeatherEntityTitle": "Погода",
   "settingCalendarWeatherEntityDescription": "Добавляет прогноз к каждому дню.",
+  "settingCalendarShowTodoTitle": "Показывать списки дел",
+  "settingCalendarShowTodoDescription": "Добавляет списки дел в календарь.",
+  "settingCalendarTodoListsTitle": "Списки",
+  "settingCalendarTodoListsDescription": "Списки дел, которые показывает календарь.",
   "settingCalendarAllowEditTitle": "Разрешить добавлять и изменять события",
   "settingCalendarAllowEditDescription": "Добавляет в календарь кнопки Новое событие и Изменить.",
   "settingCalendarAllowDeleteTitle": "Разрешить удалять события",
@@ -23,5 +27,7 @@
   "calendarIdle2Minutes": "2 минуты",
   "settingsMenuCalendar": "Календарь",
   "settingsMenuCalendarSummary": "Семейные календари из Home Assistant",
-  "fleetTheCalendarsHiddenWithTheirChips": "календари, скрытые их метками"
+  "fleetTheCalendarsHiddenWithTheirChips": "календари, скрытые их метками",
+  "settingCalendarFaceFocusTitle": "Выделять того, кто у киоска",
+  "settingCalendarFaceFocusDescription": "Обводит значок человека у киоска, ставит его колонку первой в виде «День» и выбирает его календарь для новых событий."
 }

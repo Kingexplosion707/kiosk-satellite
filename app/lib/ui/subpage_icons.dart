@@ -18,6 +18,8 @@ import 'mdi_icon.dart';
 /// would flatten the hierarchy.
 const Map<String, Object> subpageIcons = {
   'Localization Credits': Icons.translate_outlined,
+  // Native Dashboards: the skin, sizes, haptics and tap sounds.
+  'Native Dashboards/User Interface': Icons.tune_outlined,
   // Home Assistant.
   'User Interface': Icons.dashboard_customize_outlined,
   'Theme': Icons.palette_outlined,
@@ -34,8 +36,9 @@ const Map<String, Object> subpageIcons = {
   'Appearance': Icons.brush_outlined,
   'Assistant': Icons.forum_outlined,
   'Realtime': Icons.graphic_eq_rounded,
-  'Ground Control Voice Match': Icons.record_voice_over_outlined,
+  'Voice Match': Icons.record_voice_over_outlined,
   'Conversation': Icons.chat_bubble_outline,
+  'Companion screens': Icons.connected_tv_outlined,
   'Wake word diagnostics': Icons.troubleshoot_outlined,
   // Screen & Audio.
   'Microphone settings': Icons.mic_none_outlined,
@@ -60,6 +63,7 @@ const Map<String, Object> subpageIcons = {
   'Motion Detection': Icons.directions_walk,
   'Motion Sensor': Icons.directions_walk,
   'Person Sensor': Icons.sensor_occupied_outlined,
+  'Vision Match': Icons.visibility_outlined,
   'Face Detection': Icons.face_outlined,
   'Proximity Detection': Icons.sensors,
   'Person Detection': Icons.sensor_occupied_outlined,
@@ -81,11 +85,15 @@ const Map<String, Object> subpageIcons = {
   'Bluetooth Proxy': Icons.bluetooth,
   'GPS Sensor': Icons.location_on_outlined,
   'Advanced settings': Icons.tune_outlined,
-  // Kiosk.
-  'Allowed Actions': Icons.checklist,
+  // Timers.
+  'Full screen view': Icons.fullscreen,
+  'Pills': Icons.picture_in_picture_alt_outlined,
+  'Shared timers': Icons.share_outlined,
+  'When a timer ends': Icons.notifications_active_outlined,
   // Device.
   'Kiosk Satellite Service': Icons.bolt_outlined,
   'Remote Administration': Icons.computer_outlined,
+  'Battery Saver Mode': Icons.battery_saver_outlined,
   'TLS': Icons.lock_outline,
   'Updates': Icons.update_outlined,
   'Shizuku': Icons.admin_panel_settings_outlined,

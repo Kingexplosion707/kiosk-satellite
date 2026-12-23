@@ -161,6 +161,80 @@ void main() {
     });
   }
 
+  testWidgets('a Month title takes a second line where its day has room', (
+    tester,
+  ) async {
+    final c = await container();
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final now = DateTime.now();
+    DateTime at(int day, int h) => DateTime(now.year, now.month, day, h);
+    CalendarEvent e(String title, DateTime start, {bool allDay = false}) =>
+        CalendarEvent(
+          summary: title,
+          start: start,
+          end: allDay ? addDays(start, 1) : start.add(const Duration(hours: 1)),
+          allDay: allDay,
+          calendars: const ['calendar.leo'],
+        );
+    final events = [
+      // Quiet days: the long titles wrap, the short one has no need to.
+      e('Roomy planning day', at(9, 0), allDay: true),
+      e('Roomy house meeting', at(10, 8)),
+      e('Gym', at(10, 18)),
+      // A day that drops events keeps every title on one line.
+      for (var i = 0; i < 8; i++) e('Crowded house meeting $i', at(11, 8 + i)),
+      // More long titles than the day has room to wrap: the first ones
+      // get the second line.
+      for (var i = 0; i < 3; i++) e('Tight house meeting $i', at(12, 8 + i)),
+    ]..sort(compareEvents);
+    c.calendar.opening = (view: 'month', date: null);
+    c.calendar.visible.value = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Stack(children: [CalendarOverlay(container: c)]),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    c.calendar.snapshot.value = CalendarSnapshot(
+      events: events,
+      link: CalendarLink.live,
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(tester.takeException(), isNull);
+
+    Finder title(String text) => find.textContaining(text, findRichText: true);
+    int lines(String text) => tester.widget<RichText>(title(text)).maxLines!;
+    double height(String text) => tester.getSize(title(text)).height;
+
+    expect(lines('Roomy planning day'), 2);
+    expect(lines('Roomy house meeting'), 2);
+    expect(lines('Gym'), 1);
+    expect(height('Roomy house meeting'), greaterThan(height('Gym') * 1.5));
+    // The time leads the first line and the title runs on under it.
+    expect(
+      tester.widget<RichText>(title('Roomy house meeting')).text.toPlainText(),
+      startsWith('8'),
+    );
+
+    expect(find.textContaining('more'), findsOneWidget);
+    expect(title('Crowded house meeting 0'), findsOneWidget);
+    for (final text in tester.widgetList<RichText>(
+      title('Crowded house meeting'),
+    )) {
+      expect(text.maxLines, 1);
+    }
+
+    final tight = [for (var i = 0; i < 3; i++) lines('Tight house meeting $i')];
+    expect(tight.first, 2);
+    expect(tight.last, 1);
+    expect([...tight]..sort((a, b) => b.compareTo(a)), tight);
+    await letGo(tester, c);
+  });
+
   for (final (name, size) in [
     ('a tablet', const Size(1280, 800)),
     ('an Echo Show 5', const Size(960, 480)),
@@ -330,6 +404,193 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 61));
+  });
+
+  group('Focus on who is at the kiosk', () {
+    Future<AppContainer> recognizing(WidgetTester tester, String view) async {
+      final c = await container();
+      for (final key in [
+        defs.groundControlEnabled,
+        defs.cameraEnabled,
+        defs.visionMatchEnabled,
+        defs.calendarAllowEdit,
+      ]) {
+        await c.settings.set(key, true);
+      }
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      c.calendar.opening = (view: view, date: null);
+      c.calendar.visible.value = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Stack(children: [CalendarOverlay(container: c)]),
+          ),
+        ),
+      );
+      c.calendar.snapshot.value = CalendarSnapshot(
+        events: _week(),
+        link: CalendarLink.live,
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      return c;
+    }
+
+    // The lane headers sit under the chips in the top bar.
+    double laneX(WidgetTester tester, String name) => tester
+        .getTopLeft(
+          find
+              .text(name)
+              .evaluate()
+              .map((e) => find.byWidget(e.widget))
+              .firstWhere((f) => tester.getTopLeft(f).dy > 100),
+        )
+        .dx;
+
+    void maya(AppContainer c, {List<String> also = const []}) => c.bus.publish(
+      FaceInViewChanged(
+        id: 'm1',
+        name: 'Maya',
+        people: [
+          (id: 'm1', name: 'Maya'),
+          for (final id in also) (id: id, name: 'Leo'),
+        ],
+      ),
+    );
+
+    testWidgets('the person at the kiosk gets the first lane and a ring', (
+      tester,
+    ) async {
+      final c = await recognizing(tester, 'day');
+      expect(laneX(tester, 'Leo'), lessThan(laneX(tester, 'Maya')));
+      expect(find.byType(CalendarFaceIcon), findsNothing);
+      maya(c);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(laneX(tester, 'Maya'), lessThan(laneX(tester, 'Leo')));
+      // On her chip and her lane.
+      expect(find.byType(CalendarFaceIcon), findsNWidgets(2));
+      final chip = tester.widget<CalendarChip>(
+        find.widgetWithText(CalendarChip, 'Maya'),
+      );
+      expect(chip.ring, isNotNull);
+      // Leo in view too: his lane follows hers.
+      maya(c, also: ['l1']);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(laneX(tester, 'Maya'), lessThan(laneX(tester, 'Leo')));
+      expect(laneX(tester, 'Leo'), lessThan(laneX(tester, 'Sam')));
+      expect(tester.takeException(), isNull);
+      await letGo(tester, c);
+    });
+
+    testWidgets('the action card is asked for once per person at the kiosk', (
+      tester,
+    ) async {
+      final c = await recognizing(tester, 'day');
+      final focused = <FaceCalendarFocused>[];
+      final heard = c.bus.on<FaceCalendarFocused>().listen(focused.add);
+      addTearDown(heard.cancel);
+      maya(c);
+      await tester.pump(const Duration(milliseconds: 50));
+      // Leo comes into view: Maya is still the person at the kiosk.
+      maya(c, also: ['l1']);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect([for (final e in focused) e.name], ['Maya']);
+      expect(focused.single.id, 'm1');
+      // Opened again with Maya there, as open() does on an open calendar:
+      // the card again.
+      c.calendar.reopened.value++;
+      await tester.pump(const Duration(milliseconds: 50));
+      expect([for (final e in focused) e.name], ['Maya', 'Maya']);
+      await letGo(tester, c);
+    });
+
+    testWidgets('nothing moves under a finger', (tester) async {
+      final c = await recognizing(tester, 'day');
+      // A touch on Leo's lane header, which does nothing else.
+      await tester.tapAt(
+        Offset(
+          laneX(tester, 'Leo') + 4,
+          tester.getCenter(find.text('Leo').last).dy,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      maya(c);
+      await tester.pump(const Duration(seconds: 1));
+      expect(laneX(tester, 'Leo'), lessThan(laneX(tester, 'Maya')));
+      await tester.pump(const Duration(seconds: 5));
+      expect(laneX(tester, 'Maya'), lessThan(laneX(tester, 'Leo')));
+      await letGo(tester, c);
+    });
+
+    testWidgets('New event starts on the calendar of the person at the '
+        'kiosk', (tester) async {
+      final c = await recognizing(tester, 'week');
+      maya(c);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(find.text('New event'));
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      final picked = {
+        for (final chip in tester.widgetList<CalendarChip>(
+          find.descendant(
+            of: find.byType(Dialog),
+            matching: find.byType(CalendarChip),
+          ),
+        ))
+          chip.label: chip.on,
+      };
+      expect(picked, {'Leo': false, 'Sam': false, 'Maya': true});
+      await tester.tap(find.text('Cancel'));
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await letGo(tester, c);
+    });
+
+    testWidgets('Up next is the person at the kiosk\'s', (tester) async {
+      final c = await recognizing(tester, 'schedule');
+      final now = DateTime.now();
+      final left = addDays(dateOnly(now), 1).difference(now);
+      c.calendar.snapshot.value = CalendarSnapshot(
+        events: [
+          CalendarEvent(
+            summary: 'Soon for Leo',
+            start: now.add(left ~/ 4),
+            end: now.add(left ~/ 3),
+            allDay: false,
+            calendars: const ['calendar.leo'],
+          ),
+          CalendarEvent(
+            summary: 'Later for Maya',
+            start: now.add(left ~/ 2),
+            end: now.add(left * 2 ~/ 3),
+            allDay: false,
+            calendars: const ['calendar.maya'],
+          ),
+        ],
+        link: CalendarLink.live,
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('UP NEXT'), findsOneWidget);
+      maya(c);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('UP NEXT FOR MAYA'), findsOneWidget);
+      // Leo's event moves to Later today.
+      expect(find.text('Soon for Leo'), findsWidgets);
+      await letGo(tester, c);
+    });
+
+    testWidgets('off, nobody known changes anything', (tester) async {
+      final c = await recognizing(tester, 'day');
+      await c.settings.set(defs.calendarFaceFocus, false);
+      maya(c);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(laneX(tester, 'Leo'), lessThan(laneX(tester, 'Maya')));
+      expect(find.byType(CalendarFaceIcon), findsNothing);
+      await letGo(tester, c);
+    });
   });
 
   testWidgets('a hidden chip takes its calendar off the screen', (
@@ -587,6 +848,14 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.text('Nothing planned this week'), findsOneWidget);
     expect(find.text('Nothing planned'), findsNothing);
+    // Horizontal swipes do not jump weeks or months inside the calendar.
+    await tester.fling(
+      find.byType(CalendarOverlay),
+      const Offset(-400, 0),
+      1200,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Nothing planned this week'), findsOneWidget);
     await tester.tap(find.text('Month').first);
     await tester.pump(const Duration(milliseconds: 50));
     await letGo(tester, c);
@@ -643,6 +912,157 @@ void main() {
     },
   );
 
+  testWidgets('a Read only calendar is shown and takes nothing', (
+    tester,
+  ) async {
+    final c = await container();
+    await c.settings.set(defs.calendarAllowEdit, true);
+    await c.settings.set(defs.calendarAllowDelete, true);
+    await c.calendar.saveCalendars([
+      for (final source in c.calendar.calendars.value)
+        source.entity == 'calendar.leo'
+            ? source.copyWith(readOnly: true)
+            : source,
+    ]);
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    c.calendar.opening = (view: 'day', date: null);
+    c.calendar.visible.value = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Stack(children: [CalendarOverlay(container: c)]),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    c.calendar.snapshot.value = CalendarSnapshot(
+      events: _week(),
+      link: CalendarLink.live,
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    Future<void> settle() async {
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    Finder inForm(String text) =>
+        find.descendant(of: find.byType(Dialog), matching: find.text(text));
+
+    // New event offers the other two, the first of them picked.
+    await tester.tap(find.text('New event'));
+    await settle();
+    expect(inForm('Leo'), findsNothing);
+    expect(inForm('Sam'), findsOneWidget);
+    expect(inForm('Maya'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await settle();
+
+    // Its own event has no Edit and no Delete.
+    final taco = find.text('Taco night').first;
+    await tester.ensureVisible(taco);
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(taco);
+    await settle();
+    expect(find.text('Edit'), findsNothing);
+    expect(find.text('Delete'), findsNothing);
+    await tester.tap(find.text('Done'));
+    await settle();
+
+    // An event it shares can be edited for the other calendar: its own
+    // chip is locked, and a delete names no second calendar.
+    final soccer = find.text('Soccer practice with a long name').first;
+    await tester.ensureVisible(soccer);
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(soccer);
+    await settle();
+    await tester.tap(find.text('Edit'));
+    await settle();
+    expect(inForm('Leo'), findsOneWidget);
+    expect(find.byIcon(Icons.lock_outline), findsOneWidget);
+    final leo = tester.widget<CalendarChip>(
+      find.ancestor(of: inForm('Leo'), matching: find.byType(CalendarChip)),
+    );
+    expect(leo.onTap, isNull);
+    final sam = tester.widget<CalendarChip>(
+      find.ancestor(of: inForm('Sam'), matching: find.byType(CalendarChip)),
+    );
+    expect(sam.onTap, isNotNull);
+    await tester.tap(find.text('Cancel'));
+    await settle();
+    await tester.tap(find.text('Delete'));
+    await settle();
+    expect(find.textContaining('It comes off every calendar'), findsNothing);
+    await tester.tap(find.text('Cancel'));
+    await settle();
+    await tester.tap(find.text('Done'));
+    await settle();
+
+    // On an empty day its lane, the first, takes no slot. The last does.
+    c.calendar.opening = (
+      view: 'day',
+      date: addDays(dateOnly(DateTime.now()), 5),
+    );
+    c.calendar.reopened.value++;
+    await tester.pump(const Duration(milliseconds: 100));
+    c.calendar.snapshot.value = CalendarSnapshot(
+      events: _week(),
+      link: CalendarLink.live,
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    final hours = find.byWidgetPredicate(
+      (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+    );
+    final box = tester.getRect(hours.last);
+    await tester.tapAt(Offset(box.left + box.width * .2, box.center.dy));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byType(CalendarSlot), findsNothing);
+    await tester.tapAt(Offset(box.right - 30, box.center.dy));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byType(CalendarSlot), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await letGo(tester, c);
+  });
+
+  testWidgets('Settings > Calendar marks a calendar Read only', (tester) async {
+    final c = await container();
+    c.homeAssistant.connectionOk.value = true;
+    tester.view.physicalSize = const Size(500, 6000);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(MaterialApp(home: SettingsScreen(container: c)));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('Calendar').first);
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 120));
+    }
+    expect(find.byTooltip('Read only'), findsNothing);
+    await tester.tap(find.text('calendar.sam'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      find.text('Events cannot be added, changed or deleted from this kiosk.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Read only'));
+    await tester.pump();
+    await tester.tap(find.text('Save'));
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 120));
+    }
+    expect(c.calendar.source('calendar.sam')!.readOnly, isTrue);
+    expect(c.calendar.source('calendar.leo')!.readOnly, isFalse);
+    // The rest of the calendar is kept, and its row wears the lock.
+    expect(c.calendar.source('calendar.sam')!.name, 'Sam');
+    expect(c.calendar.source('calendar.sam')!.on, isTrue);
+    expect(find.byTooltip('Read only'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    // A changed list syncs, and the socket closes a minute after.
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 61));
+  });
+
   testWidgets('Settings > Calendar lists the calendars over the definitions', (
     tester,
   ) async {
@@ -669,7 +1089,7 @@ void main() {
       'Editing',
       'Allow adding and editing events',
       'Allow deleting events',
-      'Show in the kiosk menu',
+      'Show in Quick Controls',
       'Close when idle',
     ]) {
       expect(find.text(text), findsWidgets, reason: text);

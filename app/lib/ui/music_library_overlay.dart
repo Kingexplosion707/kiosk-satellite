@@ -15,7 +15,9 @@ import '../managers/music_library/plugin_library_source.dart';
 import '../managers/plugins/plugin_players.dart';
 import '../managers/settings/definitions.dart' as defs;
 import 'compass/compass_center.dart';
+import 'compass/compass_touch_claims.dart';
 import 'kit.dart';
+import 'music_library_names.dart';
 import 'music_library_queue.dart';
 import 'music_library_speakers.dart';
 import 'resized_image.dart';
@@ -124,7 +126,8 @@ class MusicLibraryScreen extends StatefulWidget {
   State<MusicLibraryScreen> createState() => _MusicLibraryScreenState();
 }
 
-class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
+class _MusicLibraryScreenState extends State<MusicLibraryScreen>
+    with WidgetsBindingObserver {
   AppContainer get c => widget.container;
 
   LibrarySource? _source;
@@ -152,23 +155,38 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
   /// admin while it is open.
   StreamSubscription<SettingChanged>? _looks;
 
+  /// The on-screen keyboard is up. While it is, the results get the room
+  /// the player bar and the tabs would take.
+  bool _keyboard = false;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     c.musicLibrary.visible.addListener(_closeRoutes);
     c.screensaver.activeView.addListener(_closeRoutes);
     c.musicLibrary.source.addListener(_sourceChanged);
     c.musicLibrary.reopened.addListener(_reopen);
     c.musicLibrary.pick.addListener(_pickChanged);
+    c.users.activeUser.addListener(_onUserOrRoleChanged);
+    c.users.revision.addListener(_onUserOrRoleChanged);
+    _lastEffectiveHidden = c.users.effectiveLibraryHidden;
     c.musicLibrary.backHandler = _onBack;
     _looks = c.bus.on<SettingChanged>().listen((e) {
       if (mounted &&
           (e.key == defs.librarySquareArtwork.key ||
+              e.key == defs.libraryProviderIcons.key ||
               e.key == defs.libraryGridDensity.key ||
+              e.key == defs.libraryListView.key ||
+              e.key == defs.libraryNavigation.key ||
               e.key == defs.libraryTextScale.key ||
               e.key == defs.librarySourcePicker.key ||
               e.key == defs.librarySpeakerPill.key)) {
         setState(() {});
+      }
+      if (mounted && e.key == defs.libraryHidden.key) {
+        _lastEffectiveHidden = c.users.effectiveLibraryHidden;
+        _hiddenChanged();
       }
     });
     _sourceChanged();
@@ -205,12 +223,35 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _keyboard = _keyboardInset();
+  }
+
+  /// The kiosk's Scaffold already shrinks the library above the keyboard
+  /// and takes the keyboard out of the MediaQuery below it, so neither the
+  /// library's MediaQuery nor a rebuild says when the keyboard comes or
+  /// goes. The window's own inset does. It changes on every frame of the
+  /// keyboard's slide, so the library redraws only when it comes or goes.
+  @override
+  void didChangeMetrics() {
+    if (!mounted) return;
+    final up = _keyboardInset();
+    if (up != _keyboard) setState(() => _keyboard = up);
+  }
+
+  bool _keyboardInset() => View.of(context).viewInsets.bottom > 0;
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     c.musicLibrary.visible.removeListener(_closeRoutes);
     c.screensaver.activeView.removeListener(_closeRoutes);
     c.musicLibrary.source.removeListener(_sourceChanged);
     c.musicLibrary.reopened.removeListener(_reopen);
     c.musicLibrary.pick.removeListener(_pickChanged);
+    c.users.activeUser.removeListener(_onUserOrRoleChanged);
+    c.users.revision.removeListener(_onUserOrRoleChanged);
     if (c.musicLibrary.backHandler == _onBack) {
       c.musicLibrary.backHandler = null;
     }
@@ -239,20 +280,48 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
   void _sourceChanged() {
     final source = c.musicLibrary.source.value;
     if (identical(source, _source) && _source != null) return;
+    final prevPlace = _place;
+    final prevSearched = _searched;
+    final prevSearchKind = _searchKind;
+    final prevQuery = _query.text;
     setState(() {
       _source = source;
       _stack.clear();
       _futures.clear();
+      _categories = source == null ? null : _loadCategories(source);
+      _roots = source is HaLibrarySource ? _loadRoots(source) : null;
+      if (source != null &&
+          prevPlace.nav == 'library' &&
+          prevPlace.category != null) {
+        final sameCat = source.shownCategories
+            .where((cat) => cat.key == prevPlace.category!.key)
+            .firstOrNull;
+        if (sameCat != null) {
+          _searched = '';
+          _searchKind = null;
+          _query.clear();
+          _place = _Place('library', category: sameCat);
+          return;
+        }
+      }
+      if (source != null &&
+          prevPlace.nav == 'search' &&
+          source.hasSearch &&
+          prevSearched.isNotEmpty) {
+        _searched = prevSearched;
+        _searchKind = prevSearchKind;
+        _query.text = prevQuery;
+        _place = _Place('search');
+        return;
+      }
       _searched = '';
       _searchKind = null;
       _query.clear();
-      _categories = source?.availableCategories();
-      _roots = source is HaLibrarySource ? _loadRoots(source) : null;
       _place = source == null || source.hasDiscover
           ? _Place('discover')
           : source is HaLibrarySource || source is PluginLibrarySource
           ? _Place('browse')
-          : _Place('library', category: source.categories.firstOrNull);
+          : _Place('library', category: source.shownCategories.firstOrNull);
     });
   }
 
@@ -285,6 +354,51 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
         });
       }),
     );
+  }
+
+  /// [source]'s lists. A list the source turns out not to have, or one
+  /// hidden, gives way to the first it has.
+  Future<List<LibraryCategory>> _loadCategories(LibrarySource source) async {
+    final listed = await source.availableCategories();
+    final category = _place.category;
+    if (mounted &&
+        identical(source, _source) &&
+        _place.nav == 'library' &&
+        _stack.isEmpty &&
+        !listed.any((c) => c.key == category?.key)) {
+      setState(() => _place = _Place('library', category: listed.firstOrNull));
+    }
+    return listed;
+  }
+
+  String _lastEffectiveHidden = '';
+
+  void _onUserOrRoleChanged() {
+    if (!mounted) return;
+    final nextHidden = c.users.effectiveLibraryHidden;
+    if (nextHidden != _lastEffectiveHidden) {
+      _lastEffectiveHidden = nextHidden;
+      _hiddenChanged();
+      return;
+    }
+    setState(() {});
+  }
+
+  /// Show lists and folders changed: the lists and the root of Browse
+  /// again, and off a list just hidden.
+  void _hiddenChanged() {
+    final source = _source;
+    if (source == null) return;
+    setState(() {
+      _futures.clear();
+      _categories = _loadCategories(source);
+      if (source is HaLibrarySource) _roots = _loadRoots(source);
+      final shown = source.shownCategories;
+      final category = _place.category;
+      if (category != null && !shown.any((c) => c.key == category.key)) {
+        _place = _Place('library', category: shown.firstOrNull);
+      }
+    });
   }
 
   void _go(_Place place) {
@@ -596,30 +710,9 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
 
   // ── Pieces ────────────────────────────────────────────────────────
 
-  String _sourceName(UiStrings s, String key) => switch (key) {
-    'ha' => s.librarySourceHa,
-    'sonos' => s.librarySourceSonos,
-    'ma' => s.librarySourceMa,
-    // A plugin player's, by the name the Player pick shows.
-    _ => PluginPlayers.published.value[key]?.name ?? key,
-  };
+  String _sourceName(UiStrings s, String key) => librarySourceName(s, key);
 
-  String _categoryName(UiStrings s, String key) => switch (key) {
-    'artists' => s.libraryArtists,
-    'albums' => s.libraryAlbums,
-    'tracks' => s.libraryTracks,
-    'genres' => s.libraryGenres,
-    'playlists' => s.libraryPlaylists,
-    'radios' || 'radio' => s.libraryRadio,
-    'podcasts' => s.libraryPodcasts,
-    'audiobooks' => s.libraryAudiobooks,
-    'favorites' => s.libraryFavorites,
-    'sonos_playlists' => s.librarySonosPlaylists,
-    'recent' => s.libraryRecentlyPlayed,
-    'added' => s.libraryRecentlyAdded,
-    'more' => s.libraryMoreResults,
-    _ => key,
-  };
+  String _categoryName(UiStrings s, String key) => libraryCategoryName(s, key);
 
   IconData _categoryIcon(String key) => switch (key) {
     'artists' => Icons.person_outline_rounded,
@@ -635,10 +728,9 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
   };
 
   /// Whether the library shows its source, which Show source selection
-  /// can turn off.
+  /// (or the active role) can turn off.
   bool get _showsSource =>
-      c.musicLibrary.available.isNotEmpty &&
-      c.settings.get(defs.librarySourcePicker);
+      c.musicLibrary.available.isNotEmpty && c.users.showLibrarySourcePicker;
 
   /// Whether the source can be switched here: more than one is set up and
   /// the picker is shown.
@@ -646,8 +738,8 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
       _showsSource && c.musicLibrary.available.length > 1;
 
   /// Whether the header carries the speaker pill, which Show speaker
-  /// selection pill can turn off.
-  bool get _showsSpeakerPill => c.settings.get(defs.librarySpeakerPill);
+  /// selection pill (or the active role) can turn off.
+  bool get _showsSpeakerPill => c.users.showLibrarySpeakerPill;
 
   Future<void> _pickSource() async {
     final s = l10n(context);
@@ -718,6 +810,10 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
               child: ValueListenableBuilder<String>(
                 valueListenable: c.musicLibrary.pickName,
                 builder: (context, _, _) => switch (layout) {
+                  LibraryLayout.roomy when _tabletRail(media.size) => _short(
+                    context,
+                    tiles: LibraryLayout.roomy,
+                  ),
                   LibraryLayout.roomy => _roomy(context),
                   LibraryLayout.short => _short(context),
                   LibraryLayout.narrow => _narrow(context),
@@ -730,6 +826,16 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
     );
   }
 
+  /// Whether a tablet lists the library's places on the rail instead of
+  /// the sidebar (issue #1710). Automatic takes it in portrait, where the
+  /// sidebar would leave the tiles little room.
+  bool _tabletRail(Size size) =>
+      switch (c.settings.get(defs.libraryNavigation)) {
+        'rail' => true,
+        'sidebar' => false,
+        _ => size.height > size.width,
+      };
+
   /// The tabs the rail and the bottom bar offer for the source.
   List<(String, IconData, String)> _tabs(UiStrings s) {
     final source = _source;
@@ -738,18 +844,13 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
       if (source.hasDiscover)
         ('discover', Icons.explore_outlined, s.libraryDiscover),
       if (source.hasSearch) ('search', Icons.search_rounded, s.librarySearch),
-      if (source.categories.isNotEmpty)
+      if (source.shownCategories.isNotEmpty)
         ('library', Icons.library_music_outlined, s.libraryLibrary),
       if (source.hasBrowse) ('browse', Icons.folder_outlined, s.libraryBrowse),
     ];
   }
 
   String get _tabNav => _place.nav == 'node' ? 'browse' : _place.nav;
-
-  /// While the keyboard is up the results get the room the player bar and
-  /// the tabs would take.
-  bool _keyboard(BuildContext context) =>
-      MediaQuery.viewInsetsOf(context).bottom > 0;
 
   /// The mark and the library's name, grown with the chrome and shrunk
   /// to fit where a long name meets a narrow sidebar.
@@ -811,7 +912,8 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
     final s = l10n(context);
     final theme = Theme.of(context);
     // The sidebar, the docked queue and a list at least as wide as either.
-    final dock = MediaQuery.sizeOf(context).width >= 256 + 400 + 400;
+    final width = MediaQuery.sizeOf(context).width;
+    final dock = width >= 256 + 400 + 400;
     final title = _stack.isNotEmpty
         ? null
         : switch (_place.nav) {
@@ -885,7 +987,12 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
                                 const Spacer(),
                               const SizedBox(width: 12),
                               if (_showsSpeakerPill) ...[
-                                _speakerPill(height: 44),
+                                // Half the header at most, so the close
+                                // button fits beside the sidebar in portrait.
+                                _speakerPill(
+                                  height: 44,
+                                  maxWidth: math.min(300, (width - 256) / 2),
+                                ),
                                 const SizedBox(width: 4),
                               ],
                               _closeButton(size: 28),
@@ -910,7 +1017,7 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
             ],
           ),
         ),
-        if (!_keyboard(context))
+        if (!_keyboard)
           _chrome(
             _MiniPlayer(
               container: c,
@@ -1124,33 +1231,81 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
 
   // ── Short: top bar, rail, content, player bar ────────────────────
 
-  Widget _short(BuildContext context) {
+  /// A short screen, or a tablet that takes the rail when [tiles] is
+  /// roomy: the same rail with the tablet's header, tiles and player bar.
+  Widget _short(
+    BuildContext context, {
+    LibraryLayout tiles = LibraryLayout.short,
+  }) {
     final s = l10n(context);
     final tabs = _tabs(s);
     final searching = _place.nav == 'search' && _stack.isEmpty;
+    final tablet = tiles == LibraryLayout.roomy;
+    // The rail, the docked queue and a list at least as wide as either.
+    final width = MediaQuery.sizeOf(context).width;
+    final dock = tablet && width >= 88 + 400 + 400;
+    final edge = tablet ? 32.0 : 16.0;
     return Column(
       children: [
         SizedBox(
-          height: 56,
+          height: tablet ? 76 : 56,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(18, 0, 8, 0),
+            padding: EdgeInsets.fromLTRB(
+              tablet ? 24 : 18,
+              0,
+              tablet ? 20 : 8,
+              0,
+            ),
             child: Row(
               children: [
-                Flexible(child: _eyebrow(LibraryLayout.short)),
-                const SizedBox(width: 12),
-                if (_stack.isNotEmpty) _backButton(),
-                if (searching)
-                  Expanded(child: _searchField(44))
-                else
-                  const Spacer(),
+                // The eyebrow gets up to half of the room before the pill
+                // and the close button, so those stay at the end and the
+                // search field takes the rest.
+                Expanded(
+                  child: LayoutBuilder(
+                    builder: (context, box) => Row(
+                      children: [
+                        ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: box.maxWidth / 2,
+                          ),
+                          child: _eyebrow(tiles),
+                        ),
+                        const SizedBox(width: 12),
+                        if (_stack.isNotEmpty) _backButton(),
+                        if (searching)
+                          Expanded(
+                            child: tablet
+                                ? Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        maxWidth: 560,
+                                      ),
+                                      child: _searchField(52),
+                                    ),
+                                  )
+                                : _searchField(44),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
                 const SizedBox(width: 8),
-                if (_showsSpeakerPill) _speakerPill(height: 40, maxWidth: 260),
-                _closeButton(),
+                if (_showsSpeakerPill)
+                  _speakerPill(
+                    height: tablet ? 44 : 40,
+                    // A third of a tablet at most, so the eyebrow
+                    // keeps its size in portrait.
+                    maxWidth: tablet ? math.min(320, width * .35) : 260,
+                  ),
+                if (tablet) const SizedBox(width: 4),
+                _closeButton(size: tablet ? 28 : 26),
               ],
             ),
           ),
         ),
-        if (_queueOpen)
+        if (_queueOpen && !dock)
           Expanded(child: _queuePanel())
         else
           Expanded(
@@ -1159,63 +1314,68 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
               children: [
                 SizedBox(
                   width: 88,
-                  child: Column(
-                    children: [
-                      const SizedBox(height: 4),
-                      if (_switchesSource)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 10),
-                          child: Tooltip(
-                            message: s.librarySource,
-                            child: Material(
-                              color: Theme.of(
-                                context,
-                              ).colorScheme.surfaceContainerHighest,
-                              borderRadius: BorderRadius.circular(14),
-                              clipBehavior: Clip.antiAlias,
-                              child: InkWell(
-                                onTap: _pickSource,
-                                child: SizedBox(
-                                  width: 64,
-                                  height: 44,
-                                  child: Row(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      Semantics(
-                                        label: _sourceName(
-                                          s,
-                                          _source?.key ?? '',
+                  // Scrolls when the keyboard leaves less room than the
+                  // source picker and the tabs take.
+                  child: SingleChildScrollView(
+                    child: Column(
+                      children: [
+                        const SizedBox(height: 4),
+                        if (_switchesSource)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: Tooltip(
+                              message: s.librarySource,
+                              child: Material(
+                                color: Theme.of(
+                                  context,
+                                ).colorScheme.surfaceContainerHighest,
+                                borderRadius: BorderRadius.circular(14),
+                                clipBehavior: Clip.antiAlias,
+                                child: InkWell(
+                                  onTap: _pickSource,
+                                  child: SizedBox(
+                                    width: 64,
+                                    height: 44,
+                                    child: Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        Semantics(
+                                          label: _sourceName(
+                                            s,
+                                            _source?.key ?? '',
+                                          ),
+                                          child: _SourceMark(
+                                            source: _source?.key ?? '',
+                                            size: 22,
+                                            color: Theme.of(
+                                              context,
+                                            ).colorScheme.onSurface,
+                                          ),
                                         ),
-                                        child: _SourceMark(
-                                          source: _source?.key ?? '',
-                                          size: 22,
-                                          color: Theme.of(
-                                            context,
-                                          ).colorScheme.onSurface,
+                                        const Icon(
+                                          Icons.expand_more_rounded,
+                                          size: 16,
                                         ),
-                                      ),
-                                      const Icon(
-                                        Icons.expand_more_rounded,
-                                        size: 16,
-                                      ),
-                                    ],
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                      if (tabs.length > 1)
-                        for (final (nav, icon, label) in tabs)
-                          _chrome(
-                            _TabItem(
-                              icon: icon,
-                              label: label,
-                              selected: _tabNav == nav,
-                              onTap: () => _go(_tabPlace(nav)),
+                        if (tabs.length > 1)
+                          for (final (nav, icon, label) in tabs)
+                            _chrome(
+                              _TabItem(
+                                icon: icon,
+                                label: label,
+                                selected: _tabNav == nav,
+                                onTap: () => _go(_tabPlace(nav)),
+                              ),
                             ),
-                          ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
                 Expanded(
@@ -1223,27 +1383,34 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       if (searching)
-                        _searchChips(const EdgeInsets.fromLTRB(4, 0, 16, 10)),
+                        _searchChips(EdgeInsets.fromLTRB(4, 0, edge, 10)),
                       if (_place.nav == 'library' && _stack.isEmpty)
-                        _categoryBar(const EdgeInsets.fromLTRB(4, 0, 16, 10)),
+                        _categoryBar(EdgeInsets.fromLTRB(4, 0, edge, 10)),
                       Expanded(
                         child: _content(
                           context,
-                          LibraryLayout.short,
-                          const EdgeInsets.fromLTRB(4, 0, 16, 12),
+                          tiles,
+                          EdgeInsets.fromLTRB(
+                            4,
+                            tablet ? 4 : 0,
+                            edge,
+                            tablet ? 24 : 12,
+                          ),
                         ),
                       ),
                     ],
                   ),
                 ),
+                if (_queueOpen && dock)
+                  SizedBox(width: 400, child: _queuePanel(docked: true)),
               ],
             ),
           ),
-        if (!_keyboard(context))
+        if (!_keyboard)
           _chrome(
             _MiniPlayer(
               container: c,
-              layout: LibraryLayout.short,
+              layout: tiles,
               onQueue: _toggleQueue,
               queueOpen: _queueOpen,
               onSpeakers: _pickSpeaker,
@@ -1255,7 +1422,7 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
 
   _Place _tabPlace(String nav) {
     if (nav != 'library') return _Place(nav);
-    final first = _place.category ?? _source?.categories.firstOrNull;
+    final first = _place.category ?? _source?.shownCategories.firstOrNull;
     return _Place('library', category: first);
   }
 
@@ -1343,7 +1510,7 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
             ),
           ),
         ],
-        if (!_keyboard(context))
+        if (!_keyboard)
           _chrome(
             _MiniPlayer(
               container: c,
@@ -1353,7 +1520,7 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
               onSpeakers: _pickSpeaker,
             ),
           ),
-        if (tabs.length > 1 && !_keyboard(context) && !_queueOpen)
+        if (tabs.length > 1 && !_keyboard && !_queueOpen)
           SizedBox(
             // The tab label's line grows with the chrome's text.
             height: 52 + 16 * _chromeScale(),
@@ -1485,14 +1652,15 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
     List<(String?, String)> chips,
     String? selected,
     ValueChanged<String?> onPick,
-  ) => SizedBox(
-    height: 36 + padding.vertical,
-    child: Padding(
-      padding: padding,
-      child: EdgeFade(
-        axis: Axis.horizontal,
-        child: ListView(
-          scrollDirection: Axis.horizontal,
+  ) => Padding(
+    padding: padding,
+    // The row is as tall as the chips: a fixed height squeezed them at a
+    // larger text scale and pushed their labels down.
+    child: EdgeFade(
+      axis: Axis.horizontal,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
           children: [
             for (final (key, label) in chips)
               Padding(
@@ -1501,6 +1669,7 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
                   label: Text(label),
                   selected: key == selected,
                   showCheckmark: false,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   onSelected: (_) => onPick(key),
                 ),
               ),
@@ -2104,11 +2273,15 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
     List<LibraryItem> items,
     bool more,
   ) {
-    if (items.isNotEmpty &&
-        items.every(
-          (i) => i.kind == LibraryKind.track || i.kind == LibraryKind.episode,
-        )) {
-      return _rows(context, layout, pad, items);
+    // Tracks and episodes always list as rows, the rest with List view on
+    // (discussion #1935).
+    if (c.settings.get(defs.libraryListView) ||
+        (items.isNotEmpty &&
+            items.every(
+              (i) =>
+                  i.kind == LibraryKind.track || i.kind == LibraryKind.episode,
+            ))) {
+      return _rows(context, layout, pad, items, more: more);
     }
     final spacing = layout == LibraryLayout.short ? 14.0 : 18.0;
     // The widest a tile may be at Standard.
@@ -2169,6 +2342,7 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
     LibraryItem? within,
     bool numbered = false,
     bool kindLabels = false,
+    bool more = false,
     Widget? header,
   }) {
     final s = l10n(context);
@@ -2176,11 +2350,23 @@ class _MusicLibraryScreenState extends State<MusicLibraryScreen> {
       child: ListView.builder(
         padding: pad,
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-        itemCount: items.length + (header == null ? 0 : 1),
+        itemCount: items.length + (header == null ? 0 : 1) + (more ? 1 : 0),
         itemBuilder: (context, i) {
           if (header != null) {
             if (i == 0) return header;
             i--;
+          }
+          // The next page is on its way.
+          if (i >= items.length) {
+            return const Padding(
+              padding: EdgeInsets.symmetric(vertical: 16),
+              child: Center(
+                child: SizedBox.square(
+                  dimension: 28,
+                  child: CircularProgressIndicator(strokeWidth: 2.5),
+                ),
+              ),
+            );
           }
           final item = items[i];
           return _Row(
@@ -2961,12 +3147,30 @@ class _Card extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           LayoutBuilder(
-            builder: (context, box) => LibraryArt(
-              container: container,
-              item: item,
-              size: box.maxWidth,
-              radius: compact ? 10 : 12,
-            ),
+            builder: (context, box) {
+              final art = LibraryArt(
+                container: container,
+                item: item,
+                size: box.maxWidth,
+                radius: compact ? 10 : 12,
+              );
+              if (!LibraryProviders.shows(container, item)) return art;
+              return Stack(
+                children: [
+                  art,
+                  Positioned(
+                    right: compact ? 5 : 6,
+                    bottom: compact ? 5 : 6,
+                    child: LibraryProviders(
+                      container: container,
+                      item: item,
+                      size: compact ? 14 : 16,
+                      plate: true,
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
           SizedBox(height: compact ? 6 : 8),
           Text(
@@ -3193,6 +3397,15 @@ class _Row extends StatelessWidget {
                 ],
               ),
             ),
+            if (LibraryProviders.shows(container, item))
+              Padding(
+                padding: const EdgeInsets.only(left: 10),
+                child: LibraryProviders(
+                  container: container,
+                  item: item,
+                  size: dense ? 16 : 18,
+                ),
+              ),
             if (length.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(left: 8),
@@ -3289,6 +3502,144 @@ bool _isSvg(Uint8List bytes) {
   ).trimLeft();
   return head.startsWith('<svg') ||
       (head.startsWith('<?xml') && head.contains('<svg'));
+}
+
+/// The logos of the providers an entry comes from (discussion #1935),
+/// such as a music folder and Spotify: on a [plate] over a tile's cover
+/// and bare at the end of a row. Draws nothing until a logo has loaded
+/// and for a provider that has none.
+class LibraryProviders extends StatefulWidget {
+  const LibraryProviders({
+    super.key,
+    required this.container,
+    required this.item,
+    this.size = 18,
+    this.plate = false,
+  });
+
+  final AppContainer container;
+  final LibraryItem item;
+
+  /// The height of each logo.
+  final double size;
+
+  /// A rounded backing in the theme's surface, for sitting on a cover.
+  final bool plate;
+
+  /// The most logos shown for one entry.
+  static const most = 3;
+
+  /// Whether [item] gets its providers drawn: Provider icons is on and
+  /// the source names at least one.
+  static bool shows(AppContainer container, LibraryItem item) =>
+      item.providers.isNotEmpty &&
+      container.settings.get(defs.libraryProviderIcons);
+
+  @override
+  State<LibraryProviders> createState() => _LibraryProvidersState();
+}
+
+class _LibraryProvidersState extends State<LibraryProviders> {
+  /// What the logos on screen were loaded for: the providers and the
+  /// theme's brightness.
+  String _for = '';
+  List<Uint8List> _logos = const [];
+  int _load = 0;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _resolve();
+  }
+
+  @override
+  void didUpdateWidget(LibraryProviders old) {
+    super.didUpdateWidget(old);
+    _resolve();
+  }
+
+  void _resolve() {
+    final library = widget.container.musicLibrary;
+    final source = library.source.value;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final providers = widget.item.providers.take(LibraryProviders.most);
+    final key = '${source?.key}:$dark:${providers.join(',')}';
+    if (key == _for) return;
+    _for = key;
+    final load = ++_load;
+    String? address(ProviderLogo logo) =>
+        (dark ? logo.dark : null) ?? logo.light;
+    // Everything already loaded draws in the first frame.
+    final ready = <Uint8List>[];
+    var waiting = false;
+    for (final provider in providers) {
+      final logo = source?.knownProviderLogo(provider);
+      if (logo == null) {
+        waiting = true;
+        continue;
+      }
+      final url = address(logo);
+      if (url == null) continue;
+      final bytes = library.cachedArt(url);
+      if (bytes == null) {
+        waiting = true;
+      } else {
+        ready.add(bytes);
+      }
+    }
+    _logos = ready;
+    if (!waiting || source == null) return;
+    unawaited(() async {
+      final loaded = await Future.wait([
+        for (final provider in providers)
+          source.providerLogo(provider).then((logo) async {
+            final url = address(logo);
+            return url == null ? null : await library.loadArt(url);
+          }),
+      ]);
+      if (!mounted || load != _load) return;
+      setState(() => _logos = loaded.nonNulls.toList());
+    }());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_logos.isEmpty) return const SizedBox.shrink();
+    final scheme = Theme.of(context).colorScheme;
+    final size = widget.size;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final logos = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final (i, bytes) in _logos.indexed)
+          Padding(
+            padding: EdgeInsets.only(left: i == 0 ? 0 : size * 0.3),
+            child: SizedBox.square(
+              dimension: size,
+              child: _isSvg(bytes)
+                  ? SvgPicture.memory(bytes)
+                  : Image(
+                      image: resizedMemoryImage(
+                        bytes,
+                        width: (size * dpr).round().clamp(16, 256),
+                      ),
+                      fit: BoxFit.contain,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                    ),
+            ),
+          ),
+      ],
+    );
+    if (!widget.plate) return logos;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withValues(alpha: 0.92),
+        borderRadius: BorderRadius.circular(size),
+      ),
+      child: Padding(padding: EdgeInsets.all(size * 0.25), child: logos),
+    );
+  }
 }
 
 class LibraryArt extends StatefulWidget {
@@ -3670,7 +4021,7 @@ class _MiniPlayerState extends State<_MiniPlayer> {
         starting != null || _wantPlaying != null || _skippedFrom != null;
     VoidCallback? jump(String? id) =>
         id == null ? null : () => _skip(() => c.sendspin.playQueueItem(id));
-    final canOpen = now != null && c.settings.get(defs.sendspinFullscreen);
+    final canOpen = now != null;
     final duration = (now?['durationMs'] as num?)?.toDouble() ?? 0;
     final position = now == null ? 0.0 : _position(now, duration);
     final supported =
@@ -3907,28 +4258,30 @@ class _MiniPlayerState extends State<_MiniPlayer> {
                 ),
               ),
               Expanded(
-                child: SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    trackHeight: 3,
-                    thumbShape: const RoundSliderThumbShape(
-                      enabledThumbRadius: 6,
+                child: CompassClaimTouches(
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 3,
+                      thumbShape: const RoundSliderThumbShape(
+                        enabledThumbRadius: 6,
+                      ),
+                      overlayShape: const RoundSliderOverlayShape(
+                        overlayRadius: 14,
+                      ),
                     ),
-                    overlayShape: const RoundSliderOverlayShape(
-                      overlayRadius: 14,
+                    child: Slider(
+                      value: shown.clamp(0, duration),
+                      max: duration,
+                      onChanged: seekable
+                          ? (v) => setState(() => _seekDrag = v)
+                          : null,
+                      onChangeEnd: seekable
+                          ? (v) async {
+                              await c.sendspin.seek(v.round());
+                              if (mounted) setState(() => _seekDrag = null);
+                            }
+                          : null,
                     ),
-                  ),
-                  child: Slider(
-                    value: shown.clamp(0, duration),
-                    max: duration,
-                    onChanged: seekable
-                        ? (v) => setState(() => _seekDrag = v)
-                        : null,
-                    onChangeEnd: seekable
-                        ? (v) async {
-                            await c.sendspin.seek(v.round());
-                            if (mounted) setState(() => _seekDrag = null);
-                          }
-                        : null,
                   ),
                 ),
               ),
@@ -3985,22 +4338,28 @@ class _MiniPlayerState extends State<_MiniPlayer> {
         if (slider)
           SizedBox(
             width: 112,
-            child: SliderTheme(
-              data: SliderTheme.of(context).copyWith(
-                trackHeight: 3,
-                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-                overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
-              ),
-              child: Slider(
-                value: level,
-                max: 100,
-                semanticFormatterCallback: (v) =>
-                    '${s.mediaVolume}: ${v.round()}%',
-                onChanged: (v) => setState(() => _volumeDrag = v),
-                onChangeEnd: (v) async {
-                  await c.sendspin.setVolume(v.round());
-                  if (mounted) setState(() => _volumeDrag = null);
-                },
+            child: CompassClaimTouches(
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 3,
+                  thumbShape: const RoundSliderThumbShape(
+                    enabledThumbRadius: 6,
+                  ),
+                  overlayShape: const RoundSliderOverlayShape(
+                    overlayRadius: 14,
+                  ),
+                ),
+                child: Slider(
+                  value: level,
+                  max: 100,
+                  semanticFormatterCallback: (v) =>
+                      '${s.mediaVolume}: ${v.round()}%',
+                  onChanged: (v) => setState(() => _volumeDrag = v),
+                  onChangeEnd: (v) async {
+                    await c.sendspin.setVolume(v.round());
+                    if (mounted) setState(() => _volumeDrag = null);
+                  },
+                ),
               ),
             ),
           ),

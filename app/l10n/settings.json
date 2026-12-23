@@ -1,4 +1,40 @@
 {
+  "dashboards.theme": {
+    "title": "nativeDashboardsSkin",
+    "description": "settingNativeDashboardsThemeDescription"
+  },
+  "dashboards.background": {
+    "title": "voiceBackground",
+    "description": "settingNativeDashboardsBackgroundKindsDescription"
+  },
+  "dashboards.background_color": {
+    "title": "settingScreensaverClockBgColorTitle",
+    "description": "settingNativeDashboardsBackgroundColorDescription"
+  },
+  "dashboards.background_gradient": {
+    "title": "nativeDashboardsGradient",
+    "description": "settingNativeDashboardsBackgroundGradientDescription"
+  },
+  "dashboards.background_image": {
+    "title": "settingNativeDashboardsBackgroundImageTitle",
+    "description": "settingNativeDashboardsBackgroundImageDescription"
+  },
+  "dashboards.background_url": {
+    "title": "screensaverModeUrl",
+    "description": "settingNativeDashboardsBackgroundUrlDescription"
+  },
+  "dashboards.background_refresh": {
+    "title": "settingNativeDashboardsBackgroundRefreshTitle",
+    "description": "settingNativeDashboardsBackgroundRefreshDescription"
+  },
+  "dashboards.ui_scale": {
+    "title": "settingNativeDashboardsUiScaleTitle",
+    "description": "settingNativeDashboardsUiScaleDescription"
+  },
+  "dashboards.text_scale": {
+    "title": "settingSendspinFullscreenTextScaleTitle",
+    "description": "settingNativeDashboardsTextScaleDescription"
+  },
   "ha.url": {
     "title": "settingHaUrlTitle",
     "description": "settingHaUrlDescription"
@@ -40,8 +76,8 @@
     "description": "settingUiToastsHiddenDescription"
   },
   "ui.drawer_items": {
-    "title": "settingUiDrawerItemsTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingQuickControlsItemsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "device.hostname": {
     "title": "settingDeviceHostnameTitle",
@@ -74,6 +110,14 @@
   "update.source_url": {
     "title": "settingUpdateSourceUrlTitle",
     "description": "settingUpdateSourceUrlDescription"
+  },
+  "update.check_interval": {
+    "title": "settingUpdateCheckIntervalTitle",
+    "description": "settingUpdateCheckIntervalDescription"
+  },
+  "update.check_on_start": {
+    "title": "settingUpdateCheckOnStartTitle",
+    "description": "settingUpdateCheckOnStartDescription"
   },
   "android_update.policy": {
     "title": "settingAndroidUpdatePolicyTitle",
@@ -136,8 +180,8 @@
     "description": "settingHaKioskHideSidebarDescription"
   },
   "ha.kiosk_menu": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "ha.dashboard_carousel": {
     "title": "settingHaDashboardCarouselTitle",
@@ -224,8 +268,8 @@
     "description": "settingHaHoldReleaseMinutesDescription"
   },
   "ha.hold_menu": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "browser.cutout_mode": {
     "title": "settingBrowserCutoutModeTitle",
@@ -270,6 +314,10 @@
   "screen.adaptive_light_entity": {
     "title": "settingAdaptiveLightEntityTitle",
     "description": "settingAdaptiveLightEntityDescription"
+  },
+  "screen.adaptive_response_delay": {
+    "title": "settingAdaptiveResponseDelayTitle",
+    "description": "settingAdaptiveResponseDelayDescription"
   },
   "screen.adaptive_min_brightness": {
     "title": "settingAdaptiveMinBrightnessTitle",
@@ -387,6 +435,14 @@
     "title": "settingScreensaverModeTitle",
     "description": "settingScreensaverModeDescription"
   },
+  "screensaver.native_dashboard": {
+    "title": "settingScreensaverNativeDashboardTitle",
+    "description": "settingScreensaverNativeDashboardDescription"
+  },
+  "screensaver.native_dashboard_double_tap": {
+    "title": "settingScreensaverNativeDashboardDoubleTapTitle",
+    "description": "settingScreensaverNativeDashboardDoubleTapDescription"
+  },
   "screensaver.dashboard_view": {
     "title": "settingScreensaverDashboardViewTitle",
     "description": "settingScreensaverDashboardViewDescription"
@@ -436,6 +492,10 @@
     "description": "settingScreensaverClock24hDescription"
   },
   "screensaver.clock_seconds": {
+    "title": "settingScreensaverClockSecondsTitle",
+    "description": "settingScreensaverClockSecondsDescription"
+  },
+  "screensaver.flip_seconds": {
     "title": "settingScreensaverClockSecondsTitle",
     "description": "settingScreensaverClockSecondsDescription"
   },
@@ -544,8 +604,8 @@
     "description": "settingScreensaverPixelShiftDescription"
   },
   "screensaver.menu": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "screensaver.follow_animation_scale": {
     "title": "settingScreensaverFollowAnimationScaleTitle",
@@ -715,6 +775,14 @@
     "title": "settingScreensaverImmichFillTitle",
     "description": "settingScreensaverImmichFillDescription"
   },
+  "screensaver.immich_crop_faces": {
+    "title": "settingScreensaverImmichCropFacesTitle",
+    "description": "settingScreensaverImmichCropFacesDescription"
+  },
+  "screensaver.immich_crop_videos": {
+    "title": "settingScreensaverImmichCropVideosTitle",
+    "description": "settingScreensaverImmichCropVideosDescription"
+  },
   "screensaver.immich_pair_portrait": {
     "title": "settingScreensaverImmichPairPortraitTitle",
     "description": "settingScreensaverImmichPairPortraitDescription"
@@ -726,6 +794,26 @@
   "screensaver.immich_edge_taps": {
     "title": "settingScreensaverImmichEdgeTapsTitle",
     "description": "settingScreensaverImmichEdgeTapsDescription"
+  },
+  "screensaver.immich_double_tap": {
+    "title": "settingScreensaverImmichDoubleTapTitle",
+    "description": "settingScreensaverImmichDoubleTapDescription"
+  },
+  "screensaver.immich_progress_bar": {
+    "title": "settingScreensaverImmichProgressBarTitle",
+    "description": "settingScreensaverImmichProgressBarDescription"
+  },
+  "screensaver.immich_progress_bar_position": {
+    "title": "settingScreensaverImmichProgressBarPositionTitle",
+    "description": "settingScreensaverImmichProgressBarPositionDescription"
+  },
+  "screensaver.immich_progress_bar_color": {
+    "title": "settingScreensaverImmichProgressBarColorTitle",
+    "description": "settingScreensaverImmichProgressBarColorDescription"
+  },
+  "screensaver.immich_progress_bar_transparency": {
+    "title": "settingScreensaverImmichProgressBarTransparencyTitle",
+    "description": "settingScreensaverImmichProgressBarTransparencyDescription"
   },
   "screensaver.immich_cache": {
     "title": "settingScreensaverImmichCacheTitle",
@@ -883,6 +971,18 @@
     "title": "settingScreensaverGlanceNowPlayingTitle",
     "description": "settingScreensaverGlanceNowPlayingDescription"
   },
+  "screensaver.glance_haptics": {
+    "title": "settingScreensaverGlanceHapticsTitle",
+    "description": "settingScreensaverGlanceHapticsDescription"
+  },
+  "screensaver.glance_tap_sound": {
+    "title": "settingHaTapSoundTitle",
+    "description": "settingScreensaverGlanceTapSoundDescription"
+  },
+  "screensaver.glance_tap_sound_volume": {
+    "title": "settingHaTapSoundVolumeTitle",
+    "description": "settingScreensaverGlanceTapSoundVolumeDescription"
+  },
   "screensaver.dismiss_on_motion": {
     "title": "settingScreensaverDismissOnMotionTitle",
     "description": "settingScreensaverDismissOnMotionDescription"
@@ -958,6 +1058,10 @@
   "camera.device": {
     "title": "settingCameraDeviceTitle",
     "description": "settingCameraDeviceDescription"
+  },
+  "camera.rotation": {
+    "title": "settingCameraRotationTitle",
+    "description": "settingCameraRotationDescription"
   },
   "camera.snapshot_resolution": {
     "title": "settingCameraSnapshotResolutionTitle",
@@ -1071,13 +1175,13 @@
     "title": "settingCameraAllowH265Title",
     "description": "settingCameraAllowH265Description"
   },
-  "camera.prefer_mse": {
-    "title": "settingCameraPreferMseTitle",
-    "description": "settingCameraPreferMseDescription"
-  },
   "camera.prefer_hls": {
     "title": "settingCameraPreferHlsTitle",
-    "description": "settingCameraPreferHlsDescription"
+    "description": "settingCameraPreferHlsGo2RtcDescription"
+  },
+  "camera.snapshot_while_connecting": {
+    "title": "settingCameraSnapshotWhileConnectingTitle",
+    "description": "settingCameraSnapshotWhileConnectingDescription"
   },
   "camera.single_audio": {
     "title": "settingCameraSingleAudioTitle",
@@ -1095,13 +1199,9 @@
     "title": "settingAutoReloadOnErrorTitle",
     "description": "settingAutoReloadOnErrorDescription"
   },
-  "browser.pull_to_refresh": {
-    "title": "settingPullToRefreshTitle",
-    "description": "settingPullToRefreshDescription"
-  },
-  "browser.pull_to_refresh_clear_cache": {
-    "title": "settingPullToRefreshClearCacheTitle",
-    "description": "settingPullToRefreshClearCacheDescription"
+  "browser.render_scale": {
+    "title": "settingBrowserRenderScaleTitle",
+    "description": "settingBrowserRenderScaleDescription"
   },
   "browser.zoom": {
     "title": "settingBrowserZoomTitle",
@@ -1147,6 +1247,18 @@
     "title": "settingSendspinPlayerTitle",
     "description": "settingSendspinPlayerDescription"
   },
+  "sendspin.show_inputs": {
+    "title": "settingSendspinSonosInputsTitle",
+    "description": "settingSendspinSonosInputsDescription"
+  },
+  "sendspin.show_bluetooth": {
+    "title": "settingSendspinShowBluetoothTitle",
+    "description": "settingSendspinShowBluetoothDescription"
+  },
+  "sendspin.ma_group_volume": {
+    "title": "settingSendspinSonosGroupVolumeTitle",
+    "description": "settingSendspinMaGroupVolumeDescription"
+  },
   "sendspin.duck_percent": {
     "title": "settingSendspinDuckPercentTitle",
     "description": "settingSendspinDuckPercentDescription"
@@ -1187,6 +1299,10 @@
     "title": "settingSendspinMasterVolumeTitle",
     "description": "settingSendspinMasterVolumeDescription"
   },
+  "sendspin.require_pairing": {
+    "title": "settingSendspinRequirePairingTitle",
+    "description": "settingSendspinRequirePairingDescription"
+  },
   "airplay.enabled": {
     "title": "settingAirplayEnabledTitle",
     "description": "settingAirplayEnabledDescription"
@@ -1213,19 +1329,15 @@
   },
   "sendspin.ma_token": {
     "title": "settingSendspinMaTokenTitle",
-    "description": "settingSendspinMaTokenDescription"
-  },
-  "sendspin.ma_inputs": {
-    "title": "settingSendspinSonosInputsTitle",
-    "description": "settingSendspinSonosInputsDescription"
+    "description": "settingSendspinMaTokenDescQc"
   },
   "sendspin.ma_shortcut": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "sendspin.ma_open_fullscreen": {
     "title": "settingSendspinMaOpenFullscreenTitle",
-    "description": "settingSendspinMaOpenFullscreenDescription"
+    "description": "settingSendspinMaOpenFullscreenDescQc"
   },
   "sendspin.ma_auto_close": {
     "title": "settingSendspinMaAutoCloseTitle",
@@ -1233,7 +1345,7 @@
   },
   "sendspin.ma_hide_close": {
     "title": "settingSendspinMaHideCloseTitle",
-    "description": "settingSendspinMaHideCloseDescription"
+    "description": "settingSendspinMaHideCloseDescQc"
   },
   "sendspin.ma_zoom": {
     "title": "settingBrowserZoomTitle",
@@ -1242,10 +1354,6 @@
   "sendspin.sonos_group_volume": {
     "title": "settingSendspinSonosGroupVolumeTitle",
     "description": "settingSendspinSonosGroupVolumeDescription"
-  },
-  "sendspin.sonos_inputs": {
-    "title": "settingSendspinSonosInputsTitle",
-    "description": "settingSendspinSonosInputsDescription"
   },
   "sendspin.show_player": {
     "title": "settingSendspinShowPlayerTitle",
@@ -1264,8 +1372,8 @@
     "description": "settingSendspinDismissKeepsPlayingDescription"
   },
   "sendspin.player_shortcut": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "sendspin.fullscreen": {
     "title": "settingSendspinFullscreenTitle",
@@ -1282,6 +1390,14 @@
   "sendspin.fullscreen_override_brightness": {
     "title": "settingSendspinFullscreenOverrideBrightnessTitle",
     "description": "settingSendspinFullscreenOverrideBrightnessDescription"
+  },
+  "sendspin.fullscreen_split_hide_art": {
+    "title": "settingSendspinFullscreenSplitHideArtTitle",
+    "description": "settingSendspinFullscreenSplitHideArtDescription"
+  },
+  "sendspin.fullscreen_split_hide_lyrics": {
+    "title": "settingSendspinFullscreenSplitHideLyricsTitle",
+    "description": "settingSendspinFullscreenSplitHideLyricsDescription"
   },
   "sendspin.fullscreen_return": {
     "title": "settingSendspinFullscreenReturnTitle",
@@ -1324,8 +1440,8 @@
     "description": "settingSendspinFullscreenMotionDescription"
   },
   "sendspin.fullscreen_shortcut": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "sendspin.speaker_pill": {
     "title": "settingSendspinSpeakerPillTitle",
@@ -1380,8 +1496,8 @@
     "description": "settingIntercomKeyDescription"
   },
   "intercom.menu": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "intercom.answer_mode": {
     "title": "settingIntercomAnswerModeTitle",
@@ -1423,6 +1539,10 @@
     "title": "settingIntercomHangupKeyRingingTitle",
     "description": "settingIntercomHangupKeyRingingDescription"
   },
+  "intercom.hangup_voice": {
+    "title": "settingIntercomHangupVoiceTitle",
+    "description": "settingIntercomHangupVoiceDescription"
+  },
   "intercom.call_buttons": {
     "title": "settingIntercomCallButtonsTitle",
     "description": "settingIntercomCallButtonsDescription"
@@ -1437,11 +1557,11 @@
   },
   "kiosk.exit_gesture": {
     "title": "settingKioskExitGestureTitle",
-    "description": "settingKioskExitGestureDescription"
+    "description": "settingKioskExitGestureDescQc"
   },
   "kiosk.pin": {
     "title": "settingKioskPinTitle",
-    "description": "settingKioskPinDescription"
+    "description": "settingKioskPinDescQc"
   },
   "kiosk.disable_status_bar": {
     "title": "settingKioskDisableStatusBarTitle",
@@ -1463,65 +1583,9 @@
     "title": "settingKioskDisableContextMenusTitle",
     "description": "settingKioskDisableContextMenusDescription"
   },
-  "kiosk.disable_pull_to_refresh": {
-    "title": "settingKioskDisablePullRefreshTitle",
-    "description": "settingKioskDisablePullRefreshDescription"
-  },
-  "kiosk.disable_gestures": {
-    "title": "settingKioskDisableGesturesTitle",
-    "description": "settingKioskDisableGesturesDescription"
-  },
   "kiosk.allow_drawer": {
-    "title": "settingKioskAllowDrawerTitle",
-    "description": "settingKioskAllowQuickControlsDescription"
-  },
-  "kiosk.allow_dashboard": {
-    "title": "settingKioskAllowDashboardTitle",
-    "description": "settingKioskAllowDashboardDescription"
-  },
-  "kiosk.allow_ha_kiosk": {
-    "title": "settingKioskAllowHaKioskTitle",
-    "description": "settingKioskAllowHaKioskDescription"
-  },
-  "kiosk.allow_camera": {
-    "title": "settingKioskAllowCameraTitle",
-    "description": "settingKioskAllowCameraDescription"
-  },
-  "kiosk.allow_intercom": {
-    "title": "settingKioskAllowIntercomTitle",
-    "description": "settingKioskAllowIntercomDescription"
-  },
-  "kiosk.allow_music": {
-    "title": "settingKioskAllowMusicTitle",
-    "description": "settingKioskAllowMusicDescription"
-  },
-  "kiosk.allow_sendspin_player": {
-    "title": "settingKioskAllowSendspinPlayerTitle",
-    "description": "settingKioskAllowSendspinPlayerDescription"
-  },
-  "kiosk.allow_screensaver": {
-    "title": "settingKioskAllowScreensaverTitle",
-    "description": "settingKioskAllowScreensaverDescription"
-  },
-  "kiosk.allow_hold": {
-    "title": "settingKioskAllowHoldTitle",
-    "description": "settingKioskAllowHoldDescription"
-  },
-  "kiosk.allow_lockdown": {
-    "title": "settingKioskAllowLockdownTitle",
-    "description": "settingKioskAllowLockdownDescription"
-  },
-  "kiosk.allow_theme": {
-    "title": "settingKioskAllowThemeTitle",
-    "description": "settingKioskAllowThemeDescription"
-  },
-  "kiosk.allow_apps": {
-    "title": "settingKioskAllowAppsTitle",
-    "description": "settingKioskAllowAppsDescription"
-  },
-  "kiosk.allowed_apps": {
-    "title": "settingKioskAllowedAppsTitle",
-    "description": "settingKioskAllowedAppsDescription"
+    "title": "settingKioskAllowQuickControlsLockedTitle",
+    "description": "settingKioskAllowQuickControlsLockedDesc"
   },
   "home.enabled": {
     "title": "settingHomeLauncherEnabledTitle",
@@ -1539,6 +1603,14 @@
     "title": "settingKioskAllowAppsTitle",
     "description": "settingLauncherAppsDescription"
   },
+  "launcher.display": {
+    "title": "settingLauncherDisplayTitle",
+    "description": "settingLauncherDisplayDescription"
+  },
+  "launcher.return_button": {
+    "title": "settingLauncherReturnButtonTitle",
+    "description": "settingLauncherReturnButtonDescription"
+  },
   "launcher.auto_return": {
     "title": "settingLauncherAutoReturnTitle",
     "description": "settingLauncherAutoReturnDescription"
@@ -1552,8 +1624,8 @@
     "description": "settingLauncherAutoReturnHoldDescription"
   },
   "launcher.menu": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "gestures.clap_strictness": {
     "title": "settingClapStrictnessTitle",
@@ -1572,12 +1644,12 @@
     "description": "settingLockdownEnabledDescription"
   },
   "lockdown.menu": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "lockdown.auto_unlock_minutes": {
     "title": "settingLockdownAutoUnlockMinutesTitle",
-    "description": "settingLockdownAutoUnlockMinutesDescription"
+    "description": "settingLockdownAutoUnlockDescQc"
   },
   "lockdown.blackout": {
     "title": "settingLockdownBlackoutTitle",
@@ -1586,6 +1658,14 @@
   "lockdown.allow_screensaver": {
     "title": "settingLockdownAllowScreensaverTitle",
     "description": "settingLockdownAllowScreensaverDescription"
+  },
+  "lockdown.allow_glance": {
+    "title": "settingLockdownAllowGlanceTitle",
+    "description": "settingLockdownAllowGlanceDescription"
+  },
+  "lockdown.allow_voice": {
+    "title": "settingLockdownAllowVoiceTitle",
+    "description": "settingLockdownAllowVoiceDescription"
   },
   "lockdown.exit_gesture": {
     "title": "settingLockdownExitGestureTitle",
@@ -1638,6 +1718,10 @@
   "notifications.volume": {
     "title": "settingNotificationsVolumeTitle",
     "description": "settingNotificationsVolumeDescription"
+  },
+  "notifications.alarm_stream": {
+    "title": "settingNotificationsAlarmStreamTitle",
+    "description": "settingNotificationsAlarmStreamDescription"
   },
   "announcements.enabled": {
     "title": "settingAnnouncementsEnabledTitle",
@@ -1707,25 +1791,21 @@
     "title": "settingWakeWordBackgroundTitle",
     "description": "settingWakeWordBackgroundDescription"
   },
-  "wake_word.prefer_fp32": {
-    "title": "voiceWakeWordPreferFp32Title",
-    "description": "voiceWakeWordPreferFp32Description"
-  },
-  "wake_word.resume_timeout_seconds": {
-    "title": "voiceWakeWordResumeTimeoutSecondsTitle",
-    "description": "voiceWakeWordResumeTimeoutSecondsDescription"
-  },
   "wake_word.return_to_background": {
     "title": "settingWakeWordReturnToBackgroundTitle",
     "description": "settingWakeWordReturnToBackgroundDescription"
   },
   "camera.rtsp.datetime": {
     "title": "settingCameraRtspDateTimeTitle",
-    "description": "settingCameraRtspDateTimeDescription"
+    "description": "settingCameraRtspDateTimeFormatDescription"
   },
   "camera.rtsp.datetime_background": {
     "title": "settingCameraRtspDateTimeBackgroundTitle",
     "description": "settingCameraRtspDateTimeBackgroundDescription"
+  },
+  "camera.rtsp.datetime_24h": {
+    "title": "settingScreensaverClock24hTitle",
+    "description": "settingScreensaverClock24hDescription"
   },
   "screensaver.screen_off_black": {
     "title": "settingScreensaverScreenOffBlackTitle",
@@ -1935,6 +2015,10 @@
     "title": "settingVoiceTtsOutputModeTitle",
     "description": "settingVoiceTtsOutputModeDescription"
   },
+  "voice.tts_output_volume": {
+    "title": "settingVoiceTtsOutputVolumeTitle",
+    "description": "settingVoiceTtsOutputVolumeDescription"
+  },
   "voice.wake_word_engine": {
     "title": "voiceWakeEngine",
     "description": "settingVoiceWakeWordEngineDescription"
@@ -2015,6 +2099,14 @@
     "title": "settingVoiceReactiveBarTitle",
     "description": "settingVoiceReactiveBarDescription"
   },
+  "voice.show_speaker_name": {
+    "title": "settingVoiceShowSpeakerNameTitle",
+    "description": "settingVoiceShowSpeakerNameDescription"
+  },
+  "voice.show_speaker_picture": {
+    "title": "settingVoiceShowSpeakerPictureTitle",
+    "description": "settingVoiceShowSpeakerPictureDescription"
+  },
   "voice.show_command": {
     "title": "settingVoiceShowCommandTitle",
     "description": "settingVoiceShowCommandDescription"
@@ -2043,9 +2135,9 @@
     "title": "settingVoiceAnnouncementLingerTitle",
     "description": "settingVoiceAnnouncementLingerDescription"
   },
-  "voice.timer_pills": {
-    "title": "settingVoiceTimerPillsViewTitle",
-    "description": "settingVoiceTimerPillsViewDescription"
+  "timers.display": {
+    "title": "settingTimersDisplayTitle",
+    "description": "settingTimersDisplayDescription"
   },
   "voice.timer_name_in_pill": {
     "title": "settingVoiceTimerNameInPillTitle",
@@ -2099,14 +2191,6 @@
     "title": "settingVoiceWakeSoundTitle",
     "description": "settingVoiceWakeSoundDescription"
   },
-  "kiosk.allow_alarms": {
-    "title": "settingKioskAllowAlarmsTitle",
-    "description": "settingKioskAllowAlarmsDescription"
-  },
-  "kiosk.allow_timers": {
-    "title": "settingKioskAllowTimersTitle",
-    "description": "settingKioskAllowTimersDescription"
-  },
   "screensaver.clock_alarm_takeover": {
     "title": "settingScreensaverClockAlarmTakeoverTitle",
     "description": "settingScreensaverClockAlarmTakeoverDescription"
@@ -2139,13 +2223,25 @@
     "title": "settingAlarmsMusicTitle",
     "description": "settingAlarmsMusicDescription"
   },
+  "alarms.keep_music": {
+    "title": "settingAlarmsKeepMusicTitle",
+    "description": "settingAlarmsKeepMusicDescription"
+  },
   "alarms.snooze_minutes": {
     "title": "settingAlarmsSnoozeMinutesTitle",
     "description": "settingAlarmsSnoozeMinutesDescription"
   },
+  "alarms.stop_word": {
+    "title": "settingAlarmsStopWordTitle",
+    "description": "settingAlarmsStopWordDescription"
+  },
   "alarms.silence_after_minutes": {
     "title": "settingAlarmsSilenceAfterMinutesTitle",
     "description": "settingAlarmsSilenceAfterMinutesDescription"
+  },
+  "alarms.sunrise_on_new": {
+    "title": "settingAlarmsSunriseOnNewTitle",
+    "description": "settingAlarmsSunriseOnNewDescription"
   },
   "alarms.sunrise_minutes": {
     "title": "settingAlarmsSunriseMinutesTitle",
@@ -2168,8 +2264,8 @@
     "description": "settingAlarmsTtsVoiceDescription"
   },
   "alarms.menu": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "voice.realtime_instructions": {
     "title": "settingVoiceRealtimeInstructionsTitle",
@@ -2282,6 +2378,26 @@
   "voice.realtime_gemini_proactive": {
     "title": "settingVoiceRealtimeGeminiProactiveTitle",
     "description": "settingVoiceRealtimeGeminiProactiveDescription"
+  },
+  "voice.realtime_vercel_api_key": {
+    "title": "settingVoiceRealtimeApiKeyTitle",
+    "description": "settingVoiceRealtimeApiKeyDescription"
+  },
+  "voice.realtime_vercel_endpoint": {
+    "title": "settingVoiceRealtimeEndpointTitle",
+    "description": "settingVoiceRealtimeEndpointDescription"
+  },
+  "voice.realtime_vercel_model": {
+    "title": "settingVoiceRealtimeModelTitle",
+    "description": "settingVoiceRealtimeModelDescription"
+  },
+  "voice.realtime_vercel_voice": {
+    "title": "settingVoiceRealtimeVoiceTitle",
+    "description": "settingVoiceRealtimeVoiceDescription"
+  },
+  "voice.realtime_vercel_reasoning": {
+    "title": "settingVoiceRealtimeReasoningTitle",
+    "description": "settingVoiceRealtimeVercelReasoningDescription"
   },
   "screensaver.media_metadata": {
     "title": "settingScreensaverMediaMetadataTitle",
@@ -2459,6 +2575,10 @@
     "title": "settingLedAnimationsTitle",
     "description": "settingLedAnimationsDescription"
   },
+  "led.brightness": {
+    "title": "settingLedBrightnessTitle",
+    "description": "settingLedBrightnessDescription"
+  },
   "led.enabled": {
     "title": "settingLedEnabledTitle",
     "description": "settingLedEnabledDescription"
@@ -2535,6 +2655,14 @@
     "title": "settingCalendarWeatherEntityTitle",
     "description": "settingCalendarWeatherEntityDescription"
   },
+  "calendar.show_todo": {
+    "title": "settingCalendarShowTodoTitle",
+    "description": "settingCalendarShowTodoDescription"
+  },
+  "calendar.todo_lists": {
+    "title": "settingCalendarTodoListsTitle",
+    "description": "settingCalendarTodoListsDescription"
+  },
   "calendar.allow_edit": {
     "title": "settingCalendarAllowEditTitle",
     "description": "settingCalendarAllowEditDescription"
@@ -2544,16 +2672,12 @@
     "description": "settingCalendarAllowDeleteDescription"
   },
   "calendar.menu": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "calendar.idle_close_minutes": {
     "title": "settingCalendarIdleCloseMinutesTitle",
     "description": "settingIdleCloseCompassDescription"
-  },
-  "kiosk.allow_calendar": {
-    "title": "settingKioskAllowCalendarTitle",
-    "description": "settingKioskAllowCalendarDescription"
   },
   "screensaver.celestial_coordinates": {
     "title": "settingScreensaverCelestialCoordinatesTitle",
@@ -2672,20 +2796,20 @@
     "description": "settingVoiceAmazonLocaleDescription"
   },
   "library.menu": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "library.idle_close_minutes": {
     "title": "settingCalendarIdleCloseMinutesTitle",
     "description": "settingIdleCloseCompassDescription"
   },
-  "kiosk.allow_music_library": {
-    "title": "libraryTitle",
-    "description": "settingKioskAllowMusicLibraryDescription"
-  },
   "library.source": {
     "title": "librarySource",
     "description": "settingLibrarySourceDescription"
+  },
+  "library.playlist_order": {
+    "title": "settingLibraryPlaylistOrderTitle",
+    "description": "settingLibraryPlaylistOrderDescription"
   },
   "library.now_playing_button": {
     "title": "settingLibraryNowPlayingButtonTitle",
@@ -2695,9 +2819,21 @@
     "title": "settingLibrarySquareArtworkTitle",
     "description": "settingLibrarySquareArtworkDescription"
   },
+  "library.provider_icons": {
+    "title": "settingLibraryProviderIconsTitle",
+    "description": "settingLibraryProviderIconsDescription"
+  },
   "library.grid_density": {
     "title": "settingLibraryGridDensityTitle",
     "description": "settingLibraryGridDensityDescription"
+  },
+  "library.list_view": {
+    "title": "settingLibraryListViewTitle",
+    "description": "settingLibraryListViewDescription"
+  },
+  "library.navigation": {
+    "title": "settingLibraryNavigationTitle",
+    "description": "settingLibraryNavigationDescription"
   },
   "library.source_picker": {
     "title": "settingLibrarySourcePickerTitle",
@@ -2706,6 +2842,10 @@
   "library.speaker_pill": {
     "title": "settingSendspinSpeakerPillTitle",
     "description": "settingLibrarySpeakerPillDescription"
+  },
+  "library.hidden": {
+    "title": "settingLibraryHiddenTitle",
+    "description": "settingLibraryHiddenDescription"
   },
   "library.text_scale": {
     "title": "settingSendspinFullscreenTextScaleTitle",
@@ -2719,13 +2859,21 @@
     "title": "settingIntercomVideoQualityTitle",
     "description": "settingIntercomVideoQualityDescription"
   },
-  "nav.style": {
-    "title": "settingNavStyleTitle",
-    "description": "settingNavStyleDescription"
-  },
   "nav.compass_layout": {
     "title": "settingNavCompassLayoutTitle",
     "description": "settingNavCompassLayoutViewsDescription"
+  },
+  "nav.compass_trigger": {
+    "title": "settingNavCompassTriggerTitle",
+    "description": "settingNavCompassTriggerDescription"
+  },
+  "nav.compass_edge_width": {
+    "title": "settingNavCompassEdgeWidthTitle",
+    "description": "settingNavCompassEdgeWidthDescription"
+  },
+  "nav.compass_two_finger": {
+    "title": "settingNavCompassTwoFingerTitle",
+    "description": "settingNavCompassTwoFingerDescription"
   },
   "nav.compass_animation": {
     "title": "settingNavCompassAnimationTitle",
@@ -2740,8 +2888,8 @@
     "description": "settingNavCompassReturnMinutesDescription"
   },
   "nav.compass_menu_items": {
-    "title": "settingNavCompassMenuItemsTitle",
-    "description": "settingNavQuickControlsItemsDescription"
+    "title": "settingQuickControlsItemsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "web.geolocation": {
     "title": "settingWebGeolocationTitle",
@@ -2764,8 +2912,8 @@
     "description": "settingTimersShowBeforeEndDescription"
   },
   "timers.menu": {
-    "title": "settingShowInKioskMenuTitle",
-    "description": "settingUiDrawerItemsDescription"
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
   },
   "timers.enabled": {
     "title": "settingTimersEnabledTitle",
@@ -2779,25 +2927,33 @@
     "title": "settingTimersPauseScreensaverTitle",
     "description": "settingTimersPauseScreensaverDescription"
   },
+  "timers.view_scale": {
+    "title": "settingTimersViewScaleTitle",
+    "description": "settingTimersViewScaleDescription"
+  },
   "voice_match.enabled": {
     "title": "settingVoiceMatchEnabledTitle",
-    "description": "settingVoiceMatchEnabledDescriptionGroundControl"
+    "description": "settingVoiceMatchEnabledDescriptionCommand"
   },
   "voice_match.policy": {
     "title": "settingVoiceMatchPolicyTitle",
-    "description": "settingVoiceMatchPolicyDescriptionChosen"
-  },
-  "voice_match.people": {
-    "title": "settingVoiceMatchPeopleTitle",
-    "description": "settingVoiceMatchPeopleDescription"
+    "description": "settingVoiceMatchPolicyAllowedDescription"
   },
   "voice_match.rejected": {
-    "title": "settingVoiceMatchRejectedTitleChosen",
+    "title": "settingVoiceMatchRejectedNotAllowedTitle",
     "description": "settingVoiceMatchRejectedDescription"
   },
   "voice_match.end_on_other_voice": {
-    "title": "settingVoiceMatchLeaveOutTitle",
-    "description": "settingVoiceMatchLeaveOutDescription"
+    "title": "settingVoiceMatchTrimmingTitle",
+    "description": "settingVoiceMatchTrimmingDescription"
+  },
+  "voice_match.wake_word_aligner": {
+    "title": "settingVoiceMatchWakeWordAlignerTitle",
+    "description": "settingVoiceMatchWakeWordAlignerDescription"
+  },
+  "voice_match.isolation": {
+    "title": "settingVoiceMatchIsolationTitle",
+    "description": "settingVoiceMatchIsolationDescription"
   },
   "voice_match.speaker_sensor": {
     "title": "settingVoiceMatchSpeakerSensorTitle",
@@ -2805,7 +2961,7 @@
   },
   "voice_match.show_speaker": {
     "title": "settingVoiceMatchShowSpeakerTitle",
-    "description": "settingVoiceMatchShowSpeakerDescription"
+    "description": "settingVoiceMatchShowSpeakerOverlayDescription"
   },
   "voice_match.allow_enroll": {
     "title": "settingVoiceMatchAllowEnrollTitle",
@@ -2813,14 +2969,266 @@
   },
   "ground_control.enabled": {
     "title": "settingGroundControlEnabledTitle",
-    "description": "settingGroundControlEnabledDescription"
+    "description": "settingGroundControlEnabledDescriptionVisionMatch"
   },
   "ground_control.address": {
     "title": "settingGroundControlAddressTitle",
     "description": "settingGroundControlAddressDescription"
   },
-  "ground_control.voice_match": {
-    "title": "settingGroundControlVoiceMatchTitle",
-    "description": "settingGroundControlVoiceMatchDescription"
+  "camera.flashlight": {
+    "title": "settingCameraFlashlightTitle",
+    "description": "settingCameraFlashlightDescription"
+  },
+  "vision_match.enabled": {
+    "title": "settingVisionMatchEnableTitle",
+    "description": "settingVisionMatchEnabledDescriptionGroundControl"
+  },
+  "vision_match.face_detection": {
+    "title": "settingVisionMatchFaceDetectionTitle",
+    "description": "settingVisionMatchFaceDetectionDescriptionGroundControl"
+  },
+  "vision_match.hand_gestures": {
+    "title": "settingVisionMatchHandGesturesTitle",
+    "description": "settingVisionMatchHandGesturesDescriptionGroundControl"
+  },
+  "vision_match.face_recognition": {
+    "title": "settingVisionMatchFaceRecognitionTitle",
+    "description": "settingVisionMatchFaceRecognitionDescriptionGroundControl"
+  },
+  "screensaver.face_who": {
+    "title": "settingScreensaverFaceWhoTitle",
+    "description": "settingScreensaverFaceWhoAllowedDescription"
+  },
+  "vision_match.face_confirms_voice": {
+    "title": "settingVisionMatchFaceConfirmsVoiceTitle",
+    "description": "settingVisionMatchFaceConfirmsVoiceDescription"
+  },
+  "vision_match.show_arrivals": {
+    "title": "settingVisionMatchShowArrivalsTitle",
+    "description": "settingVisionMatchShowArrivalsDescription"
+  },
+  "vision_match.show_actions": {
+    "title": "settingVisionMatchShowActionsTitle",
+    "description": "settingVisionMatchShowActionsGeneralDescription"
+  },
+  "vision_match.card_position": {
+    "title": "settingVisionMatchCardPositionTitle",
+    "description": "settingVisionMatchCardPositionDescription"
+  },
+  "vision_match.link_users_switch": {
+    "title": "settingUsersVisionSwitchTitle",
+    "description": "settingVisionMatchLinkUsersSwitchDescription"
+  },
+  "vision_match.link_face_who": {
+    "title": "settingScreensaverFaceWhoTitle",
+    "description": "settingVisionMatchLinkFaceWhoDescription"
+  },
+  "screensaver.face_lock": {
+    "title": "settingScreensaverFaceLockAllowedTitle",
+    "description": "settingScreensaverFaceLockDescription"
+  },
+  "screensaver.face_dark_looks": {
+    "title": "settingScreensaverFaceDarkLooksTitle",
+    "description": "settingScreensaverFaceDarkLooksDescription"
+  },
+  "screensaver.face_light": {
+    "title": "settingScreensaverFaceLightTitle",
+    "description": "settingScreensaverFaceLightDescription"
+  },
+  "screensaver.face_light_source": {
+    "title": "settingScreensaverFaceLightSourceTitle",
+    "description": "settingScreensaverFaceLightSourceDescription"
+  },
+  "screensaver.face_light_brightness": {
+    "title": "settingScreensaverFaceLightBrightnessTitle",
+    "description": "settingScreensaverFaceLightBrightnessDescription"
+  },
+  "screensaver.face_light_fade": {
+    "title": "settingScreensaverFaceLightFadeTitle",
+    "description": "settingScreensaverFaceLightFadeDescription"
+  },
+  "vision_match.link_screensaver_lock": {
+    "title": "settingScreensaverFaceLockAllowedTitle",
+    "description": "settingVisionMatchLinkFaceWhoDescription"
+  },
+  "vision_match.link_face_dark_looks": {
+    "title": "settingScreensaverFaceDarkLooksTitle",
+    "description": "settingVisionMatchLinkFaceWhoDescription"
+  },
+  "vision_match.link_face_light": {
+    "title": "settingScreensaverFaceLightTitle",
+    "description": "settingVisionMatchLinkFaceWhoDescription"
+  },
+  "kiosk.face_skip_pin": {
+    "title": "settingKioskFaceSkipPinAdminTitle",
+    "description": "settingKioskFaceSkipPinAdminDescription"
+  },
+  "lockdown.face_disable": {
+    "title": "settingLockdownFaceDisableAllowedTitle",
+    "description": "settingLockdownFaceDisableAllowedDescription"
+  },
+  "lockdown.face_relock": {
+    "title": "settingLockdownFaceRelockTitle",
+    "description": "settingLockdownFaceRelockAllowedDescription"
+  },
+  "vision_match.link_kiosk_pin": {
+    "title": "settingKioskFaceSkipPinAdminTitle",
+    "description": "settingVisionMatchLinkKioskPinDescription"
+  },
+  "vision_match.link_lockdown_disable": {
+    "title": "settingLockdownFaceDisableAllowedTitle",
+    "description": "settingVisionMatchLinkLockdownDescription"
+  },
+  "vision_match.link_lockdown_relock": {
+    "title": "settingLockdownFaceRelockTitle",
+    "description": "settingVisionMatchLinkLockdownDescription"
+  },
+  "vision_match.presence_sensors": {
+    "title": "settingVisionMatchPresenceSensorsTitle",
+    "description": "settingVisionMatchPresenceSensorsDescription"
+  },
+  "calendar.face_focus": {
+    "title": "settingCalendarFaceFocusTitle",
+    "description": "settingCalendarFaceFocusDescription"
+  },
+  "vision_match.link_calendar_focus": {
+    "title": "settingCalendarFaceFocusTitle",
+    "description": "settingVisionMatchLinkCalendarFocusDescription"
+  },
+  "vision_match.link_todo_focus": {
+    "title": "settingCalendarFaceFocusTitle",
+    "description": "settingVisionMatchLinkTodoFocusDescription"
+  },
+  "voice.companion_mode": {
+    "title": "settingVoiceCompanionModeTitle",
+    "description": "settingVoiceCompanionModeDescription"
+  },
+  "dashboards.haptics": {
+    "title": "settingHaHapticsTitle",
+    "description": "settingNativeDashboardsHapticsDescription"
+  },
+  "dashboards.carousel": {
+    "title": "settingHaDashboardCarouselTitle",
+    "description": "settingNativeDashboardsCarouselDescription"
+  },
+  "dashboards.carousel_direction": {
+    "title": "settingNativeDashboardsCarouselDirectionTitle",
+    "description": "settingNativeDashboardsCarouselDirectionDescription"
+  },
+  "dashboards.haptics_strength": {
+    "title": "settingHaHapticsStrengthTitle",
+    "description": "settingHaHapticsStrengthDescription"
+  },
+  "dashboards.tap_sound": {
+    "title": "settingHaTapSoundTitle",
+    "description": "settingNativeDashboardsTapSoundSkinDescription"
+  },
+  "dashboards.tap_sound_volume": {
+    "title": "settingHaTapSoundVolumeTitle",
+    "description": "settingScreensaverGlanceTapSoundVolumeDescription"
+  },
+  "battery_saver.enabled": {
+    "title": "settingBatterySaverEnabledTitle",
+    "description": "settingBatterySaverEnabledDescription"
+  },
+  "battery_saver.menu": {
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
+  },
+  "battery_saver.disable_when_plugged": {
+    "title": "settingBatterySaverDisableWhenPluggedTitle",
+    "description": "settingBatterySaverDisableWhenPluggedDescription"
+  },
+  "battery_saver.plugged_min_level": {
+    "title": "settingBatterySaverPluggedMinLevelTitle",
+    "description": "settingBatterySaverPluggedMinLevelDescription"
+  },
+  "battery_saver.multicast_lock": {
+    "title": "settingBatterySaverMulticastLockTitle",
+    "description": "settingBatterySaverMulticastLockDescription"
+  },
+  "battery_saver.wifi_lock": {
+    "title": "settingBatterySaverWifiLockTitle",
+    "description": "settingBatterySaverWifiLockDescription"
+  },
+  "battery_saver.cpu_lock": {
+    "title": "settingBatterySaverCpuLockTitle",
+    "description": "settingBatterySaverCpuLockDescription"
+  },
+  "battery_saver.audio_lock": {
+    "title": "settingBatterySaverAudioLockTitle",
+    "description": "settingBatterySaverAudioLockDescription"
+  },
+  "battery_saver.bluetooth_scan": {
+    "title": "settingBatterySaverBluetoothScanTitle",
+    "description": "settingBatterySaverBluetoothScanDescription"
+  },
+  "battery_saver.location": {
+    "title": "settingBatterySaverLocationTitle",
+    "description": "settingBatterySaverLocationDescription"
+  },
+  "battery_saver.webview": {
+    "title": "settingBatterySaverWebviewTitle",
+    "description": "settingBatterySaverWebviewDescription"
+  },
+  "battery_saver.camera": {
+    "title": "settingBatterySaverCameraTitle",
+    "description": "settingBatterySaverCameraDescription"
+  },
+  "battery_saver.esphome": {
+    "title": "settingBatterySaverEsphomeTitle",
+    "description": "settingBatterySaverEsphomeDescription"
+  },
+  "todo.open_on": {
+    "title": "settingTodoOpenOnTitle",
+    "description": "settingTodoOpenOnDescription"
+  },
+  "todo.add_again": {
+    "title": "todoAddAgain",
+    "description": "settingTodoAddAgainDescription"
+  },
+  "todo.allow_edit": {
+    "title": "settingTodoAllowEditTitle",
+    "description": "settingTodoAllowEditDescription"
+  },
+  "todo.allow_delete": {
+    "title": "settingTodoAllowDeleteTitle",
+    "description": "settingTodoAllowDeleteDescription"
+  },
+  "todo.face_focus": {
+    "title": "settingCalendarFaceFocusTitle",
+    "description": "settingTodoFaceFocusDescription"
+  },
+  "todo.menu": {
+    "title": "settingShowInQuickControlsTitle",
+    "description": "settingQuickControlsItemsDesc"
+  },
+  "todo.idle_close_minutes": {
+    "title": "settingCalendarIdleCloseMinutesTitle",
+    "description": "settingIdleCloseCompassDescription"
+  },
+  "users.show_in_drawer": {
+    "title": "settingUsersAllowManualSwitchTitle",
+    "description": "settingUsersAllowManualSwitchDesc"
+  },
+  "users.idle_revert_minutes": {
+    "title": "settingUsersIdleRevertMinutesTitle",
+    "description": "settingUsersIdleRevertMinutesDescription"
+  },
+  "users.vision_switch": {
+    "title": "settingUsersVisionSwitchTitle",
+    "description": "settingUsersVisionSwitchDescription"
+  },
+  "users.vision_switch_pin": {
+    "title": "settingUsersVisionSwitchPinTitle",
+    "description": "settingUsersVisionSwitchPinDescription"
+  },
+  "users.voice_switch": {
+    "title": "settingUsersVoiceSwitchTitle",
+    "description": "settingUsersVoiceSwitchDescription"
+  },
+  "users.voice_switch_pin": {
+    "title": "settingUsersVoiceSwitchPinTitle",
+    "description": "settingUsersVoiceSwitchPinDescription"
   }
 }

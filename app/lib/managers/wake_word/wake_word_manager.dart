@@ -93,10 +93,7 @@ class WakeWordManager extends Manager
   WakeWordEngine? _engineFor(WakeWordEngineType type) => switch (type) {
     WakeWordEngineType.vsWakeWord => _engines.putIfAbsent(
       type,
-      () => VswwEngine(
-        log,
-        preferInt8: () => !_settings.get(defs.wakeWordPreferFp32),
-      ),
+      () => VswwEngine(log),
     ),
     WakeWordEngineType.microWakeWord => _engines.putIfAbsent(
       type,
@@ -331,12 +328,11 @@ class WakeWordManager extends Manager
       ..onNearMiss = _diagnosticsOn ? _onNearMiss : null;
   }
 
-  /// Wake word arbitration: only the native satellite takes part, and only
-  /// with the switch on. The arbiter is made on first use and kept.
+  /// Wake word arbitration: only with Voice Satellite on and the switch on.
+  /// The arbiter is made on first use and kept.
   bool get _arbitrationOn =>
       enabled &&
-      _settings.get(defs.voiceRuntime) == 'native' &&
-      _settings.get(defs.voiceEnabled) &&
+      _settings.voiceSatelliteOn &&
       _settings.get(defs.voiceWakeArbitration);
 
   Duration get _arbitrationWindow => Duration(
@@ -492,10 +488,7 @@ class WakeWordManager extends Manager
   /// switched on, or the integration's engine on a dashboard runtime. With
   /// the native satellite off nothing listens, so the microphone and the
   /// background listening grants are not needed.
-  bool get inUse =>
-      enabled &&
-      (_settings.get(defs.voiceRuntime) == 'dashboard' ||
-          _settings.get(defs.voiceEnabled));
+  bool get inUse => _settings.wakeWordInUse;
 
   /// The satellite is muted (the card said so when it released the mic).
   /// Carried on [WakeWordStateChanged] so the clap detector goes quiet too.
@@ -505,24 +498,8 @@ class WakeWordManager extends Manager
   /// while detection is paused for the duration of a voice turn.
   bool get listening => _engine.running && _active;
 
-  /// The wake-word config inherited from Voice Satellite (null until the VS
-  /// card pushes it via setWakeWordConfig).
+  /// The active wake-word config.
   WakeWordConfig? get config => _config;
-
-  /// The page's Voice Satellite announced it knows the delegated pipeline
-  /// transport (docs/js-api.md, "Pipeline delegation").
-  bool _pagePipelineSupport = false;
-
-  /// Whether voice turns will run their transport natively: the card said
-  /// it knows the delegated pipeline AND this app can take it (Home
-  /// Assistant configured, kill switch on). Rendered as the "Native voice
-  /// pipeline" row by both settings UIs, off [describeState] so the two
-  /// cannot disagree.
-  bool get nativePipelineSupported =>
-      _pagePipelineSupport &&
-      _settings.get(defs.vsNativePipeline) &&
-      _settings.get(defs.haUrl).isNotEmpty &&
-      _settings.get(defs.haToken).isNotEmpty;
 
   /// Whether this app will natively handle wake-word detection for the
   /// pushed config: the user enabled wake word detection in *our* settings
@@ -879,7 +856,6 @@ class WakeWordManager extends Manager
     'muted': _muted,
     'needsAppSettings': needsAppSettings,
     'stopWord': _config?.stopModel?.wakeWord,
-    'nativePipeline': nativePipelineSupported,
     'models': [
       for (final m in _config?.models ?? const <WakeWordModelRef>[])
         {
@@ -929,6 +905,20 @@ class WakeWordManager extends Manager
       log.info(name, e.active ? 'paused for $what' : 'resumed after $what');
       _sync();
     });
+    bus.on<IntercomVoiceHangupChanged>().listen((e) {
+      if (e.wakeWord != _intercomWakeHangup) {
+        _intercomWakeHangup = e.wakeWord;
+        log.info(
+          name,
+          e.wakeWord
+              ? 'listening for the wake word to end the intercom call'
+              : 'the wake word no longer ends an intercom call',
+        );
+        _sync();
+      }
+      unawaited(setStopWordArmed(e.stopWord, holder: _intercomHolder));
+    });
+    bus.on<BatterySaverChanged>().listen((_) => _sync());
     bus.on<SettingChanged>().listen((e) {
       if ((e.key == defs.wakeWordBackground.key ||
               e.key == defs.wakeWordReturnToBackground.key) &&
@@ -937,7 +927,8 @@ class WakeWordManager extends Manager
       }
       if (e.key == defs.wakeWordEnabled.key ||
           e.key == defs.wakeWordBackground.key ||
-          e.key == defs.lockdownEnabled.key) {
+          e.key == defs.lockdownEnabled.key ||
+          e.key == defs.lockdownAllowVoice.key) {
         _sync();
       } else if (e.key == defs.audioMicDevice.key) {
         // The engine reads its capture device when the mic opens, so a new
@@ -968,12 +959,8 @@ class WakeWordManager extends Manager
       } else if (e.key == defs.voiceWakeArbitration.key ||
           e.key == defs.voiceWakeArbitrationWindowMs.key ||
           e.key == defs.voiceEnabled.key ||
-          e.key == defs.voiceRuntime.key) {
+          e.key == defs.voiceCompanionMode.key) {
         unawaited(_applyArbitration());
-      } else if (e.key == defs.wakeWordPreferFp32.key) {
-        // Models are fetched at engine start; a precision flip needs the
-        // same stop/start to re-download as a mic change does.
-        _restartForMicChange('model precision preference changed');
       }
     });
 
@@ -1020,10 +1007,6 @@ class WakeWordManager extends Manager
             if (config == null) {
               return const CommandResult.fail('invalid wake word config');
             }
-            // The card announces whether it knows the delegated pipeline
-            // transport; absent means a build that predates it. Recorded per
-            // push (one per page load), so a downgrade reads honest.
-            _pagePipelineSupport = p['nativePipeline'] == true;
             await configure(config, source: 'page');
             return CommandResult.ok({
               'available': available,
@@ -1542,6 +1525,14 @@ class WakeWordManager extends Manager
   /// Whether an intercom call holds detection (see _sync).
   bool _intercomHold = false;
 
+  /// Whether the wake word ends the intercom call going on (Hang up call
+  /// by saying): the call then leaves detection running, and a detection
+  /// hangs up and starts no turn.
+  bool _intercomWakeHangup = false;
+
+  /// The stop word's holder for an intercom call that it ends.
+  static const _intercomHolder = 'intercom';
+
   /// Run [config]: what Voice Satellite pushes from the page, or what the
   /// native satellite builds from its own settings ([source] says which, for
   /// the log). A genuinely new config (a different wake word, the stop word
@@ -1571,11 +1562,13 @@ class WakeWordManager extends Manager
       '${available ? '' : ' (no native runner, reporting unavailable)'}',
     );
     await _sync();
-    // A fresh config owns no interruptible state yet, so it cannot want the
-    // stop word armed. Without this, a page reload would inherit the previous
-    // page's arming: it never disarms on the way out, and an unchanged config
-    // does not restart the engine.
-    await _engine.setStopWordActive(false);
+    // A page's arming does not outlive its config: a reloaded page would
+    // otherwise inherit the previous page's, which never disarms on the way
+    // out, and an unchanged config does not restart the engine. The native
+    // holders do outlive it. The native satellite pushes a config whenever
+    // its settings change (a custom model, the sensitivity), in the middle
+    // of an answer, an announcement or a ringing timer too.
+    await _engine.setStopWordActive(_stopWordHolders.isNotEmpty);
   }
 
   /// Stop detection and close the microphone until the next [configure]:
@@ -1716,8 +1709,13 @@ class WakeWordManager extends Manager
     // answer voice any more than touch. The engine stops (mic closed) and
     // comes back through this same sync when the mode lifts, exactly as if
     // the wake word toggle had been flipped, without touching the setting.
+    // Allow Voice Satellite keeps it listening under the lock.
+    final lockdownMutes =
+        _settings.get(defs.lockdownEnabled) &&
+        !_settings.get(defs.lockdownAllowVoice);
+    final batterySaverMutes = _settings.batterySaverState.pauseBackgroundAudio;
     final shouldRun =
-        enabled && available && !_settings.get(defs.lockdownEnabled);
+        enabled && available && !lockdownMutes && !batterySaverMutes;
     // A config that switched runners (vsWakeWord -> microWakeWord) leaves the
     // previous engine running and holding the mic. Stop it before starting the
     // new one, or two engines fight over the microphone.
@@ -1754,6 +1752,11 @@ class WakeWordManager extends Manager
         );
         _runningEngine = _engine;
         _watchPlayback();
+        // A fresh engine starts disarmed, so the native holders arm it
+        // again (a config that restarted it, the mic coming back).
+        if (_stopWordHolders.isNotEmpty) {
+          await _engine.setStopWordActive(true);
+        }
         // A tester opened before this engine came up (or across an engine
         // switch) still gets its telemetry.
         if (_testers > 0) _applyTelemetry();
@@ -1779,8 +1782,9 @@ class WakeWordManager extends Manager
     }
     if (_engine.running) {
       // An intercom call holds detection too: the far voice and the near
-      // one both stay out of the assistant, and the page never asked.
-      if (_active && !_intercomHold) {
+      // one both stay out of the assistant, and the page never asked. A
+      // call the wake word ends keeps it listening.
+      if (_active && (!_intercomHold || _intercomWakeHangup)) {
         await _engine.resumeDetection();
       } else {
         await _engine.pauseDetection();
@@ -1801,7 +1805,18 @@ class WakeWordManager extends Manager
   Future<void> _onStopDetection() async {
     log.info(name, 'stop word detected');
     _recordStopActivation();
+    // Armed for the intercom call alone, it ends the call. A ringing
+    // timer or alarm or an answer that wanted it too takes it first. Read
+    // before the event goes out: whoever acts on it lets go of the stop
+    // word on the spot.
+    final endsCall =
+        _stopWordHolders.length == 1 &&
+        _stopWordHolders.contains(_intercomHolder);
     bus.publish(const StopWordDetected());
+    if (endsCall) {
+      log.info(name, 'the stop word ends the intercom call');
+      bus.publish(const IntercomHangupRequested());
+    }
   }
 
   /// Bring the app to the front when the wake word arrived while we were
@@ -1841,6 +1856,16 @@ class WakeWordManager extends Manager
     WakeWordModelRef model, {
     bool simulated = false,
   }) async {
+    if (_intercomWakeHangup) {
+      // Heard during an intercom call that it ends: no turn, no chime and
+      // no arbitration, the call just closes. The engine paused itself on
+      // the way here, so the sync puts detection back.
+      log.info(name, 'detected "${model.id}", ending the intercom call');
+      _recordActivation(model, simulated: simulated);
+      bus.publish(const IntercomHangupRequested());
+      unawaited(_sync());
+      return;
+    }
     // The engine has already paused detection and kept the mic — it is the
     // audio source for the turn the page is about to run.
     _active = false;
@@ -1956,11 +1981,8 @@ class WakeWordManager extends Manager
   /// backstop, never the page's timeout.
   void _armResumeTimer({int deferred = 0}) {
     _resumeTimer?.cancel();
-    final timeout = _settings.get(defs.voiceRuntime) == 'native'
-        ? _turnCeilingSeconds
-        : _settings.get(defs.wakeWordResumeTimeoutSeconds).toInt();
-    if (timeout <= 0) return;
-    _resumeTimer = Timer(Duration(seconds: timeout), () async {
+    const timeout = _turnCeilingSeconds;
+    _resumeTimer = Timer(const Duration(seconds: timeout), () async {
       if (_active) return;
       final waited = (deferred + 1) * timeout;
       if (_turnStreamOpen && waited < _turnCeilingSeconds) {

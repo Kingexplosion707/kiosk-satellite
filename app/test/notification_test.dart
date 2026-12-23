@@ -569,6 +569,26 @@ void main() {
     // Nothing of the caller's to fall back from.
     expect(chime['fallback'], isNull);
     expect(chime['volume'], closeTo(0.4, 1e-9));
+    // On the media stream, under the master volume, unless asked.
+    expect(chime.containsKey('alarmStream'), isFalse);
+  });
+
+  test('Ignore master volume plays the chime on the alarm stream', () async {
+    await settings.set(notificationsAlarmStream, true);
+    await settings.set(notificationsVolume, 0.4);
+    await show({'message': 'Doorbell', 'duration': 0});
+    expect(executed.single.$2['alarmStream'], isTrue);
+    expect(executed.single.$2['volume'], closeTo(0.4, 1e-9));
+    // The action's own volume still picks the loudness of one notification.
+    executed.clear();
+    await show({'message': 'Laundry', 'duration': 0, 'volume': 0.2});
+    expect(executed.single.$2['alarmStream'], isTrue);
+    expect(executed.single.$2['volume'], closeTo(0.2, 1e-9));
+    // Off again: back under the master volume.
+    await settings.set(notificationsAlarmStream, false);
+    executed.clear();
+    await show({'message': 'Dryer', 'duration': 0});
+    expect(executed.single.$2.containsKey('alarmStream'), isFalse);
   });
 
   test(
@@ -812,6 +832,81 @@ void main() {
       expect(find.text('Front door opened'), findsNothing);
     },
   );
+
+  group('ESPHome open_popup and close_popup (issue #2089)', () {
+    late List<(String, Map<String, Object?>)> calls;
+    late CommandResult answer;
+
+    setUp(() {
+      calls = [];
+      answer = const CommandResult.ok();
+      for (final name in [
+        'stopScreensaver',
+        'screenOn',
+        'hideCameraView',
+        'hideOverlayPage',
+        'openNativePopup',
+        'closeNativePopup',
+      ]) {
+        commands.register(
+          Command(
+            name: name,
+            description: 'stub',
+            handler: (p) async {
+              calls.add((name, p));
+              return name == 'openNativePopup'
+                  ? answer
+                  : const CommandResult.ok();
+            },
+          ),
+        );
+      }
+    });
+
+    test('both actions are listed and answer', () {
+      final surface = EspEntitySurface(bus, commands, Logger(), settings);
+      final services = surface.buildServices();
+      final open = services.singleWhere((s) => s['name'] == 'open_popup');
+      expect(open['supportsResponse'], isTrue);
+      expect(open['args'], [
+        {'name': 'popup', 'type': 'string'},
+      ]);
+      final close = services.singleWhere((s) => s['name'] == 'close_popup');
+      expect(close['supportsResponse'], isTrue);
+      expect(close['args'], isEmpty);
+    });
+
+    test('open_popup wakes the kiosk and clears what would cover it', () async {
+      final surface = EspEntitySurface(bus, commands, Logger(), settings);
+      expect(
+        await surface.handleService('open_popup', {'popup': 'home#entrance'}),
+        isEmpty,
+      );
+      expect(calls.map((c) => c.$1), [
+        'stopScreensaver',
+        'screenOn',
+        'hideCameraView',
+        'hideOverlayPage',
+        'openNativePopup',
+      ]);
+      expect(calls.last.$2, {'popup': 'home#entrance'});
+    });
+
+    test('a popup that does not open is an error', () async {
+      answer = const CommandResult.fail('no dashboard home');
+      final surface = EspEntitySurface(bus, commands, Logger(), settings);
+      await expectLater(
+        surface.handleService('open_popup', {'popup': 'home#entrance'}),
+        throwsStateError,
+      );
+    });
+
+    test('close_popup closes it', () async {
+      final surface = EspEntitySurface(bus, commands, Logger(), settings);
+      expect(await surface.handleService('close_popup', const {}), isEmpty);
+      expect(calls.single.$1, 'closeNativePopup');
+    });
+  });
 
   group('ESPHome open_url and close_url', () {
     late List<(String, Map<String, Object?>)> calls;

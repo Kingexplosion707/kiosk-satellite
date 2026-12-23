@@ -8,11 +8,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:intl/intl.dart' show NumberFormat;
 import 'compass/compass_center.dart';
+import 'compass/compass_touch_claims.dart';
 import 'glance_row.dart';
 import 'lyrics_view.dart';
 import 'resized_image.dart';
 import 'theme.dart';
 import 'thumb_cache.dart';
+import 'toast.dart';
 
 import '../app_container.dart';
 import '../core/app_locales.dart';
@@ -208,13 +210,17 @@ class SendspinFullscreenView extends StatefulWidget {
   const SendspinFullscreenView({
     super.key,
     required this.container,
-    this.alongsideScreensaver = false,
+    this.sharedSide,
   });
 
   final AppContainer container;
 
-  /// The host supplies a panel-sized MediaQuery while sharing the display.
-  final bool alongsideScreensaver;
+  /// The side the player takes while it shares the display with the
+  /// screensaver, `right` or `bottom`, null when it fills it. The host
+  /// supplies a panel-sized MediaQuery while sharing.
+  final String? sharedSide;
+
+  bool get alongsideScreensaver => sharedSide != null;
 
   @override
   State<SendspinFullscreenView> createState() => _SendspinFullscreenViewState();
@@ -224,6 +230,9 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
   AppContainer get c => widget.container;
 
   Uint8List? _artBytes;
+
+  /// The loaded artwork's width over its height, 1 for square art or none.
+  double _artAspect = 1;
   String _artUrl = '';
   String _loadedArtUrl = '';
   Object? _presentation;
@@ -232,6 +241,20 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
   /// with lyrics on and their lookup still out, the layout holds rather
   /// than dropping to the plain look and back for the beat it takes.
   bool _panelShown = false;
+
+  /// What this view last reported to [SendspinManager.fullscreenLayout].
+  NowPlayingLayout? _published;
+
+  /// Reports how the view is drawn once the frame is done, since a
+  /// listener may rebuild other widgets (issue #1893).
+  void _publish(NowPlayingLayout layout) {
+    if (layout == _published) return;
+    _published = layout;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !identical(_published, layout)) return;
+      c.sendspin.fullscreenLayout.value = layout;
+    });
+  }
 
   /// The lyrics and queue settings decide the layout, so a flip from the
   /// view's own buttons or either settings surface rebuilds it.
@@ -252,7 +275,9 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
           e.key == defs.sendspinFullscreenButtonScale.key ||
           e.key == defs.sendspinFullscreenLayout.key ||
           e.key == defs.sendspinFullscreenDoubleTap.key ||
-          e.key == defs.sendspinFullscreenCloseButton.key) {
+          e.key == defs.sendspinFullscreenCloseButton.key ||
+          e.key == defs.sendspinFullscreenSplitHideArt.key ||
+          e.key == defs.sendspinFullscreenSplitHideLyrics.key) {
         _onLayoutChanged();
       }
     });
@@ -260,16 +285,33 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
     // whole layout, not just the row, so the view rebuilds with it.
     c.glance.entities.addListener(_onLayoutChanged);
     c.compassCenter.addListener(_onLayoutChanged);
+    c.users.activeUser.addListener(_onLayoutChanged);
+    c.users.revision.addListener(_onLayoutChanged);
+    // The close and library buttons come and go with the lock, which a
+    // chosen person opens while the view is up.
+    c.screensaver.faceLocked.addListener(_onLayoutChanged);
     _onNowPlaying();
   }
 
   @override
   void dispose() {
+    // Cleared after the frame, and only if no view took over the report
+    // since: a view mounted in the same frame publishes its own first.
+    final published = _published;
+    final layout = c.sendspin.fullscreenLayout;
+    if (published != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (identical(layout.value, published)) layout.value = null;
+      });
+    }
     c.sendspin.nowPlaying.removeListener(_onNowPlaying);
     c.sendspin.lyrics.removeListener(_onLayoutChanged);
     c.sendspin.lyricsPending.removeListener(_onLayoutChanged);
     c.glance.entities.removeListener(_onLayoutChanged);
     c.compassCenter.removeListener(_onLayoutChanged);
+    c.users.activeUser.removeListener(_onLayoutChanged);
+    c.users.revision.removeListener(_onLayoutChanged);
+    c.screensaver.faceLocked.removeListener(_onLayoutChanged);
     _settingsSub?.cancel();
     super.dispose();
   }
@@ -301,9 +343,17 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
 
   Future<void> _fetchArt(String url) async {
     final bytes = await fetchSendspinArtwork(c, url);
+    var aspect = 1.0;
+    if (bytes != null) {
+      try {
+        final (width, height) = await imageUprightSize(bytes);
+        if (width > 0 && height > 0) aspect = width / height;
+      } catch (_) {}
+    }
     if (mounted && url == _artUrl) {
       setState(() {
         _artBytes = bytes;
+        _artAspect = aspect;
         _loadedArtUrl = url;
       });
     }
@@ -349,17 +399,20 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
         controls &&
         (!doubleTap || c.settings.get(defs.sendspinFullscreenCloseButton)) &&
         !widget.alongsideScreensaver &&
-        c.compassCenter.value != 'now_playing';
+        c.compassCenter.value != 'now_playing' &&
+        // A screensaver only the chosen people dismiss takes no touches.
+        !c.screensaver.faceLocked.value;
     final showPlayerChip =
-        c.settings.get(defs.sendspinSpeakerPill) &&
+        c.users.showNowPlayingSpeakerPill &&
         c.sendspin.playerChipName.isNotEmpty;
     // The way into the music library, beside the close button.
     final showLibrary =
         controls &&
         !widget.alongsideScreensaver &&
         c.settings.get(defs.libraryNowPlayingButton) &&
-        c.settings.get(defs.kioskAllowMusicLibrary) &&
-        c.musicLibrary.available.isNotEmpty;
+        c.users.canOpenMusicLibrary &&
+        c.musicLibrary.available.isNotEmpty &&
+        !c.screensaver.faceLocked.value;
     // The queue panel (controls only: its button lives there) and the
     // lyrics share one slot, the queue winning while it is open. Either
     // takes whatever spare axis the panel has: a second column on a
@@ -367,7 +420,16 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
     // panel too small for either keeps the plain now-playing look rather
     // than squeezing two lines into a corner.
     final queue = controls && c.sendspin.queueOpen;
-    final lyricsOn = !queue && c.settings.get(defs.sendspinLyrics);
+    // Beside the screensaver the lyrics can be left out altogether (issue
+    // #1662), and the cover with them.
+    final hideLyrics =
+        widget.alongsideScreensaver &&
+        c.settings.get(defs.sendspinFullscreenSplitHideLyrics);
+    final hideCover =
+        widget.alongsideScreensaver &&
+        c.settings.get(defs.sendspinFullscreenSplitHideArt);
+    final lyricsOn =
+        !queue && !hideLyrics && c.settings.get(defs.sendspinLyrics);
     final haveLyrics =
         lyricsOn &&
         (c.sendspin.lyrics.value.isNotEmpty ||
@@ -400,6 +462,22 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
         : const <String>[];
     _panelShown =
         sideBySide || stacked || panelOnly || (horizontal && havePanel);
+    _publish(
+      NowPlayingLayout(
+        layout: horizontal
+            ? 'horizontal'
+            : artOnly
+            ? 'art_only'
+            : 'vertical',
+        panel: !_panelShown
+            ? null
+            : queue
+            ? 'queue'
+            : 'lyrics',
+        side: widget.sharedSide,
+        controls: controls,
+      ),
+    );
 
     // On a Material of its own: the rows are ink wells, and their focus
     // highlight only paints on one.
@@ -492,7 +570,8 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
                 final detailsHeight = havePanel
                     ? titleSize * 2.3 + artistSize * 2.8 + 16 + gap * 0.5
                     : 0.0;
-                final coverSize = min(
+                final cover = nowPlayingCoverSize(
+                  art == null ? 1 : _artAspect,
                   box.maxWidth,
                   max(48.0, box.maxHeight - detailsHeight),
                 );
@@ -501,9 +580,10 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
                     Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        SizedBox.square(
+                        SizedBox(
                           key: const ValueKey('horizontal-cover'),
-                          dimension: coverSize,
+                          width: cover.width,
+                          height: cover.height,
                           child: AnimatedSwitcher(
                             duration: const Duration(milliseconds: 700),
                             child: art == null
@@ -522,7 +602,7 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
                                       image: resizedMemoryImage(
                                         art,
                                         width:
-                                            (coverSize *
+                                            (cover.width *
                                                     MediaQuery.devicePixelRatioOf(
                                                       context,
                                                     ))
@@ -621,12 +701,21 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
       return LayoutBuilder(
         builder: (context, full) {
           final area = padding.deflateRect(Offset.zero & full.biggest);
-          final coverSize = max(0.0, min(area.width, area.height));
+          final coverSize = nowPlayingCoverSize(
+            art == null ? 1 : _artAspect,
+            max(0.0, area.width),
+            max(0.0, area.height),
+          );
           final cover = Rect.fromCenter(
             center: area.center,
-            width: coverSize,
-            height: coverSize,
+            width: coverSize.width,
+            height: coverSize.height,
           );
+          // The details and transport keep the square a cover would take,
+          // so a wide frame from a show does not stretch them across the
+          // screen.
+          final square = max(0.0, min(area.width, area.height));
+          final controlsLeft = area.center.dx - square / 2;
           return Stack(
             fit: StackFit.expand,
             children: [
@@ -651,7 +740,7 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
                             image: resizedMemoryImage(
                               art,
                               width:
-                                  (coverSize *
+                                  (coverSize.width *
                                           MediaQuery.devicePixelRatioOf(
                                             context,
                                           ))
@@ -672,12 +761,12 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
                   fit: StackFit.expand,
                   children: [
                     const ColoredBox(color: Color(0x99000000)),
-                    // As wide as the cover, as tall as the screen allows.
-                    // Half the inset below: the transport already keeps a
-                    // margin under its buttons.
+                    // As wide as a square cover, as tall as the screen
+                    // allows. Half the inset below: the transport already
+                    // keeps a margin under its buttons.
                     Positioned(
-                      left: cover.left,
-                      width: coverSize,
+                      left: controlsLeft,
+                      width: square,
                       top: area.top,
                       bottom: full.maxHeight - area.bottom,
                       child: Padding(
@@ -720,8 +809,7 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
                                         // Sized to the cover, not the
                                         // column a portrait screen leaves.
                                         maxHeight:
-                                            min(inner.maxHeight, coverSize) *
-                                            0.5,
+                                            min(inner.maxHeight, square) * 0.5,
                                         shadows: _overArtShadows,
                                       ),
                                     ),
@@ -770,6 +858,7 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
                     artistSize: artistSize * 0.85,
                     gap: gap * 0.5,
                     horizontalPadding: 8,
+                    showCover: !hideCover,
                   ),
                   width: artSize * 0.85 * 1.5 * max(1.0, textScale),
                 ),
@@ -805,6 +894,7 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
                       artistSize: artistSize * 0.9,
                       gap: gap * 0.6,
                       horizontalPadding: 12,
+                      showCover: !hideCover,
                     ),
                     width: screen.width - 40,
                   ),
@@ -832,6 +922,7 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
               artistSize: artistSize,
               gap: gap,
               horizontalPadding: 0,
+              showCover: !hideCover,
             ),
             width: portraitCover
                 ? coverWidth
@@ -884,6 +975,7 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
                   ),
                   scale: controlsScale,
                   maxHeight: screen.height * 0.5,
+                  hideLyrics: hideLyrics,
                 ),
               ),
             ),
@@ -1060,6 +1152,7 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
     required double artistSize,
     required double gap,
     required double horizontalPadding,
+    bool showCover = true,
   }) {
     return LayoutBuilder(
       builder: (context, box) {
@@ -1094,12 +1187,20 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
             ? 0.0
             : textHeight(artist, artistStyle);
         final spare = max(0.0, box.maxHeight - titleHeight - artistHeight);
-        final fittedGap = min(gap, spare * 0.15);
+        final fittedGap = showCover ? min(gap, spare * 0.15) : 0.0;
         final artistGap = artist.isEmpty ? 0.0 : min(12.0, spare * 0.1);
-        final coverSize = min(
-          min(art == null ? artSize * 0.45 : artSize, box.maxWidth),
-          max(0.0, spare - fittedGap - artistGap),
+        final coverHeight = showCover
+            ? min(
+                art == null ? artSize * 0.45 : artSize,
+                max(0.0, spare - fittedGap - artistGap),
+              )
+            : 0.0;
+        final cover = nowPlayingCoverSize(
+          art == null ? 1 : _artAspect,
+          box.maxWidth,
+          coverHeight,
         );
+        final coverSize = cover.height;
         return FittedBox(
           fit: BoxFit.scaleDown,
           child: SizedBox(
@@ -1119,12 +1220,12 @@ class _SendspinFullscreenViewState extends State<SendspinFullscreenView> {
                         image: resizedMemoryImage(
                           art,
                           width:
-                              (coverSize *
+                              (cover.width *
                                       MediaQuery.devicePixelRatioOf(context))
                                   .ceil(),
                         ),
-                        width: coverSize,
-                        height: coverSize,
+                        width: cover.width,
+                        height: cover.height,
                         fit: BoxFit.cover,
                         gaplessPlayback: true,
                       ),
@@ -2345,6 +2446,13 @@ class _GroupMenuState extends State<_GroupMenu> {
   /// here stands until then.
   final _levels = <String, double>{};
 
+  /// Whether the menu lists where the music can move to instead of the
+  /// group (issue #1857), the pick a move is on its way to and why the
+  /// last one did not go through.
+  bool _moveList = false;
+  String? _moving;
+  String? _moveError;
+
   @override
   void initState() {
     super.initState();
@@ -2429,6 +2537,50 @@ class _GroupMenuState extends State<_GroupMenu> {
           : m,
   ]);
 
+  /// Where the music can move to: every listed player outside the
+  /// group. This device's own player is none of them, whatever name it
+  /// is listed under.
+  List<_MoveTarget> get _moveTargets {
+    final sendspin = widget.container.sendspin;
+    final group = _group;
+    return [
+      for (final m in _members)
+        if (!m.inGroup &&
+            m.id != group?.selfId &&
+            m.id != group?.leaderId &&
+            !sendspin.isOwnPlayer(m.id))
+          _MoveTarget(pick: 'ma:${m.id}', name: m.name, available: m.available),
+    ];
+  }
+
+  Future<void> _move(_MoveTarget target) async {
+    final s = l10n(context);
+    // The menu closes with the move, so the message outlives it.
+    final overlay = Overlay.of(context, rootOverlay: true);
+    setState(() {
+      _moving = target.pick;
+      _moveError = null;
+    });
+    final error = await widget.container.sendspin.moveMusic(target.pick);
+    if (error == null) {
+      showToastIn(
+        overlay,
+        title: s.libraryMoved,
+        message: s.libraryMovedTo(target.name),
+        kind: ToastKind.success,
+      );
+    }
+    if (!mounted) return;
+    if (error == null) {
+      Navigator.of(context).pop();
+      return;
+    }
+    setState(() {
+      _moving = null;
+      _moveError = error;
+    });
+  }
+
   /// A player's own volume: a slider and its level, lined up under the
   /// player's name [indent] in. Sent when the finger lifts, as the view's
   /// slider does.
@@ -2447,30 +2599,32 @@ class _GroupMenuState extends State<_GroupMenu> {
         child: Row(
           children: [
             Expanded(
-              child: SliderTheme(
-                data: SliderThemeData(
-                  trackHeight: 3 * scale,
-                  activeTrackColor: Colors.white,
-                  inactiveTrackColor: Colors.white24,
-                  thumbColor: Colors.white,
-                  overlayColor: Colors.white24,
-                  thumbShape: RoundSliderThumbShape(
-                    enabledThumbRadius: 6 * scale,
+              child: CompassClaimTouches(
+                child: SliderTheme(
+                  data: SliderThemeData(
+                    trackHeight: 3 * scale,
+                    activeTrackColor: Colors.white,
+                    inactiveTrackColor: Colors.white24,
+                    thumbColor: Colors.white,
+                    overlayColor: Colors.white24,
+                    thumbShape: RoundSliderThumbShape(
+                      enabledThumbRadius: 6 * scale,
+                    ),
+                    overlayShape: RoundSliderOverlayShape(
+                      overlayRadius: 14 * scale,
+                    ),
+                    trackShape: const RectangularSliderTrackShape(),
                   ),
-                  overlayShape: RoundSliderOverlayShape(
-                    overlayRadius: 14 * scale,
-                  ),
-                  trackShape: const RectangularSliderTrackShape(),
-                ),
-                child: Slider(
-                  key: ValueKey('group-volume-$id'),
-                  semanticFormatterCallback: (v) =>
-                      '${l10n(context).mediaVolume}: ${v.round()}%',
-                  value: value.clamp(0, 100),
-                  max: 100,
-                  onChanged: (v) => setState(() => _levels[id] = v),
-                  onChangeEnd: (v) => unawaited(
-                    widget.container.sendspin.setMemberVolume(id, v.round()),
+                  child: Slider(
+                    key: ValueKey('group-volume-$id'),
+                    semanticFormatterCallback: (v) =>
+                        '${l10n(context).mediaVolume}: ${v.round()}%',
+                    value: value.clamp(0, 100),
+                    max: 100,
+                    onChanged: (v) => setState(() => _levels[id] = v),
+                    onChangeEnd: (v) => unawaited(
+                      widget.container.sendspin.setMemberVolume(id, v.round()),
+                    ),
                   ),
                 ),
               ),
@@ -2520,191 +2674,386 @@ class _GroupMenuState extends State<_GroupMenu> {
     );
     final left = widget.anchor.left.clamp(12.0, screen.width - width - 12);
     final top = widget.anchor.bottom + 8;
-    return Align(
-      alignment: Alignment.topLeft,
-      child: Padding(
-        padding: EdgeInsets.only(left: left, top: top),
-        child: Material(
-          key: const ValueKey('speaker-group-menu'),
-          color: const Color(0xF0202020),
-          elevation: 8,
-          borderRadius: BorderRadius.circular(16),
-          clipBehavior: Clip.antiAlias,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              minWidth: width,
-              maxWidth: width,
-              maxHeight: min(
-                screen.height * 0.7,
-                max(
-                  0,
-                  screen.height -
-                      top -
-                      MediaQuery.paddingOf(context).bottom -
-                      12,
+    // Music Assistant's queues are the ones that move, to its own
+    // players, and only with a speaker to move them to.
+    final canMove =
+        !_loading &&
+        widget.container.sendspin.moveAvailable &&
+        _moveTargets.any((t) => t.available);
+    return PopScope(
+      // A move on its way is not left behind: its answer decides.
+      canPop: _moving == null,
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: Padding(
+          padding: EdgeInsets.only(left: left, top: top),
+          child: Material(
+            key: const ValueKey('speaker-group-menu'),
+            color: const Color(0xF0202020),
+            elevation: 8,
+            borderRadius: BorderRadius.circular(16),
+            clipBehavior: Clip.antiAlias,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                minWidth: width,
+                maxWidth: width,
+                maxHeight: min(
+                  screen.height * 0.7,
+                  max(
+                    0,
+                    screen.height -
+                        top -
+                        MediaQuery.paddingOf(context).bottom -
+                        12,
+                  ),
                 ),
               ),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    16 * scale,
-                    14 * scale,
-                    16 * scale,
-                    10 * scale,
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.speaker_group_outlined,
-                        color: Colors.white70,
-                        size: 20 * scale,
-                      ),
-                      SizedBox(width: 10 * scale),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              group?.leaderName ??
-                                  widget.container.sendspin.playerChipName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: titleStyle,
-                            ),
-                            // Another player's name over this one's
-                            // menu: say why.
-                            if (group != null && !group.leads)
-                              Text(
-                                mediaText(context, 'Leads the group'),
-                                style: TextStyle(
-                                  color: Colors.white54,
-                                  fontSize: 13 * scale,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: _moveList
+                    ? _moveView(titleStyle, rowStyle)
+                    : [
+                        Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            16 * scale,
+                            14 * scale,
+                            16 * scale,
+                            10 * scale,
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.speaker_group_outlined,
+                                color: Colors.white70,
+                                size: 20 * scale,
+                              ),
+                              SizedBox(width: 10 * scale),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      group?.leaderName ??
+                                          widget
+                                              .container
+                                              .sendspin
+                                              .playerChipName,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: titleStyle,
+                                    ),
+                                    // Another player's name over this one's
+                                    // menu: say why.
+                                    if (group != null && !group.leads)
+                                      Text(
+                                        mediaText(context, 'Leads the group'),
+                                        style: TextStyle(
+                                          color: Colors.white54,
+                                          fontSize: 13 * scale,
+                                        ),
+                                      ),
+                                  ],
                                 ),
                               ),
-                          ],
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                ),
-                // The leader's own volume, once there is a group for it
-                // to lead.
-                if (group?.leaderVolume case final level?
-                    when members.any((m) => m.inGroup))
-                  _volume(group!.leaderId, level, 46),
-                const Divider(height: 1, color: Colors.white12),
-                if (_loading)
-                  Padding(
-                    padding: EdgeInsets.all(20 * scale),
-                    child: Center(
-                      child: SizedBox(
-                        width: 22 * scale,
-                        height: 22 * scale,
-                        child: const CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white70,
-                        ),
-                      ),
-                    ),
-                  )
-                else if (_failed)
-                  note(mediaText(context, 'The group could not be read.'))
-                else if (members.isEmpty)
-                  note(mediaText(context, 'No other players to group with.'))
-                else
-                  Flexible(
-                    child: ListView(
-                      shrinkWrap: true,
-                      padding: EdgeInsets.symmetric(vertical: 6 * scale),
-                      children: [
-                        for (final (i, m) in members.indexed) ...[
+                        // The leader's own volume, once there is a group for it
+                        // to lead.
+                        if (group?.leaderVolume case final level?
+                            when members.any((m) => m.inGroup))
+                          _volume(group!.leaderId, level, 46),
+                        const Divider(height: 1, color: Colors.white12),
+                        if (_loading)
+                          Padding(
+                            padding: EdgeInsets.all(20 * scale),
+                            child: Center(
+                              child: SizedBox(
+                                width: 22 * scale,
+                                height: 22 * scale,
+                                child: const CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white70,
+                                ),
+                              ),
+                            ),
+                          )
+                        else if (_failed)
+                          note(
+                            mediaText(context, 'The group could not be read.'),
+                          )
+                        else if (members.isEmpty)
+                          note(
+                            mediaText(
+                              context,
+                              'No other players to group with.',
+                            ),
+                          )
+                        else
+                          Flexible(
+                            child: ListView(
+                              shrinkWrap: true,
+                              padding: EdgeInsets.symmetric(
+                                vertical: 6 * scale,
+                              ),
+                              children: [
+                                for (final (i, m) in members.indexed) ...[
+                                  InkWell(
+                                    autofocus: i == 0,
+                                    focusColor: Colors.white12,
+                                    onTap: () => _toggle(m),
+                                    child: Padding(
+                                      padding: EdgeInsets.symmetric(
+                                        horizontal: 14 * scale,
+                                        vertical: 10 * scale,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          SizedBox(
+                                            width: 24 * scale,
+                                            height: 24 * scale,
+                                            child: _pending.contains(m.id)
+                                                ? Padding(
+                                                    padding: EdgeInsets.all(
+                                                      3 * scale,
+                                                    ),
+                                                    child:
+                                                        const CircularProgressIndicator(
+                                                          strokeWidth: 2,
+                                                          color: Colors.white70,
+                                                        ),
+                                                  )
+                                                : Icon(
+                                                    m.inGroup
+                                                        ? Icons
+                                                              .check_box_rounded
+                                                        : Icons
+                                                              .check_box_outline_blank_rounded,
+                                                    color: m.inGroup
+                                                        ? Colors.white
+                                                        : Colors.white54,
+                                                    size: 24 * scale,
+                                                  ),
+                                          ),
+                                          SizedBox(width: 12 * scale),
+                                          Expanded(
+                                            child: Text(
+                                              m.available
+                                                  ? m.name
+                                                  : l10n(
+                                                      context,
+                                                    ).mediaOfflineName(m.name),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: rowStyle.copyWith(
+                                                color: m.available
+                                                    ? Colors.white
+                                                    : Colors.white38,
+                                              ),
+                                            ),
+                                          ),
+                                          // The shown player's own row, under a
+                                          // name the source may spell its own
+                                          // way: unchecking it is leaving.
+                                          if (m.id == group?.selfId &&
+                                              isLocal) ...[
+                                            SizedBox(width: 10 * scale),
+                                            Text(
+                                              mediaText(context, 'This device'),
+                                              style: TextStyle(
+                                                color: Colors.white54,
+                                                fontSize: 13 * scale,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  // A member's own volume while it plays in the group.
+                                  if (m.volume case final level?
+                                      when m.inGroup &&
+                                          !_pending.contains(m.id))
+                                    _volume(m.id, level, 50),
+                                ],
+                              ],
+                            ),
+                          ),
+                        // Under the list, so it stays in reach however long the
+                        // list is: the group says who plays along, this where
+                        // the music goes.
+                        if (canMove) ...[
+                          const Divider(height: 1, color: Colors.white12),
                           InkWell(
-                            autofocus: i == 0,
+                            key: const ValueKey('speaker-move-row'),
                             focusColor: Colors.white12,
-                            onTap: () => _toggle(m),
+                            onTap: () => setState(() {
+                              _moveList = true;
+                              _moveError = null;
+                            }),
                             child: Padding(
                               padding: EdgeInsets.symmetric(
                                 horizontal: 14 * scale,
-                                vertical: 10 * scale,
+                                vertical: 12 * scale,
                               ),
                               child: Row(
                                 children: [
-                                  SizedBox(
-                                    width: 24 * scale,
-                                    height: 24 * scale,
-                                    child: _pending.contains(m.id)
-                                        ? Padding(
-                                            padding: EdgeInsets.all(3 * scale),
-                                            child:
-                                                const CircularProgressIndicator(
-                                                  strokeWidth: 2,
-                                                  color: Colors.white70,
-                                                ),
-                                          )
-                                        : Icon(
-                                            m.inGroup
-                                                ? Icons.check_box_rounded
-                                                : Icons
-                                                      .check_box_outline_blank_rounded,
-                                            color: m.inGroup
-                                                ? Colors.white
-                                                : Colors.white54,
-                                            size: 24 * scale,
-                                          ),
+                                  Icon(
+                                    Icons.arrow_forward_rounded,
+                                    color: Colors.white70,
+                                    size: 24 * scale,
                                   ),
                                   SizedBox(width: 12 * scale),
                                   Expanded(
                                     child: Text(
-                                      m.available
-                                          ? m.name
-                                          : l10n(
-                                              context,
-                                            ).mediaOfflineName(m.name),
+                                      l10n(context).libraryMoveTo,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: rowStyle.copyWith(
-                                        color: m.available
-                                            ? Colors.white
-                                            : Colors.white38,
-                                      ),
+                                      style: rowStyle,
                                     ),
                                   ),
-                                  // The shown player's own row, under a
-                                  // name the source may spell its own
-                                  // way: unchecking it is leaving.
-                                  if (m.id == group?.selfId && isLocal) ...[
-                                    SizedBox(width: 10 * scale),
-                                    Text(
-                                      mediaText(context, 'This device'),
-                                      style: TextStyle(
-                                        color: Colors.white54,
-                                        fontSize: 13 * scale,
-                                      ),
-                                    ),
-                                  ],
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    color: Colors.white54,
+                                    size: 24 * scale,
+                                  ),
                                 ],
                               ),
                             ),
                           ),
-                          // A member's own volume while it plays in the group.
-                          if (m.volume case final level?
-                              when m.inGroup && !_pending.contains(m.id))
-                            _volume(m.id, level, 50),
                         ],
                       ],
-                    ),
-                  ),
-              ],
+              ),
             ),
           ),
         ),
       ),
     );
   }
+
+  /// The menu as the list of speakers the music can move to: a way back
+  /// to the group, the hint or why the last move failed, then a row a
+  /// speaker. The tapped row spins until Music Assistant answers.
+  List<Widget> _moveView(TextStyle titleStyle, TextStyle rowStyle) {
+    final s = l10n(context);
+    final scale = widget.scale;
+    final moving = _moving != null;
+    final error = _moveError;
+    return [
+      Padding(
+        padding: EdgeInsets.fromLTRB(4 * scale, 6 * scale, 16 * scale, 0),
+        child: Row(
+          children: [
+            IconButton(
+              tooltip: MaterialLocalizations.of(context).backButtonTooltip,
+              onPressed: moving
+                  ? null
+                  : () => setState(() => _moveList = false),
+              color: Colors.white70,
+              disabledColor: Colors.white24,
+              iconSize: 22 * scale,
+              icon: const Icon(Icons.arrow_back_rounded),
+            ),
+            Expanded(
+              child: Text(
+                s.libraryMoveTo,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: titleStyle,
+              ),
+            ),
+          ],
+        ),
+      ),
+      Padding(
+        padding: EdgeInsets.fromLTRB(
+          16 * scale,
+          2 * scale,
+          16 * scale,
+          12 * scale,
+        ),
+        child: Text(
+          error == null ? s.libraryMoveHint : '${s.libraryMoveFailed} $error',
+          style: TextStyle(
+            // The theme's error color as it is on dark surfaces: this
+            // menu is dark in both themes.
+            color: error == null ? Colors.white54 : const Color(0xFFD97E4C),
+            fontSize: 13 * scale,
+          ),
+        ),
+      ),
+      const Divider(height: 1, color: Colors.white12),
+      Flexible(
+        child: ListView(
+          shrinkWrap: true,
+          padding: EdgeInsets.symmetric(vertical: 6 * scale),
+          children: [
+            for (final (i, t) in _moveTargets.indexed)
+              InkWell(
+                autofocus: i == 0,
+                focusColor: Colors.white12,
+                onTap: !t.available || moving ? null : () => _move(t),
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: 14 * scale,
+                    vertical: 10 * scale,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.speaker_outlined,
+                        color: t.available && (!moving || _moving == t.pick)
+                            ? Colors.white70
+                            : Colors.white24,
+                        size: 24 * scale,
+                      ),
+                      SizedBox(width: 12 * scale),
+                      Expanded(
+                        child: Text(
+                          t.available ? t.name : s.mediaOfflineName(t.name),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: rowStyle.copyWith(
+                            color: t.available && (!moving || _moving == t.pick)
+                                ? Colors.white
+                                : Colors.white38,
+                          ),
+                        ),
+                      ),
+                      if (_moving == t.pick) ...[
+                        SizedBox(width: 10 * scale),
+                        SizedBox.square(
+                          dimension: 18 * scale,
+                          child: const CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white70,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    ];
+  }
+}
+
+/// A speaker the music can move to, in the group menu's move list.
+class _MoveTarget {
+  const _MoveTarget({
+    required this.pick,
+    required this.name,
+    this.available = true,
+  });
+
+  /// What [SendspinManager.moveMusic] takes: `ma:` and the player's id.
+  final String pick;
+  final String name;
+  final bool available;
 }
 
 /// The Now Playing view's transport (sendspin.fullscreen_controls): the
@@ -2722,9 +3071,13 @@ class _NowPlayingControls extends StatefulWidget {
     required this.scale,
     required this.maxHeight,
     this.shadows,
+    this.hideLyrics = false,
   });
 
   final AppContainer container;
+
+  /// Leave the lyrics button out (issue #1662).
+  final bool hideLyrics;
 
   /// The bar's width; the buttons center under it.
   final double width;
@@ -2947,14 +3300,27 @@ class _NowPlayingControlsState extends State<_NowPlayingControls> {
           size: size,
           label: _transportLabel(context, command),
         );
+    // A source that skips only one way, such as a station that takes next
+    // but not previous, shows the other dimmed so the row stays balanced.
+    final skips = has('previous') || has('next');
+    Widget skip(IconData icon, String command) => has(command)
+        ? transport(icon, command, size: 44)
+        : btn(
+            icon,
+            null,
+            size: 44,
+            label: _transportLabel(context, command),
+            color: Colors.white24,
+          );
     // The six toggles, three a side: lit when on, dimmed when off. A
     // missing one leaves its width behind so the transport stays
     // centered under the cover either way.
     const toggleSize = 32.0;
-    // Off stays close to on so a toggle never fades into the artwork; the
-    // icon itself tells the two apart where the state matters.
-    const off = Colors.white70;
-    const unknown = Colors.white38;
+    // Off well below on, so shuffle and repeat, whose icons do not change,
+    // read as off at a glance (issue #1662). The heart still waiting on its
+    // lookup goes fainter still.
+    const off = Colors.white38;
+    const unknown = Colors.white24;
     final toggleBlank = SizedBox(width: (toggleSize + 16) * scale);
     // The heart: unknown (the lookup still out) draws faint and inert,
     // and without a Music Assistant library behind the source there is
@@ -3012,8 +3378,9 @@ class _NowPlayingControlsState extends State<_NowPlayingControls> {
     // they are actually the panel: the queue outranks them while it is
     // open.
     final queueOpen = c.sendspin.queueOpen;
-    final lyricsOn = c.settings.get(defs.sendspinLyrics) && !queueOpen;
-    final lyrics = c.sendspin.lyricsAvailable
+    final lyricsOn =
+        c.settings.get(defs.sendspinLyrics) && !queueOpen && !widget.hideLyrics;
+    final lyrics = c.sendspin.lyricsAvailable && !widget.hideLyrics
         ? btn(
             lyricsOn ? Icons.lyrics_rounded : Icons.lyrics_outlined,
             c.sendspin.toggleLyrics,
@@ -3101,8 +3468,7 @@ class _NowPlayingControlsState extends State<_NowPlayingControls> {
     );
     final compact = maxWidth < rowWidth;
     final transportButtons = <Widget>[
-      if (has('previous'))
-        transport(Icons.skip_previous_rounded, 'previous', size: 44),
+      if (skips) skip(Icons.skip_previous_rounded, 'previous'),
       SizedBox(width: 16 * scale),
       if (has(playing ? 'pause' : 'play'))
         btn(
@@ -3115,7 +3481,7 @@ class _NowPlayingControlsState extends State<_NowPlayingControls> {
           focusNode: _playFocus,
         ),
       SizedBox(width: 16 * scale),
-      if (has('next')) transport(Icons.skip_next_rounded, 'next', size: 44),
+      if (skips) skip(Icons.skip_next_rounded, 'next'),
     ];
     final width = max(widget.width, rowWidth).clamp(0.0, maxWidth);
     final secondaryButtons = [
@@ -3154,36 +3520,38 @@ class _NowPlayingControlsState extends State<_NowPlayingControls> {
                     color: muted ? Colors.white : Colors.white70,
                   ),
                   Expanded(
-                    child: _trackShadow(
-                      scale: scale,
-                      shadows: widget.shadows,
-                      child: SliderTheme(
-                        data: SliderThemeData(
-                          trackHeight: 4 * scale,
-                          activeTrackColor: Colors.white,
-                          inactiveTrackColor: Colors.white30,
-                          thumbColor: Colors.white,
-                          overlayColor: Colors.white24,
-                          thumbShape: RoundSliderThumbShape(
-                            enabledThumbRadius: 7 * scale,
+                    child: CompassClaimTouches(
+                      child: _trackShadow(
+                        scale: scale,
+                        shadows: widget.shadows,
+                        child: SliderTheme(
+                          data: SliderThemeData(
+                            trackHeight: 4 * scale,
+                            activeTrackColor: Colors.white,
+                            inactiveTrackColor: Colors.white30,
+                            thumbColor: Colors.white,
+                            overlayColor: Colors.white24,
+                            thumbShape: RoundSliderThumbShape(
+                              enabledThumbRadius: 7 * scale,
+                            ),
+                            overlayShape: RoundSliderOverlayShape(
+                              overlayRadius: 16 * scale,
+                            ),
+                            trackShape: const RectangularSliderTrackShape(),
                           ),
-                          overlayShape: RoundSliderOverlayShape(
-                            overlayRadius: 16 * scale,
+                          child: Slider(
+                            semanticFormatterCallback: (value) =>
+                                '${l10n(context).mediaVolume}: ${value.round()}%',
+                            value: level ?? 0,
+                            max: 100,
+                            onChanged: level == null
+                                ? null
+                                : (v) {
+                                    _armVolumeClose();
+                                    setState(() => _volumeDrag = v);
+                                  },
+                            onChangeEnd: level == null ? null : _setVolume,
                           ),
-                          trackShape: const RectangularSliderTrackShape(),
-                        ),
-                        child: Slider(
-                          semanticFormatterCallback: (value) =>
-                              '${l10n(context).mediaVolume}: ${value.round()}%',
-                          value: level ?? 0,
-                          max: 100,
-                          onChanged: level == null
-                              ? null
-                              : (v) {
-                                  _armVolumeClose();
-                                  setState(() => _volumeDrag = v);
-                                },
-                          onChangeEnd: level == null ? null : _setVolume,
                         ),
                       ),
                     ),
@@ -3433,49 +3801,52 @@ class _NowPlayingProgressState extends State<_NowPlayingProgress> {
             ),
           SizedBox(
             height: 24 * scale,
-            child: _trackShadow(
-              scale: scale,
-              shadows: widget.shadows,
-              child: SliderTheme(
-                data: SliderThemeData(
-                  trackHeight: 4 * scale,
-                  activeTrackColor: Colors.white,
-                  inactiveTrackColor: Colors.white30,
-                  disabledActiveTrackColor: Colors.white,
-                  disabledInactiveTrackColor: Colors.white30,
-                  thumbColor: Colors.white,
-                  disabledThumbColor: Colors.transparent,
-                  overlayColor: Colors.white24,
-                  // No thumb where a seek cannot land: the bar reads as
-                  // the card's progress line then.
-                  thumbShape: RoundSliderThumbShape(
-                    enabledThumbRadius: 7 * scale,
-                    disabledThumbRadius: 0,
+            child: CompassClaimTouches(
+              child: _trackShadow(
+                scale: scale,
+                shadows: widget.shadows,
+                child: SliderTheme(
+                  data: SliderThemeData(
+                    trackHeight: 4 * scale,
+                    activeTrackColor: Colors.white,
+                    inactiveTrackColor: Colors.white30,
+                    disabledActiveTrackColor: Colors.white,
+                    disabledInactiveTrackColor: Colors.white30,
+                    thumbColor: Colors.white,
+                    disabledThumbColor: Colors.transparent,
+                    overlayColor: Colors.white24,
+                    // No thumb where a seek cannot land: the bar reads as
+                    // the card's progress line then.
+                    thumbShape: RoundSliderThumbShape(
+                      enabledThumbRadius: 7 * scale,
+                      disabledThumbRadius: 0,
+                    ),
+                    overlayShape: RoundSliderOverlayShape(
+                      overlayRadius: 16 * scale,
+                    ),
+                    trackShape: const RectangularSliderTrackShape(),
                   ),
-                  overlayShape: RoundSliderOverlayShape(
-                    overlayRadius: 16 * scale,
+                  child: Slider(
+                    semanticFormatterCallback: (value) =>
+                        '${l10n(context).mediaPlaybackPosition}: ${_clock(value.round())}',
+                    value: shown,
+                    max: duration.toDouble(),
+                    onChangeStart: canSeek
+                        ? (_) => setState(() {
+                            _dragging = true;
+                            _dragChapter = chapter;
+                          })
+                        : null,
+                    onChanged: canSeek
+                        ? (v) => setState(() => _dragMs = v)
+                        : null,
+                    onChangeEnd: canSeek
+                        ? (v) => _seek(
+                            chapter?.absolutePosition(v.round()).toDouble() ??
+                                v,
+                          )
+                        : null,
                   ),
-                  trackShape: const RectangularSliderTrackShape(),
-                ),
-                child: Slider(
-                  semanticFormatterCallback: (value) =>
-                      '${l10n(context).mediaPlaybackPosition}: ${_clock(value.round())}',
-                  value: shown,
-                  max: duration.toDouble(),
-                  onChangeStart: canSeek
-                      ? (_) => setState(() {
-                          _dragging = true;
-                          _dragChapter = chapter;
-                        })
-                      : null,
-                  onChanged: canSeek
-                      ? (v) => setState(() => _dragMs = v)
-                      : null,
-                  onChangeEnd: canSeek
-                      ? (v) => _seek(
-                          chapter?.absolutePosition(v.round()).toDouble() ?? v,
-                        )
-                      : null,
                 ),
               ),
             ),
@@ -3553,6 +3924,28 @@ Widget _trackShadow({
   );
 }
 
+/// The Now Playing cover's size inside [maxWidth] x [maxHeight] for
+/// artwork [aspect] times as wide as it is tall. Album covers, square or
+/// nearly so, keep a square crop. Wider art, such as a still from a TV
+/// episode, and taller art, such as a movie poster, keep their own shape
+/// so none of the picture is cut off.
+Size nowPlayingCoverSize(double aspect, double maxWidth, double maxHeight) {
+  final width = max(0.0, maxWidth);
+  final height = max(0.0, maxHeight);
+  if (!aspect.isFinite ||
+      aspect <= 0 ||
+      (aspect <= _squareCoverLimit && aspect >= 1 / _squareCoverLimit)) {
+    final side = min(width, height);
+    return Size(side, side);
+  }
+  return width / height > aspect
+      ? Size(height * aspect, height)
+      : Size(width, width / aspect);
+}
+
+/// How far from square artwork may be and still get a square crop.
+const _squareCoverLimit = 1.3;
+
 /// Shared by the floating card and the full-screen view: the manager's
 /// fetcher, which trusts the Sendspin and Music Assistant hosts.
 Future<Uint8List?> fetchSendspinArtwork(AppContainer c, String url) =>
@@ -3582,7 +3975,9 @@ class _SendspinPlayerOverlayState extends State<SendspinPlayerOverlay> {
 
   AppContainer get c => widget.container;
 
-  bool get _covered => c.screensaver.activeView.value != null;
+  bool get _covered =>
+      c.screensaver.activeView.value != null ||
+      c.nativeDashboards.editor.value != null;
   bool get _visible =>
       !_covered &&
       c.sendspin.nowPlaying.value != null &&
@@ -3663,8 +4058,12 @@ class _SendspinPlayerOverlayState extends State<SendspinPlayerOverlay> {
     c.sendspin.nowPlaying.addListener(_onNowPlaying);
     c.sendspin.voiceActive.addListener(_onVoiceActive);
     c.screensaver.activeView.addListener(_onVisibility);
+    c.nativeDashboards.editor.addListener(_onVisibility);
     _settingsSub = c.bus.on<SettingChanged>().listen((e) {
-      if (e.key == defs.sendspinShowPlayer.key) _onVisibility();
+      if (e.key == defs.sendspinShowPlayer.key ||
+          e.key == defs.sendspinPlayerSize.key) {
+        _onVisibility();
+      }
     });
     _override.addListener(_onOverride);
     // The "Show the Sendspin player" gesture and the kiosk menu entry: a
@@ -3685,6 +4084,7 @@ class _SendspinPlayerOverlayState extends State<SendspinPlayerOverlay> {
     c.sendspin.nowPlaying.removeListener(_onNowPlaying);
     c.sendspin.voiceActive.removeListener(_onVoiceActive);
     c.screensaver.activeView.removeListener(_onVisibility);
+    c.nativeDashboards.editor.removeListener(_onVisibility);
     _settingsSub?.cancel();
     _override.removeListener(_onOverride);
     _reveal?.cancel();
@@ -3746,19 +4146,22 @@ class _SendspinPlayerOverlayState extends State<SendspinPlayerOverlay> {
       tooltip: _transportLabel(context, command),
       color: scheme.onSurface,
       visualDensity: VisualDensity.compact,
-      onPressed: () => c.sendspin.control(command),
+      // A source that skips only one way shows the other one disabled,
+      // so play stays between the two.
+      onPressed: has(command) ? () => c.sendspin.control(command) : null,
     );
+    final skips = has('previous') || has('next');
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        if (has('previous')) btn(Icons.skip_previous, 'previous'),
+        if (skips) btn(Icons.skip_previous, 'previous'),
         if (has(playing ? 'pause' : 'play'))
           btn(
             playing ? Icons.pause_circle_filled : Icons.play_circle_filled,
             playing ? 'pause' : 'play',
             size: 36,
           ),
-        if (has('next')) btn(Icons.skip_next, 'next'),
+        if (skips) btn(Icons.skip_next, 'next'),
       ],
     );
   }
@@ -3780,9 +4183,6 @@ class _SendspinPlayerOverlayState extends State<SendspinPlayerOverlay> {
         .join(' — ')
         .replaceAll(' — ', ' · ');
     final playing = now['playing'] == true;
-    // With the Now Playing view enabled, the corner badge is the way to
-    // it; without, it stays the state glyph it always was.
-    final fullscreen = c.settings.get(defs.sendspinFullscreen);
 
     // The floating progress follows the same chapter as the full view.
     var duration = (now['durationMs'] as num?)?.toInt() ?? 0;
@@ -3805,12 +4205,13 @@ class _SendspinPlayerOverlayState extends State<SendspinPlayerOverlay> {
       builder: (context, constraints) {
         final freeW = (constraints.maxWidth - _cardWidth).clamp(0.0, 1e6);
         final freeH = (constraints.maxHeight - _cardHeight).clamp(0.0, 1e6);
+        Widget claimTouches(Widget child) => CompassClaimTouches(child: child);
         return Stack(
           children: [
             Positioned(
               left: _fx * freeW,
               top: _fy * freeH,
-              child: GestureDetector(
+              child: claimTouches(GestureDetector(
                 onPanUpdate: (d) => setState(() {
                   if (freeW > 0) {
                     _fx = (_fx + d.delta.dx / freeW).clamp(0.0, 1.0);
@@ -3919,29 +4320,10 @@ class _SendspinPlayerOverlayState extends State<SendspinPlayerOverlay> {
                                                 : theme.textTheme.titleSmall,
                                           ),
                                         ),
-                                        // A constant-size badge slot:
-                                        // the equalizer while playing,
-                                        // empty while paused, so the
-                                        // marquee width never changes
-                                        // with the state. With the Now
-                                        // Playing view on, the corner
-                                        // badge below takes its place
-                                        // and the slot only keeps the
-                                        // marquee clear of it.
+                                        // Keeps the marquee clear of
+                                        // the corner badge below.
                                         const SizedBox(width: 10),
-                                        SizedBox(
-                                          width: _corner,
-                                          child: fullscreen
-                                              ? null
-                                              : Icon(
-                                                  playing
-                                                      ? Icons.graphic_eq
-                                                      : Icons
-                                                            .pause_circle_outline,
-                                                  size: _badgeSize,
-                                                  color: scheme.primary,
-                                                ),
-                                        ),
+                                        SizedBox(width: _corner),
                                       ],
                                     ),
                                     if (artist.isNotEmpty)
@@ -4035,48 +4417,47 @@ class _SendspinPlayerOverlayState extends State<SendspinPlayerOverlay> {
                         // opposite: the glyph fills 14 of its 24 unit
                         // box, so the box is set 5/24 of its size
                         // closer to the corner.
-                        if (fullscreen)
-                          Positioned(
-                            top: 0,
-                            right: 0,
-                            child: Material(
-                              color: Colors.transparent,
-                              child: InkWell(
-                                borderRadius: BorderRadius.circular(16),
-                                // Out of the dpad's path: with the view
-                                // gone, focus would land here and paint
-                                // a ring on a card nobody is walking.
-                                canRequestFocus: false,
-                                onTap: () => c.sendspin.showFullscreen(),
-                                child: SizedBox(
-                                  width: 48,
-                                  height: 48,
-                                  child: Align(
-                                    alignment: Alignment.topRight,
-                                    child: Padding(
-                                      padding: EdgeInsets.only(
-                                        top: 12 - _badgeSize * 5 / 24,
-                                        right: 12 - _badgeSize * 5 / 24,
-                                      ),
-                                      child: Icon(
-                                        Icons.fullscreen_rounded,
-                                        semanticLabel: l10n(
-                                          context,
-                                        ).mediaShowNowPlaying,
-                                        size: _badgeSize,
-                                        color: scheme.primary,
-                                      ),
+                        Positioned(
+                          top: 0,
+                          right: 0,
+                          child: Material(
+                            color: Colors.transparent,
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(16),
+                              // Out of the dpad's path: with the view
+                              // gone, focus would land here and paint
+                              // a ring on a card nobody is walking.
+                              canRequestFocus: false,
+                              onTap: () => c.sendspin.showFullscreen(),
+                              child: SizedBox(
+                                width: 48,
+                                height: 48,
+                                child: Align(
+                                  alignment: Alignment.topRight,
+                                  child: Padding(
+                                    padding: EdgeInsets.only(
+                                      top: 12 - _badgeSize * 5 / 24,
+                                      right: 12 - _badgeSize * 5 / 24,
+                                    ),
+                                    child: Icon(
+                                      Icons.fullscreen_rounded,
+                                      semanticLabel: l10n(
+                                        context,
+                                      ).mediaShowNowPlaying,
+                                      size: _badgeSize,
+                                      color: scheme.primary,
                                     ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
+                        ),
                       ],
                     ),
                   ),
                 ),
-              ),
+              )),
             ),
           ],
         );

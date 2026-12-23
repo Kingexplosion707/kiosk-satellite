@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kiosk_satellite/managers/analytics/usage_counters.dart';
 import 'package:kiosk_satellite/app_container.dart';
 import 'package:kiosk_satellite/managers/music_library/ha_library_source.dart';
+import 'package:kiosk_satellite/managers/music_library/library_hidden.dart';
 import 'package:kiosk_satellite/managers/music_library/library_model.dart';
 import 'package:kiosk_satellite/managers/music_library/ma_library_source.dart';
 import 'package:kiosk_satellite/managers/music_library/music_library_manager.dart';
@@ -40,6 +42,14 @@ class _FakeMa {
   }
 }
 
+/// A provider's logo as Music Assistant sends it: an SVG in a data URI.
+String _logo(String fill) => Uri.dataFromString(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8">'
+  '<rect width="8" height="8" fill="$fill"/></svg>',
+  mimeType: 'image/svg+xml',
+  base64: true,
+).toString();
+
 Map<String, Object?> _track(String id, String name, {int duration = 200}) => {
   'media_type': 'track',
   'item_id': id,
@@ -57,12 +67,16 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('Music Assistant source', () {
-    MaLibrarySource source(_FakeMa ma, {String own = 'up-own'}) =>
-        MaLibrarySource(
-          call: ma.call,
-          webBase: () => 'https://ma.local',
-          ownQueueId: () async => own,
-        );
+    MaLibrarySource source(
+      _FakeMa ma, {
+      String own = 'up-own',
+      bool newestFirst = false,
+    }) => MaLibrarySource(
+      call: ma.call,
+      webBase: () => 'https://ma.local',
+      ownQueueId: () async => own,
+      playlistNewestFirst: () => newestFirst,
+    );
 
     test('lists entries with their covers through the image proxy', () async {
       final ma = _FakeMa()
@@ -129,6 +143,8 @@ void main() {
           'recently_added_albums',
         ]);
         expect(shelves.first.items.single.title, 'recently_played');
+        // Recently played wears the app's translated title.
+        expect(shelves.map((s) => s.key), ['recent', null]);
         final asked = [
           for (final (command, args) in ma.calls)
             if (command == 'music/recommendations/items') args,
@@ -467,6 +483,87 @@ void main() {
       );
     });
 
+    // Discussion #1935: the same album from a music folder and from
+    // Spotify looked the same in a list.
+    test('an entry names the providers it comes from', () async {
+      Map<String, Object?> album(
+        String id,
+        String provider, [
+        List<String>? mapped,
+      ]) => {
+        'media_type': 'album',
+        'item_id': id,
+        'provider': provider,
+        'uri': '$provider://album/$id',
+        'name': 'Glass Harbor',
+        'provider_mappings': ?mapped
+            ?.map((d) => {'provider_domain': d, 'provider_instance': '$d--x'})
+            .toList(),
+      };
+      final ma = _FakeMa()
+        ..answers['music/albums/library_items'] = [
+          // In the library, from a music folder and from Spotify, which
+          // has it twice.
+          album('1', 'library', ['filesystem_local', 'spotify', 'spotify']),
+          // Found on Spotify: its one mapping.
+          album('2', 'spotify--x', ['spotify']),
+          // No mappings: the instance it was found on.
+          album('3', 'tidal--abc'),
+          album('4', 'library'),
+        ]
+        ..answers['music/browse'] = [
+          {
+            'media_type': 'folder',
+            'name': 'Spotify',
+            'path': 'spotify--x://',
+            'provider': 'spotify--x',
+            'uri': 'spotify--x://',
+          },
+        ];
+      final s = source(ma);
+      final page = await s.list(
+        const LibraryCategory('albums', LibraryKind.album),
+      );
+      expect(page.items.map((i) => i.providers), [
+        ['filesystem_local', 'spotify'],
+        ['spotify'],
+        ['tidal'],
+        isEmpty,
+      ]);
+      // A provider's folder already shows its logo as its picture.
+      expect((await s.browse(null)).items.single.providers, isEmpty);
+    });
+
+    test('a provider logo is kept once the server has answered', () async {
+      final ma = _FakeMa()
+        ..answers['providers/manifests'] = [
+          {
+            'domain': 'spotify',
+            'icon_images': ['default', 'dark'],
+          },
+        ];
+      final s = source(ma);
+      // The server does not answer for the logo yet.
+      expect(await s.providerLogo('spotify'), (light: null, dark: null));
+      expect(s.knownProviderLogo('spotify'), isNull);
+      ma.answers['providers/icon'] = (Map<String, Object?> args) =>
+          'data:image/svg+xml;base64,${args['variant']}';
+      expect(await s.providerLogo('spotify'), (
+        light: 'data:image/svg+xml;base64,default',
+        dark: 'data:image/svg+xml;base64,dark',
+      ));
+      expect(s.knownProviderLogo('spotify'), (
+        light: 'data:image/svg+xml;base64,default',
+        dark: 'data:image/svg+xml;base64,dark',
+      ));
+      // Asked for once from then on.
+      await s.providerLogo('spotify');
+      expect(ma.calls.where((c) => c.$1 == 'providers/icon'), hasLength(4));
+      // A provider with no logo is known too, as having none.
+      expect(await s.providerLogo('builtin'), (light: null, dark: null));
+      expect(s.knownProviderLogo('builtin'), (light: null, dark: null));
+    });
+
     test('lists in the order picked, artists only on an album', () async {
       final ma = _FakeMa()
         ..answers['music/artists/library_items'] = <Object>[]
@@ -587,6 +684,103 @@ void main() {
       expect(args['option'], 'replace');
     });
 
+    group('a playlist', () {
+      final playlist = LibraryItem(
+        id: 'library://playlist/5',
+        kind: LibraryKind.playlist,
+        title: 'Night Shift',
+        raw: const {'item_id': '5', 'provider': 'library'},
+      );
+      final track = LibraryItem(
+        id: 'library://track/7',
+        kind: LibraryKind.track,
+        title: 'Tidelines',
+        raw: _track('7', 'Tidelines'),
+      );
+      _FakeMa withTracks() => _FakeMa()
+        ..answers['music/playlists/playlist_tracks'] = [
+          _track('1', 'Oldest'),
+          _track('2', 'Middle'),
+          _track('3', 'Newest'),
+        ]
+        ..answers['player_queues/play_media'] = null;
+
+      test('is listed whole, past the 500 tracks of 2.11', () async {
+        final ma = withTracks();
+        await source(ma).open(playlist);
+        final (command, args) = ma.calls.single;
+        expect(command, 'music/playlists/playlist_tracks');
+        expect(args, {
+          'item_id': '5',
+          'provider_instance_id_or_domain': 'library',
+          'limit': 0,
+        });
+      });
+
+      test('lists and plays in its own order by default', () async {
+        final ma = withTracks();
+        final detail = await source(ma).open(playlist);
+        expect(
+          [for (final t in detail.tracks) t.title],
+          ['Oldest', 'Middle', 'Newest'],
+        );
+        await source(ma).play(playlist, PlayMode.replace, pick: 'ma:living');
+        await source(
+          ma,
+        ).play(track, PlayMode.replace, pick: 'ma:living', within: playlist);
+        for (final (_, args) in ma.calls.skip(1)) {
+          expect(args.keys, isNot(contains('sort_field')));
+          expect(args.keys, isNot(contains('sort_by')));
+        }
+      });
+
+      test('lists newest first and plays in that order', () async {
+        final ma = withTracks();
+        final s = source(ma, newestFirst: true);
+        final detail = await s.open(playlist);
+        expect(
+          [for (final t in detail.tracks) t.title],
+          ['Newest', 'Middle', 'Oldest'],
+        );
+        // 2.10 takes no sort for the list, so the server is not asked.
+        expect(ma.calls.single.$2.keys, isNot(contains('sort_field')));
+
+        await s.play(playlist, PlayMode.replace, pick: 'ma:living');
+        await s.play(
+          track,
+          PlayMode.replace,
+          pick: 'ma:living',
+          within: playlist,
+        );
+        final plays = [for (final (_, args) in ma.calls.skip(1)) args];
+        expect(plays, hasLength(2));
+        for (final args in plays) {
+          expect(args['media'], 'library://playlist/5');
+          expect(args['sort_field'], 'position');
+          expect(args['sort_direction'], 'desc');
+          expect(args['sort_by'], 'position_desc');
+        }
+        expect(plays.last['start_item'], '7');
+      });
+
+      test('newest first leaves albums and lone tracks alone', () async {
+        final ma = _FakeMa()..answers['player_queues/play_media'] = null;
+        final s = source(ma, newestFirst: true);
+        final album = LibraryItem(
+          id: 'library://album/3',
+          kind: LibraryKind.album,
+          title: 'Glass Harbor',
+        );
+        await s.play(album, PlayMode.replace, pick: 'ma:living');
+        await s.play(track, PlayMode.replace, pick: 'ma:living', within: album);
+        await s.play(track, PlayMode.replace, pick: 'ma:living');
+        for (final (_, args) in ma.calls) {
+          expect(args.keys, isNot(contains('sort_field')));
+          expect(args.keys, isNot(contains('sort_by')));
+        }
+      });
+    });
+
     test('plays on this device through its own queue', () async {
       final ma = _FakeMa()..answers['player_queues/play_media'] = null;
       final item = LibraryItem(
@@ -694,6 +888,107 @@ void main() {
       expect(call['service'], 'play_media');
       expect((call['service_data'] as Map)['enqueue'], 'next');
       expect(await source.play(item, PlayMode.next, pick: ''), 'no_speaker');
+    });
+  });
+
+  group('Show lists and folders', () {
+    test('a hidden entry leaves the root of Browse, not a folder', () async {
+      final source = HaLibrarySource(
+        baseUrl: () => '',
+        request: (command) async {
+          if (command['type'] == 'get_states') return const [];
+          return {
+            'children': [
+              for (final id in ['radio_browser', 'media_source', 'spotify'])
+                {
+                  'title': id,
+                  'media_class': 'app',
+                  'media_content_id': 'media-source://$id',
+                  'can_expand': true,
+                },
+            ],
+          };
+        },
+      )..hidden = () => {'media-source://radio_browser'};
+      await source.follow('ha:media_player.kitchen');
+      expect((await source.browse(null)).items.map((i) => i.title), [
+        'media_source',
+        'spotify',
+      ]);
+      expect((await source.browseFolder(null)).items, hasLength(3));
+      final folder = LibraryItem(
+        id: 'media-source://x',
+        kind: LibraryKind.folder,
+        title: 'x',
+        raw: const {'media_content_id': 'media-source://x'},
+      );
+      expect((await source.browse(folder)).items, hasLength(3));
+    });
+
+    test(
+      'the library leaves out hidden lists, the picker keeps them',
+      () async {
+        SharedPreferences.setMockInitialValues({
+          'ks.ha.url': '',
+          'ks.ha.token': '',
+          'ks.sendspin.ma_url': 'ma.local:8095',
+          'ks.sendspin.ma_token': 'token',
+          'ks.library.hidden': '{"ma": ["category:tracks"], "sonos": ["x"]}',
+        });
+        final c = AppContainer();
+        await c.settings.init();
+        const album = LibraryItem(
+          id: 'library://album/1',
+          kind: LibraryKind.album,
+          title: 'Punisher',
+        );
+        c.musicLibrary.sourceFactory = (_) => _FakeSource(album);
+        await c.musicLibrary.init();
+        final src = c.musicLibrary.sourceFor('ma')!;
+        expect((await src.availableCategories()).map((c) => c.key), [
+          'albums',
+          'artists',
+        ]);
+        expect(src.shownCategories.map((c) => c.key), ['albums', 'artists']);
+
+        final picker = await c.commands.execute('libraryPickerSource', {
+          'source': 'ma',
+        });
+        final cats = (picker.data as Map)['categories'] as List;
+        expect(cats.map((c) => (c as Map)['key']), contains('tracks'));
+
+        final listed = await c.commands.execute('libraryHideable', {});
+        final sources = (listed.data as Map)['sources'] as List;
+        expect((sources.single as Map)['categories'], [
+          'albums',
+          'tracks',
+          'artists',
+        ]);
+
+        // Showing it again keeps what another source hides.
+        await c.musicLibrary.setHidden({
+          ...c.musicLibrary.hidden,
+          'ma': const <String>[],
+        });
+        expect(c.settings.get(defs.libraryHidden), '{"sonos":["x"]}');
+        expect(src.shownCategories, hasLength(3));
+      },
+    );
+
+    test('reads only what it understands', () {
+      expect(decodeLibraryHidden('nope'), isEmpty);
+      expect(decodeLibraryHidden('{"ha": "x", "ma": [1, "a", ""]}'), {
+        'ma': {'a'},
+      });
+      expect(validateLibraryHidden('{"ha": ["a"]}'), isNull);
+      expect(validateLibraryHidden('["a"]'), isNotNull);
+      expect(
+        encodeLibraryHidden({
+          'sonos': ['b', 'a'],
+          'ha': const [],
+        }),
+        '{"sonos":["a","b"]}',
+      );
     });
   });
 
@@ -1013,6 +1308,9 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
         expect(tester.takeException(), isNull);
         expect(find.text('Glass Harbor'), findsWidgets);
+        // The close button ends the header, on the Echo Show 5 too.
+        double closeEnd() => tester.getTopRight(find.byTooltip('Close')).dx;
+        expect(closeEnd(), greaterThan(size.width - 40));
         // A shelf that mixes kinds says what each entry is.
         expect(find.text('Track · Juniper Lane'), findsOneWidget);
         expect(find.text('Album · Juniper Lane'), findsOneWidget);
@@ -1030,12 +1328,49 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
         expect(tester.takeException(), isNull, reason: 'album on $name');
         expect(find.text('Track 1'), findsOneWidget);
+        expect(closeEnd(), greaterThan(size.width - 40), reason: 'album');
         // Back steps out of the album before it closes the library.
         expect(c.musicLibrary.backHandler?.call(), isTrue);
         await tester.pump(const Duration(milliseconds: 100));
         expect(c.musicLibrary.backHandler?.call(), isFalse);
         c.musicLibrary.visible.value = false;
         c.sendspin.nowPlaying.value = null;
+        await tester.pump();
+      });
+    }
+
+    for (final (name, size) in [
+      ('a tablet', const Size(1280, 800)),
+      ('an Echo Show 5', const Size(960, 480)),
+      ('a phone', const Size(390, 844)),
+    ]) {
+      testWidgets('the keyboard hides the player bar on $name', (tester) async {
+        final c = await container();
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        c.musicLibrary.visible.value = true;
+        // Hosted in a Scaffold like the kiosk screen, which shrinks its
+        // body above the keyboard and takes the inset out of its
+        // MediaQuery.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Stack(children: [MusicLibraryOverlay(container: c)]),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byTooltip('Show queue'), findsOneWidget);
+        // The Echo Show 5's keyboard takes the bottom 62% of the screen.
+        tester.view.viewInsets = FakeViewPadding(bottom: size.height * 0.62);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(tester.takeException(), isNull);
+        expect(find.byTooltip('Show queue'), findsNothing);
+        tester.view.resetViewInsets();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byTooltip('Show queue'), findsOneWidget);
+        c.musicLibrary.visible.value = false;
         await tester.pump();
       });
     }
@@ -1406,6 +1741,187 @@ void main() {
       await tester.pump();
     });
 
+    // Discussion #1935.
+    testWidgets('Provider icons draws each provider on tiles and rows', (
+      tester,
+    ) async {
+      final mapped = LibraryItem(
+        id: 'library://album/2',
+        kind: LibraryKind.album,
+        title: 'Glass Harbor',
+        subtitle: 'Juniper Lane',
+        expandable: true,
+        providers: const ['filesystem_local', 'spotify', 'nologo'],
+      );
+      final source = _FakeSource(mapped)
+        ..logos['filesystem_local'] = (light: _logo('#111'), dark: null)
+        ..logos['spotify'] = (light: _logo('#1db954'), dark: _logo('#fff'));
+      final c = await container(source: source);
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      c.musicLibrary.visible.value = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Stack(children: [MusicLibraryOverlay(container: c)]),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Albums').first);
+      await tester.pumpAndSettle();
+      // Off by default: the library looks as it did.
+      expect(find.byType(LibraryProviders), findsNothing);
+      await c.settings.set(defs.libraryProviderIcons, true);
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+      final marks = find.byType(LibraryProviders);
+      expect(marks, findsOneWidget);
+      // The two providers with a logo, inside the cover's corner.
+      expect(
+        find.descendant(of: marks, matching: find.byType(SvgPicture)),
+        findsNWidgets(2),
+      );
+      final cover = tester.getRect(find.byType(LibraryArt).first);
+      final plate = tester.getRect(marks);
+      expect(cover.contains(plate.topLeft), isTrue);
+      expect(cover.contains(plate.bottomRight), isTrue);
+      expect(tester.takeException(), isNull);
+      // As rows they sit at the end of the row, and a list scrolled back
+      // to draws them in its first frame.
+      await c.settings.set(defs.libraryListView, true);
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(LibraryProviders),
+          matching: find.byType(SvgPicture),
+        ),
+        findsNWidgets(2),
+      );
+      expect(
+        tester.getRect(find.byType(LibraryProviders)).left,
+        greaterThan(tester.getRect(find.text('Glass Harbor')).right),
+      );
+      expect(tester.takeException(), isNull);
+      c.musicLibrary.visible.value = false;
+      await tester.pump();
+    });
+
+    for (final (name, size) in [
+      ('a tablet', const Size(1280, 800)),
+      ('an Echo Show 5', const Size(960, 480)),
+      ('a phone', const Size(390, 844)),
+    ]) {
+      testWidgets('List view lists the library as rows on $name', (
+        tester,
+      ) async {
+        final source = _FakeSource(album)..pages = 2;
+        final c = await container(source: source);
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        c.musicLibrary.visible.value = true;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Stack(children: [MusicLibraryOverlay(container: c)]),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        // The sidebar on a tablet, the Library tab elsewhere, which opens
+        // on the first list.
+        await tester.tap(
+          size.width >= 1000 ? find.text('Albums').first : find.text('Library'),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        // Tiles by default.
+        final tile = tester.getSize(find.byType(LibraryArt).first).width;
+        expect(tile, greaterThan(100));
+        // Changed while the list is open, as from the remote admin.
+        await c.settings.set(defs.libraryListView, true);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(
+          tester.getSize(find.byType(LibraryArt).first).width,
+          lessThan(50),
+        );
+        expect(tester.takeException(), isNull);
+        // The next page is still asked for at the end of the list, with a
+        // spinner under the rows until it lands.
+        final spinner = find.descendant(
+          of: find.byType(ListView),
+          matching: find.byType(CircularProgressIndicator),
+        );
+        expect(spinner, findsOneWidget);
+        expect(source.listed, hasLength(1));
+        await tester.drag(
+          find.text('Glass Harbor').first,
+          const Offset(0, -40),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(source.listed, hasLength(2));
+        expect(spinner, findsNothing);
+        // A row opens its album as a tile does.
+        await tester.tap(find.text('Glass Harbor').first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('Track 1'), findsOneWidget);
+        c.musicLibrary.visible.value = false;
+        await tester.pump();
+      });
+    }
+
+    // Issue #1710: a tablet takes the rail by choice, or on its own in
+    // portrait. The sidebar's LIBRARY heading tells the two apart.
+    for (final (name, size, navigation, rail) in [
+      ('landscape, Automatic', const Size(1280, 800), 'auto', false),
+      ('portrait, Automatic', const Size(640, 1024), 'auto', true),
+      ('portrait, Sidebar', const Size(640, 1024), 'sidebar', false),
+      ('landscape, Rail', const Size(1280, 800), 'rail', true),
+    ]) {
+      testWidgets('a tablet in $name lists the places on the '
+          '${rail ? 'rail' : 'sidebar'}', (tester) async {
+        final source = _FakeSource(album);
+        final c = await container(source: source);
+        await c.settings.set(defs.libraryNavigation, navigation);
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        c.musicLibrary.visible.value = true;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Stack(children: [MusicLibraryOverlay(container: c)]),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('LIBRARY'), rail ? findsNothing : findsOneWidget);
+        if (rail) {
+          // The rail's Library tab opens the first list with the category
+          // chips and the tablet's tiles.
+          await tester.tap(find.text('Library'));
+          await tester.pumpAndSettle();
+          expect(find.text('Albums'), findsOneWidget);
+          expect(find.text('Artists'), findsOneWidget);
+          expect(find.byType(LibraryArt), findsWidgets);
+          // Switched while open, as from the remote admin.
+          await c.settings.set(defs.libraryNavigation, 'sidebar');
+          await tester.pumpAndSettle();
+          expect(find.text('LIBRARY'), findsOneWidget);
+        }
+        expect(tester.takeException(), isNull);
+        c.musicLibrary.visible.value = false;
+        await tester.pump();
+      });
+    }
+
     for (final (name, close) in [
       (
         'a screensaver starts',
@@ -1661,6 +2177,24 @@ class _FakeSource extends LibrarySource {
   /// Each list asked for: the category, the order and album artists only.
   final listed = <(String, LibrarySort?, bool)>[];
 
+  /// How many pages a list has.
+  var pages = 1;
+
+  /// The logo of each provider that has one.
+  final logos = <String, ProviderLogo>{};
+  final _asked = <String>{};
+
+  @override
+  Future<ProviderLogo> providerLogo(String provider) async {
+    _asked.add(provider);
+    return logos[provider] ?? (light: null, dark: null);
+  }
+
+  @override
+  ProviderLogo? knownProviderLogo(String provider) => _asked.contains(provider)
+      ? logos[provider] ?? (light: null, dark: null)
+      : null;
+
   @override
   Future<LibraryPage> list(
     LibraryCategory category, {
@@ -1670,7 +2204,7 @@ class _FakeSource extends LibrarySource {
     bool albumArtists = false,
   }) async {
     listed.add((category.key, sort, albumArtists));
-    return LibraryPage(items: [album]);
+    return LibraryPage(items: [album], more: listed.length < pages);
   }
 
   @override

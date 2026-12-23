@@ -158,6 +158,27 @@ void main() {
     });
   });
 
+  group('Snooze length, pick to slider (#1585)', () {
+    test('a stored pick carries over as minutes', () async {
+      await build({'ks.alarms.snooze_minutes': '15'});
+      expect(settings.get(defs.alarmsSnoozeMinutes), 15);
+    });
+
+    test('an install that never touched it snoozes for 10 minutes', () async {
+      await build({});
+      expect(settings.get(defs.alarmsSnoozeMinutes), 10);
+    });
+
+    test('a backup with the old pick still restores it', () async {
+      await build({});
+      expect(await settings.setFromJson('alarms.snooze_minutes', '5'), isTrue);
+      expect(settings.get(defs.alarmsSnoozeMinutes), 5);
+      expect(await settings.setFromJson('alarms.snooze_minutes', 'x'), isFalse);
+      expect(await settings.setFromJson('alarms.snooze_minutes', 1), isTrue);
+      expect(settings.get(defs.alarmsSnoozeMinutes), 1);
+    });
+  });
+
   group('Fill the screen, switch to choice', () {
     test('a stored switch carries over to the matching choice', () async {
       await build({
@@ -361,58 +382,94 @@ void main() {
   });
 
   test(
-    'kiosk quick actions are opt-in, with every action on by default',
+    'kiosk Quick Controls while locked is opt-in and gated on Kiosk Mode',
     () async {
       await build({});
-      // The gate itself must start closed: enabling kiosk mode alone must not
-      // open any PIN-free path into the menu.
       expect(settings.get(defs.kioskAllowDrawer), isFalse);
-      // The per-action toggles default on, so opting in is one switch.
-      expect(settings.get(defs.kioskAllowDashboard), isTrue);
-      expect(settings.get(defs.kioskAllowCamera), isTrue);
-      expect(settings.get(defs.kioskAllowScreensaver), isTrue);
-      expect(settings.get(defs.kioskAllowTheme), isTrue);
-      expect(settings.get(defs.kioskAllowSendspinPlayer), isTrue);
-      // The drawer entry the Sendspin Player action admits is itself
-      // opt-in (issue #257), so the allowed action alone shows nothing.
-      expect(settings.get(defs.sendspinPlayerShortcut), isFalse);
-    },
-  );
-
-  test(
-    'the pull-to-refresh protection defaults off, behind kiosk mode',
-    () async {
-      await build({});
-      // Off by default: enabling kiosk mode alone must not change how the
-      // gesture behaved before this setting existed.
-      expect(settings.get(defs.kioskDisablePullRefresh), isFalse);
-      expect(settings.visible(defs.kioskDisablePullRefresh), isFalse);
-      await settings.set(defs.kioskEnabled, true);
-      expect(settings.visible(defs.kioskDisablePullRefresh), isTrue);
-    },
-  );
-
-  test(
-    'the quick-action toggles surface only behind their two gates',
-    () async {
-      await build({});
-      // Transitive dependsOn: action -> allow_drawer -> kiosk.enabled.
       expect(settings.visible(defs.kioskAllowDrawer), isFalse);
-      expect(settings.visible(defs.kioskAllowDashboard), isFalse);
+      expect(settings.get(defs.sendspinPlayerShortcut), isFalse);
       await settings.set(defs.kioskEnabled, true);
       expect(settings.visible(defs.kioskAllowDrawer), isTrue);
-      expect(settings.visible(defs.kioskAllowDashboard), isFalse);
-      await settings.set(defs.kioskAllowDrawer, true);
-      expect(settings.visible(defs.kioskAllowDashboard), isTrue);
-      expect(settings.visible(defs.kioskAllowCamera), isTrue);
-      expect(settings.visible(defs.kioskAllowScreensaver), isTrue);
-      expect(settings.visible(defs.kioskAllowTheme), isTrue);
-      expect(settings.visible(defs.kioskAllowSendspinPlayer), isTrue);
-      // Closing the outer gate hides the whole group again.
       await settings.set(defs.kioskEnabled, false);
-      expect(settings.visible(defs.kioskAllowDashboard), isFalse);
+      expect(settings.visible(defs.kioskAllowDrawer), isFalse);
     },
   );
+
+  group('native dashboards in a configuration backup', () {
+    late CommandRegistry commands;
+    final restored = <Object?>[];
+
+    Future<void> build() async {
+      SharedPreferences.setMockInitialValues({
+        'ks.browser.start_url': 'http://ha.local:8123',
+      });
+      final log = Logger();
+      commands = CommandRegistry(log);
+      settings = SettingsManager(EventBus(), commands, log);
+      await settings.init();
+      restored.clear();
+      commands
+        ..register(
+          Command(
+            name: 'nativeDashboardsBackup',
+            description: 'test',
+            handler: (_) async => const CommandResult.ok({
+              'dashboards': [
+                {'id': 'home', 'path': 'home'},
+              ],
+            }),
+          ),
+        )
+        ..register(
+          Command(
+            name: 'nativeDashboardsRestore',
+            description: 'test',
+            handler: (p) async {
+              restored.add(p['dashboards']);
+              return const CommandResult.ok({'restored': 1, 'skipped': []});
+            },
+          ),
+        );
+    }
+
+    test('the export carries them, the fleet export does not', () async {
+      await build();
+      final full = await commands.execute('exportConfig', const {});
+      expect((full.data as Map)['nativeDashboards'], [
+        {'id': 'home', 'path': 'home'},
+      ]);
+      final fleet = await commands.execute('exportConfig', const {
+        'dashboards': false,
+      });
+      expect((fleet.data as Map).containsKey('nativeDashboards'), isFalse);
+    });
+
+    test('the import puts them only when asked to', () async {
+      await build();
+      final config = {
+        'kind': 'kiosk-satellite-config',
+        'version': 1,
+        'settings': <String, Object?>{},
+        'nativeDashboards': [
+          {'id': 'home', 'path': 'home'},
+        ],
+      };
+      var result = await commands.execute('importConfig', {'config': config});
+      expect(result.ok, isTrue);
+      expect(restored, isEmpty);
+      expect((result.data as Map).containsKey('dashboards'), isFalse);
+      result = await commands.execute('importConfig', {
+        'config': config,
+        'importDashboards': true,
+      });
+      expect(result.ok, isTrue);
+      expect(restored.single, config['nativeDashboards']);
+      expect((result.data as Map)['dashboards'], {
+        'restored': 1,
+        'skipped': [],
+      });
+    });
+  });
 
   group('import identity (issue #136)', () {
     late CommandRegistry commands;
@@ -534,15 +591,43 @@ void main() {
   // The raw settings dump path (/api/settings/import) used to apply the
   // source device's identity verbatim, reintroducing the #136 collision.
   group('shedImportedIdentity (issue #221)', () {
+    test('drops companion screens, the mode included', () async {
+      await build({});
+      final map = <String, Object?>{
+        'voice.companion_mode': true,
+        'voice.companion_of': '{"id":"dot","nonce":"n"}',
+        'voice.companion_invite': '',
+        'voice.companion_screens': '[{"id":"panel","nonce":"m"}]',
+        'voice.skin': 'default',
+      };
+      await settings.shedImportedIdentity(map);
+      expect(map.keys, ['voice.skin']);
+    });
+
+    test('every companion screen setting is per device', () {
+      final defsByKey = {for (final d in defs.allSettings) d.key: d};
+      for (final key in defs.companionSettings) {
+        expect(defsByKey[key]?.perDevice, isTrue, reason: key);
+      }
+      expect({
+        for (final d in defs.allSettings)
+          if (d.key.startsWith('voice.companion_')) d.key,
+      }, defs.companionSettings);
+    });
+
     test('drops the identity keys and leaves the rest of the dump', () async {
       await build({
         'ks.device.name': 'Kitchen',
         'ks.sendspin.client_id': 'own-player-id',
+        'ks.sendspin.identity_state': '{"blobs":{"keypair":"11"}}',
+        'ks.sendspin.require_pairing': false,
       });
       final map = <String, Object?>{
         'device.name': 'Living Room',
         'device.hostname': 'living-room',
         'sendspin.client_id': 'source-player-id',
+        'sendspin.identity_state': '{"blobs":{"keypair":"22"}}',
+        'sendspin.require_pairing': true,
         'screensaver.timeout_seconds': 60,
       };
       await settings.shedImportedIdentity(map);
@@ -552,6 +637,11 @@ void main() {
       // differ, so there is no inherited collision to shed.
       expect(settings.get(defs.deviceName), 'Kitchen');
       expect(settings.get(defs.sendspinClientId), 'own-player-id');
+      expect(
+        settings.get(defs.sendspinIdentityState),
+        '{"blobs":{"keypair":"11"}}',
+      );
+      expect(settings.get(defs.sendspinRequirePairing), isFalse);
     });
 
     test('a device that had cloned the incoming identity sheds it', () async {
@@ -559,11 +649,15 @@ void main() {
         'ks.device.name': 'Living Room',
         'ks.device.hostname': 'living-room',
         'ks.sendspin.client_id': 'source-player-id',
+        'ks.sendspin.identity_state': '{"blobs":{"keypair":"22"}}',
+        'ks.sendspin.require_pairing': true,
       });
       await settings.shedImportedIdentity(<String, Object?>{
         'device.name': 'Living Room',
         'device.hostname': 'living-room',
         'sendspin.client_id': 'source-player-id',
+        'sendspin.identity_state': '{"blobs":{"keypair":"22"}}',
+        'sendspin.require_pairing': true,
       });
       // "Keeping its own" would keep the collision; empty makes the ids
       // regenerate at the next Sendspin connect, and the hostname fall
@@ -571,6 +665,8 @@ void main() {
       expect(settings.get(defs.deviceName), isEmpty);
       expect(settings.get(defs.deviceHostname), isEmpty);
       expect(settings.get(defs.sendspinClientId), isEmpty);
+      expect(settings.get(defs.sendspinIdentityState), isEmpty);
+      expect(settings.get(defs.sendspinRequirePairing), isFalse);
     });
   });
 }

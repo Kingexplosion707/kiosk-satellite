@@ -120,6 +120,8 @@ class DeviceCamera(
         pendingAnalysis.getAndSet(null)?.invoke(null, "camera session ended during snapshot")
     }
 
+    fun hasPendingAnalysisSnapshot(): Boolean = pendingAnalysis.get() != null
+
     /** Called before analyzer throttling. Conversion runs only for a requested still. */
     fun captureAnalysisFrame(image: ImageProxy) {
         val done = pendingAnalysis.getAndSet(null) ?: return
@@ -128,7 +130,7 @@ class DeviceCamera(
         var rotated: Bitmap? = null
         try {
             bitmap = image.toBitmap()
-            val rotation = image.imageInfo.rotationDegrees
+            val rotation = CameraRotation.of(image)
             rotated = if (rotation == 0) bitmap else Bitmap.createBitmap(
                 bitmap, 0, 0, bitmap.width, bitmap.height,
                 Matrix().apply { postRotate(rotation.toFloat()) }, true,
@@ -157,6 +159,7 @@ class DeviceCamera(
     private var busy = false
 
     private val jpegHangs by lazy { CameraJpegHangs.of(context) }
+    private val legacyAnalysis by lazy { CameraLegacyAnalysis.of(context) }
 
     /** The camera a JPEG request went to, until that request ends. Main
      *  thread only. */
@@ -243,6 +246,7 @@ class DeviceCamera(
                     call.argument<Int>("width") ?: DEFAULT_TARGET.width,
                     call.argument<Int>("height") ?: DEFAULT_TARGET.height,
                 )
+                CameraRotation.apply(call.argument<Any>("rotation"))
                 mainHandler.post { snapshot(facing, target, result) }
             }
             // Whether the device has a usable camera at all: hardware
@@ -409,10 +413,15 @@ class DeviceCamera(
                 done(null, rejectedCamerasMessage(context, provider))
                 return@addListener
             }
+            val cameraInfo = selector.filter(provider.availableCameraInfos).first()
             @OptIn(ExperimentalCamera2Interop::class)
-            val cameraId = Camera2CameraInfo.from(selector.filter(provider.availableCameraInfos).first()).cameraId
+            val cameraId = Camera2CameraInfo.from(cameraInfo).cameraId
             if (jpegHung(cameraId)) {
-                snapshotFromAnalysis(provider, selector, target, diagnosticId, done, parkCleanup)
+                if (legacyAnalysis.marked(cameraId)) {
+                    snapshotFromPreview(provider, selector, cameraInfo, target, diagnosticId, done, parkCleanup)
+                } else {
+                    snapshotFromAnalysis(provider, selector, target, diagnosticId, done, parkCleanup)
+                }
                 return@addListener
             }
             val capture = buildCapture(target)
@@ -423,7 +432,10 @@ class DeviceCamera(
             // and logs an invalid-camera warning for each one.
             parkCleanup { owner.destroy() }
             val camera = try {
-                provider.bindToLifecycle(owner, selector, capture).also { owner.resume() }
+                provider.bindToLifecycle(owner, selector, capture).also {
+                    Flashlight.attach(it, owner)
+                    owner.resume()
+                }
             } catch (e: Exception) {
                 CameraDiagnostics.record(diagnosticId, "snapshot bind failure", "requested=$target", true, e)
                 done(null, "could not open camera: ${e.message}")
@@ -468,10 +480,134 @@ class DeviceCamera(
         }
         pendingAnalysis.set(done)
         try {
-            provider.bindToLifecycle(owner, selector, analysis)
+            Flashlight.attach(provider.bindToLifecycle(owner, selector, analysis), owner)
             owner.resume()
         } catch (e: Exception) {
             CameraDiagnostics.record(diagnosticId, "snapshot bind failure", "requested=$target, analysis", true, e)
+            done(null, "could not open camera: ${e.message}")
+        }
+    }
+
+    /** Idle on a camera that needs both non-JPEG stills and SurfaceTexture preview frames. */
+    private fun snapshotFromPreview(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        cameraInfo: CameraInfo,
+        target: Size,
+        diagnosticId: String,
+        done: (ByteArray?, String?) -> Unit,
+        parkCleanup: (() -> Unit) -> Unit,
+    ) {
+        val preview = androidx.camera.core.Preview.Builder()
+            .setResolutionSelector(stillResolution(target))
+            .setTargetRotation(displayRotation())
+            .build()
+        val frames = Executors.newSingleThreadExecutor()
+        val executor = ContextCompat.getMainExecutor(context)
+        val owner = CameraLifecycle()
+        var activeBridge: CameraPreviewAnalysis? = null
+        var closed = false
+        var firstFrameAt = 0L
+        preview.setSurfaceProvider(executor) { request ->
+            if (closed) {
+                request.willNotProvideSurface()
+                return@setSurfaceProvider
+            }
+            var preparing = false
+            var prepared: CameraPreviewAnalysis? = null
+            val scaled = videoPictureSize(
+                target.width to target.height,
+                request.resolution.width to request.resolution.height,
+            ).let { (w, h) -> Size(w, h) }
+            request.setTransformationInfoListener(executor) { info ->
+                if (closed) {
+                    request.willNotProvideSurface()
+                    return@setTransformationInfoListener
+                }
+                val transform = RtspVideoTransform(
+                    info.rotationDegrees,
+                    cameraInfo.sensorRotationDegrees,
+                    cameraInfo.lensFacing == CameraSelector.LENS_FACING_FRONT,
+                    info.hasCameraTransform(),
+                )
+                val existing = prepared
+                if (existing != null) {
+                    existing.updateTransform(transform, info.rotationDegrees)
+                    return@setTransformationInfoListener
+                }
+                if (preparing) return@setTransformationInfoListener
+                preparing = true
+                val bridge = CameraPreviewAnalysis(
+                    request.resolution,
+                    scaled,
+                    transform,
+                    info.rotationDegrees,
+                    shouldSample = { nowNs ->
+                        val settled = firstFrameAt != 0L &&
+                            android.os.SystemClock.elapsedRealtime() - firstFrameAt >= ANALYSIS_SETTLE_MS
+                        firstFrameAt == 0L || settled
+                    },
+                    analysisExecutor = frames,
+                    diagnosticSession = diagnosticId,
+                    onAlive = {
+                        if (firstFrameAt == 0L) firstFrameAt = android.os.SystemClock.elapsedRealtime()
+                    },
+                    onError = { message -> mainHandler.post { done(null, message) } },
+                ) { image ->
+                    if (firstFrameAt == 0L) firstFrameAt = android.os.SystemClock.elapsedRealtime()
+                    if (android.os.SystemClock.elapsedRealtime() - firstFrameAt >= ANALYSIS_SETTLE_MS) {
+                        captureAnalysisFrame(image)
+                    }
+                }
+                kotlin.concurrent.thread(name = "camera-snapshot-preview") {
+                    val made = try {
+                        Result.success(bridge.surface())
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                    executor.execute {
+                        preparing = false
+                        val surface = made.getOrElse { e ->
+                            request.willNotProvideSurface()
+                            done(null, "could not open camera: ${e.message}")
+                            return@execute
+                        }
+                        if (closed) {
+                            request.willNotProvideSurface()
+                            kotlin.concurrent.thread(name = "camera-snapshot-release") { bridge.close() }
+                            return@execute
+                        }
+                        prepared = bridge
+                        activeBridge = bridge
+                        request.provideSurface(surface, executor) {
+                            request.clearTransformationInfoListener()
+                            kotlin.concurrent.thread(name = "camera-snapshot-release") { bridge.close() }
+                        }
+                    }
+                }
+            }
+        }
+        parkCleanup {
+            closed = true
+            pendingAnalysis.compareAndSet(done, null)
+            owner.destroy()
+            val bridge = activeBridge
+            activeBridge = null
+            if (bridge != null) {
+                kotlin.concurrent.thread(name = "camera-snapshot-release") {
+                    bridge.close()
+                    frames.shutdown()
+                }
+            } else {
+                frames.shutdown()
+            }
+        }
+        pendingAnalysis.set(done)
+        try {
+            Flashlight.attach(provider.bindToLifecycle(owner, selector, preview), owner)
+            owner.resume()
+        } catch (e: Exception) {
+            CameraDiagnostics.record(diagnosticId, "snapshot bind failure", "requested=$target, preview", true, e)
             done(null, "could not open camera: ${e.message}")
         }
     }
@@ -527,17 +663,38 @@ class DeviceCamera(
             ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
-                    CameraDiagnostics.record(diagnosticId, "JPEG snapshot", "actual=${image.width}x${image.height}, rotation=${image.imageInfo.rotationDegrees}")
+                    CameraDiagnostics.record(diagnosticId, "JPEG snapshot", "actual=${image.width}x${image.height}, rotation=${image.imageInfo.rotationDegrees}, extraRotation=${CameraRotation.extraDegrees}")
+                    val rotation = image.imageInfo.rotationDegrees
                     val bytes = try {
                         jpegBytes(image)
                     } finally {
                         image.close()
                     }
-                    if (bytes != null) {
+                    if (bytes == null) {
+                        done(null, "unexpected capture format")
+                        return
+                    }
+                    if (CameraRotation.extraDegrees == 0) {
                         Log.i(TAG, "snapshot: ${bytes.size} bytes")
                         done(bytes, null)
-                    } else {
-                        done(null, "unexpected capture format")
+                        return
+                    }
+                    // Camera rotation is set: the still is decoded and
+                    // turned, which is too slow for the main thread.
+                    kotlin.concurrent.thread(name = "camera-rotate", isDaemon = true) {
+                        val turned = try {
+                            CameraRotation.jpeg(bytes, rotation, JPEG_QUALITY)
+                        } catch (e: Exception) {
+                            CameraDiagnostics.record(diagnosticId, "JPEG rotation failure", "rotation=$rotation", true, e)
+                            bytes
+                        } catch (e: OutOfMemoryError) {
+                            CameraDiagnostics.record(diagnosticId, "JPEG rotation failure", "rotation=$rotation, out of memory", true)
+                            bytes
+                        }
+                        mainHandler.post {
+                            Log.i(TAG, "snapshot: ${turned.size} bytes")
+                            done(turned, null)
+                        }
                     }
                 }
 

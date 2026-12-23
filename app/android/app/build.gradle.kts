@@ -1,4 +1,9 @@
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.Properties
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 
 plugins {
     id("com.android.application")
@@ -20,12 +25,35 @@ fun signing(name: String): String? =
         "ANDROID_" + name.replace(Regex("([A-Z])"), "_$1").uppercase()
     )
 
+// The Ground Control client key. Local builds read
+// android/ground_control_client.properties (git-ignored), CI the
+// repository secrets.
+val groundControlClient = Properties().apply {
+    val f = rootProject.file("ground_control_client.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val groundControlKeyId = groundControlClient.getProperty("keyId")
+    ?: System.getenv("GROUND_CONTROL_CLIENT_KEY_ID") ?: ""
+val groundControlKey: String = run {
+    val plain = groundControlClient.getProperty("key") ?: System.getenv("GROUND_CONTROL_CLIENT_KEY") ?: ""
+    if (plain.isBlank()) return@run ""
+    val seed = Base64.getDecoder().decode(plain.trim())
+    val pad = MessageDigest.getInstance("SHA-256")
+        .digest("$groundControlKeyId/kiosk-satellite".toByteArray())
+    Base64.getEncoder().encodeToString(
+        ByteArray(seed.size) { i -> (seed[i].toInt() xor pad[i % pad.size].toInt()).toByte() }
+    )
+}
+
 android {
     namespace = "me.jxl.kiosk_satellite"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
-    buildFeatures { aidl = true }
+    buildFeatures {
+        aidl = true
+        buildConfig = true
+    }
     testOptions.unitTests.isIncludeAndroidResources = true
     // Robolectric installs Conscrypt, whose JVM socket implementation reads InetAddress internals.
     testOptions.unitTests.all {
@@ -46,12 +74,22 @@ android {
     packaging.jniLibs.pickFirsts.add("**/arm64-v8a/libonnxruntime.so")
     packaging.jniLibs.pickFirsts.add("**/armeabi-v7a/libonnxruntime.so")
     packaging.jniLibs.excludes.add("**/libonnxruntime4j_jni.so")
+    // LiteRT's GPU delegate comes in with tflite_flutter, which opens it
+    // only when a GpuDelegateV2 is made. Nothing here makes one: the wake
+    // word runs on XNNPACK and face detection on the CPU, and MediaPipe
+    // carries its own GPU code. That is 1.6 to 2.7 MB per ABI nobody loads.
+    packaging.jniLibs.excludes.add("**/libtensorflowlite_gpu_jni.so")
+    // BouncyCastle's tables for the Picnic signature scheme, 1.2 MB of
+    // resources R8 cannot strip. The app uses X25519 and ChaCha20-Poly1305
+    // (btproxy) and X.509 certificates (TlsMaterial), never Picnic.
+    packaging.resources.excludes.add("org/bouncycastle/pqc/crypto/picnic/**")
 
     // The face detection model (FaceDetector.kt) is memory-mapped straight
     // out of the APK, which only works on an asset stored uncompressed.
+    // MediaPipe reads hand_landmarker.task through AAssetManager in buffer
+    // mode, so .task stays compressed.
     androidResources {
         noCompress.add("tflite")
-        noCompress.add("task")
     }
 
     compileOptions {
@@ -69,6 +107,8 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        buildConfigField("String", "GC_KEY_ID", "\"$groundControlKeyId\"")
+        buildConfigField("String", "GC_KEY", "\"$groundControlKey\"")
 
         externalNativeBuild {
             cmake {
@@ -127,10 +167,112 @@ android {
 
 // Flutter adds ABI offsets to split APK version codes. Our updater can move
 // between universal and split downloads, so every output needs the same code.
+// Split APKs also drop large model assets that their ABI never loads:
+// MediaPipe ships no x86_64 native library for hand_landmarker.task, and
+// 32-bit ARM never selects the 200K LocalVQE model.
+val abiExcludedAssets = mapOf(
+    "x86_64" to setOf("assets/hand_landmarker.task"),
+    "armeabi-v7a" to setOf("assets/localvqe/localvqe-v1.4-aec-200K-f32.gguf"),
+)
+
 android.applicationVariants.configureEach {
     outputs.forEach { output ->
         (output as com.android.build.gradle.api.ApkVariantOutput).versionCodeOverride =
             flutter.versionCode
+    }
+    val variantOutputs = outputs.map { output ->
+        val apkOut = output as com.android.build.gradle.api.ApkVariantOutput
+        @Suppress("DEPRECATION")
+        val abi = apkOut.getFilter(com.android.build.VariantOutput.FilterType.ABI)
+        abi to apkOut.outputFileName
+    }
+    val signing = signingConfig
+    val sdkDir = android.sdkDirectory
+    val minSdkVal = android.defaultConfig.minSdk ?: 24
+    packageApplicationProvider.configure {
+        doLast {
+            val store = signing?.storeFile
+            if (store == null || !store.isFile) return@doLast
+            val toolsDir = sdkDir.resolve("build-tools").listFiles()
+                ?.filter { it.isDirectory }
+                ?.maxByOrNull { dir ->
+                    Regex("\\d+").findAll(dir.name).fold(0L) { acc, m -> acc * 1000 + m.value.toLong() }
+                } ?: error("No Android build-tools found under $sdkDir")
+            val isWin = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
+            val zipalign = toolsDir.resolve(if (isWin) "zipalign.exe" else "zipalign").absolutePath
+            val apksigner = toolsDir.resolve(if (isWin) "apksigner.bat" else "apksigner").absolutePath
+            val outDir = outputDirectory.get().asFile
+            for ((abi, fileName) in variantOutputs) {
+                val excluded = abiExcludedAssets[abi] ?: continue
+                val apk = outDir.resolve(fileName)
+                if (!apk.isFile) continue
+                val stripped = outDir.resolve("$fileName.stripped.tmp")
+                val aligned = outDir.resolve("$fileName.aligned.tmp")
+                var removedAny = false
+                ZipFile(apk).use { zip ->
+                    if (excluded.none { zip.getEntry(it) != null }) return@use
+                    ZipOutputStream(stripped.outputStream().buffered()).use { zos ->
+                        val entries = zip.entries()
+                        while (entries.hasMoreElements()) {
+                            val entry = entries.nextElement()
+                            val name = entry.name
+                            if (name in excluded) {
+                                removedAny = true
+                                continue
+                            }
+                            if (name.startsWith("META-INF/") && (
+                                    name == "META-INF/MANIFEST.MF" ||
+                                    name.endsWith(".SF") ||
+                                    name.endsWith(".RSA") ||
+                                    name.endsWith(".DSA") ||
+                                    name.endsWith(".EC")
+                                )
+                            ) {
+                                continue
+                            }
+                            val copy = ZipEntry(name)
+                            copy.time = entry.time
+                            if (entry.method == ZipEntry.STORED) {
+                                copy.method = ZipEntry.STORED
+                                copy.size = entry.size
+                                copy.compressedSize = entry.size
+                                copy.crc = entry.crc
+                            } else {
+                                copy.method = ZipEntry.DEFLATED
+                            }
+                            zos.putNextEntry(copy)
+                            zip.getInputStream(entry).use { it.copyTo(zos) }
+                            zos.closeEntry()
+                        }
+                    }
+                }
+                if (!removedAny) {
+                    stripped.delete()
+                    continue
+                }
+                try {
+                    val alignProc = ProcessBuilder(zipalign, "-f", "-p", "4", stripped.absolutePath, aligned.absolutePath)
+                        .redirectErrorStream(true).start()
+                    val alignOut = alignProc.inputStream.bufferedReader().readText()
+                    check(alignProc.waitFor() == 0) { "zipalign failed for $fileName: $alignOut" }
+                    val signProc = ProcessBuilder(
+                        apksigner, "sign",
+                        "--ks", store.absolutePath,
+                        "--ks-key-alias", signing.keyAlias ?: "",
+                        "--ks-pass", "pass:${signing.storePassword ?: ""}",
+                        "--key-pass", "pass:${signing.keyPassword ?: signing.storePassword ?: ""}",
+                        "--min-sdk-version", minSdkVal.toString(),
+                        "--out", apk.absolutePath,
+                        aligned.absolutePath,
+                    ).redirectErrorStream(true).start()
+                    val signOut = signProc.inputStream.bufferedReader().readText()
+                    check(signProc.waitFor() == 0) { "apksigner failed for $fileName: $signOut" }
+                } finally {
+                    stripped.delete()
+                    aligned.delete()
+                }
+            }
+        }
     }
 }
 
@@ -162,14 +304,14 @@ dependencies {
     implementation("dev.rikka.shizuku:provider:13.1.5")
     // Match flutter_inappwebview for renderer recovery on older Android versions.
     implementation("androidx.webkit:webkit:1.14.0")
-    // CameraX for low-cost motion detection (YUV luminance analysis only).
+    // CameraX for low-cost motion detection and barcode scanning.
     // Ceiling: 1.5.x is the last line whose Camera2Config is the legacy
     // camera2 backend. 1.6.0 replaced it with camera-pipe (CXCP) with no
     // opt-out, and on some LIMITED-level HALs that backend pegs a core for
     // as long as the camera is bound (issue #164, Galaxy Tab S6 Lite).
-    // mobile_scanner asks for 1.6.1; the root build.gradle.kts forces every
-    // subproject onto this version, so bump the two together only after
-    // camera-pipe is proven out on limited hardware.
+    // The root build.gradle.kts forces every subproject onto this version,
+    // so bump the two together only after camera-pipe is proven out on
+    // limited hardware.
     val cameraxVersion = "1.5.1"
     implementation("androidx.camera:camera-core:$cameraxVersion")
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
@@ -270,6 +412,14 @@ val buildRemoteUi = tasks.register<Exec>("buildRemoteUi") {
 }
 tasks.matching { it.name.startsWith("compileFlutterBuild") }.configureEach {
     dependsOn(buildRemoteUi)
+    doFirst {
+        rootProject.projectDir.parentFile.resolve(".dart_tool/flutter_build")
+            .listFiles()?.forEach { dir ->
+                dir.resolve("gen_l10n_inputs_and_outputs.json").delete()
+                dir.resolve("gen_localizations.d").delete()
+                dir.resolve("gen_localizations.stamp").delete()
+            }
+    }
 }
 
 // Resource-backed JVM tests package the assets Flutter contributes.

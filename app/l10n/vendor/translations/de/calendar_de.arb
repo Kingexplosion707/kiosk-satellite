@@ -36,6 +36,8 @@
   "calendarOpenHint": "Zeigt den Kalender auf diesem Kiosk.",
   "calendarEditName": "Name",
   "calendarEditColor": "Farbe",
+  "calendarEditReadOnlyTitle": "Schreibgeschützt",
+  "calendarEditReadOnlyDescription": "Termine lassen sich von diesem Kiosk aus nicht hinzufügen, ändern oder löschen.",
   "calendarEditPerson": "Person",
   "calendarEditPersonHint": "Zeigt das Bild der Person auf den Kalender-Chips.",
   "calendarEditPersonNone": "Keine",
@@ -57,6 +59,10 @@
   "calendarWidgetAllDay": "Ganztägige Termine anzeigen",
   "calendarWidgetDots": "Farbige Punkte",
   "calendarWidgetDotsHint": "Markiert Termine mit der Farbe ihres Kalenders statt mit dem Bild der Person.",
+  "calendarWidgetShowEvents": "Kalendertermine anzeigen",
+  "calendarWidgetShowTodos": "To-do-Einträge anzeigen",
+  "calendarWidgetShowTodosHint": "Eine Zeile mit der Zahl der heute fälligen und der überfälligen Einträge.",
+  "calendarWidgetTodoToday": "{count} heute zu erledigen",
   "calendarVoiceSection": "Kalender per Sprache",
   "calendarVoiceManage": "Kalender mit Voice Satellite verwalten",
   "calendarVoiceHint": "Benötigt den Kiosk Satellite Kalender-Blueprint und einen LLM-Konversationsagenten in Home Assistant.",
@@ -96,5 +102,7 @@
   "calendarScopeThis": "Dieser Termin",
   "calendarScopeFollowing": "Dieser und alle folgenden Termine",
   "calendarScopeAll": "Alle Termine",
-  "calendarEditingSection": "Bearbeiten"
+  "calendarEditingSection": "Bearbeiten",
+  "calendarTodoAllLists": "Alle Listen",
+  "calendarUpNextFor": "Als Nächstes für {name}"
 }

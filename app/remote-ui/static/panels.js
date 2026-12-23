@@ -5,10 +5,11 @@ import { mediaText, mediaError, deviceText, t, screenAudioText, screensaverText,
 import { receiveUpdate, watchUpdates } from './live.js';
 import { $, api, cmd, state } from './core.js';
 import { readOnlyRow } from './device.js';
-import { INTRO_INFO_ICON, hintRow, introRow, showToast } from './widgets.js';
+import { INTRO_INFO_ICON, copyBox, hintRow, introRow, showToast } from './widgets.js';
 import { loadSettings } from './settings.js';
 import { radioRow } from './views.js';
 import { currentDashboardPath, dashboardField } from './dashboard_picker.js';
+import { dashboardError } from './native_dashboard_editor.js';
 import { PLAYER_ICONS, cachedList, fixedPlayerSpec, pickField, pickItem, playerSpec } from './entity_picker.js';
 import { messageBox, modalShell } from './widgets.js';
 
@@ -114,6 +115,54 @@ export function updateMaValidateRow() {
   });
   row.appendChild(btn);
   anchor.insertAdjacentElement('afterend', row);
+}
+
+/* Sendspin pairing token row: mirror of the device's row directly above
+   Require pairing on the Sendspin Player page, with a read-only copy box for
+   the 107-char SP: token and live paired status. */
+export function updateSendspinPairingRow() {
+  const panel = document.querySelector('#tab-sendspin > .subpage[data-subpage="Sendspin Player"]');
+  if (!panel) return;
+  const enabled = (state.settings || []).find((s) => s.key === 'sendspin.enabled')?.value === true;
+  const anchor = panel.querySelector('[data-key="sendspin.require_pairing"]');
+  const existing = panel.querySelector('.sendspin-pairing-token-row');
+  if (!enabled || !anchor) {
+    existing?.remove();
+    return;
+  }
+  if (existing) {
+    if (existing.nextElementSibling !== anchor) anchor.insertAdjacentElement('beforebegin', existing);
+    existing.refreshPairing?.();
+    return;
+  }
+  const row = readOnlyRow(
+    mediaText('Pairing token'),
+    mediaText('Paste into Reconfigure Player in Music Assistant to pair this player.'),
+    '',
+    false,
+  );
+  row.classList.add('sendspin-pairing-token-row');
+  row.dataset.searchId = 'x:sendspin_pairing_token';
+  const box = copyBox('', { placeholder: mediaText('Generated on first start') });
+  row.lastElementChild.replaceWith(box.el);
+  const desc = row.querySelector('.desc');
+  const refresh = async () => {
+    try {
+      const r = await cmd('sendspinPairing');
+      if (!row.isConnected || !r?.ok || !r.data) return;
+      const d = r.data;
+      box.set(d.pairingToken || '');
+      desc.textContent = d.paired && d.serverName
+        ? t('mediaSendspinPairedServer', { server: d.serverName })
+        : (d.paired || d.hasPairingRecord)
+          ? mediaText('Paired. Paste into Reconfigure Player in Music Assistant to pair another server.')
+          : mediaText('Paste into Reconfigure Player in Music Assistant to pair this player.');
+    } catch (_) {}
+  };
+  row.refreshPairing = refresh;
+  anchor.insertAdjacentElement('beforebegin', row);
+  refresh();
+  watchUpdates(['media'], refresh, { owner: row });
 }
 
 /* This device's Local Media Session: whichever other app plays on it
@@ -592,6 +641,17 @@ $('#brightness').addEventListener('change', (e) =>
 // Built on first use, not at module load, so nothing here runs before
 // the modules it imports are ready.
 let viewJump = null;
+// A native dashboard opens the way the Dashboard view select in Home
+// Assistant opens it, with the screensaver and a camera view out of the way.
+async function goToView(path) {
+  const native = path.match(/^ks:\/\/dashboard\/([^/]+)(?:\/(.+))?$/);
+  if (!native) { await cmd('haNavigate', { path }); return; }
+  await cmd('stopScreensaver');
+  await cmd('hideCameraView');
+  const [, dashboard, view] = native;
+  const r = await cmd('openNativeDashboard', { path: dashboard, ...(view ? { view } : {}) });
+  if (r && !r.ok) showToast({ title: dashboardError(r.error), kind: 'error' });
+}
 export async function loadViewJump() {
   const base = () => (state.settings || []).find((o) => o.key === 'ha.url')?.value || '';
   if (!viewJump) {
@@ -599,7 +659,8 @@ export async function loadViewJump() {
       title: overviewText('Go to view'),
       mode: 'go',
       showing: () => currentDashboardPath(base()),
-      onPick: (path) => cmd('haNavigate', { path }),
+      native: true,
+      onPick: goToView,
     });
     viewJump.el.id = 'viewJump';
     $('#viewJump').replaceWith(viewJump.el);

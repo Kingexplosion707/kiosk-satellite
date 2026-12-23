@@ -103,6 +103,8 @@ export function settingsPageText(category, english) {
     : ['ESPHome', 'esphome'].includes(category) ? esphomeText(english)
     : category === 'Device' || category === 'device' ? deviceText(english)
     : category === 'Home Assistant' || category === 'homeassistant' ? haText(english)
+    // Its Haptics group is named as the Home Assistant dashboard's is.
+    : ['Native Dashboards', 'nativedashboards'].includes(category) ? haText(english)
     : category === 'Screen & Audio' || category === 'screenaudio' ? screenAudioText(english)
     : category === 'Screensaver' || category === 'screensaver' ? screensaverText(english)
     : category === 'Camera' || category === 'camera' ? cameraText(english)
@@ -119,6 +121,8 @@ export function settingsPageText(category, english) {
     : category === 'Timers' || category === 'timers' ? timersPageText(english)
     // Its groups reuse the sidebar's group names.
     : category === 'Calendar' || category === 'calendar' ? calendarPageText(english)
+    : category === 'To-do' || category === 'todo' ? todoPageText(english)
+    : ['Users & Roles', 'users'].includes(category) ? (english === 'This Kiosk' ? t('usersSectionThisKiosk', {}, english) : english)
     : category === 'Browser' || category === 'browser' ? browserPageText(english)
     : category === 'Sendspin' || category === 'sendspin' ? mediaText(english) : english;
 }
@@ -151,6 +155,8 @@ function browserPageText(english) {
 // messages.dart).
 const CALENDAR_PAGE_TEXT = {
   'Editing': 'calendarEditingSection',
+  // The lists Show to-do lists adds, named as their own page is.
+  'To-do': 'todoTitle',
   'Add a calendar': 'calendarAdd',
   'Add the Home Assistant calendars to show in Settings > Calendar.': 'calendarEmptyHint',
   'Voice Calendar': 'calendarVoiceSection',
@@ -158,8 +164,26 @@ const CALENDAR_PAGE_TEXT = {
   'Needs the Kiosk Satellite calendar blueprint and an LLM conversation agent in Home Assistant.': 'calendarVoiceHint',
 };
 
+// The To-do page's groups are named as the Calendar page's are.
+function todoPageText(english) {
+  if (english === 'Display' || english === 'Kiosk') return navigationText(english);
+  if (english === 'Ground Control Vision Match') return kioskText(english);
+  if (english === 'Editing') return t('calendarEditingSection', {}, english);
+  const id = TODO_PAGE_TEXT[english];
+  return id ? t(id, {}, english) : english;
+}
+
+// The To-do page's hand-built rows that search finds.
+const TODO_PAGE_TEXT = {
+  'Voice To-do': 'todoVoiceSection',
+  'Manage to-do lists using Voice Satellite': 'todoVoiceManage',
+  'Needs the Kiosk Satellite to-do blueprint and an LLM conversation agent in Home Assistant.': 'todoVoiceHint',
+};
+
 function calendarPageText(english) {
   if (english === 'Display' || english === 'Kiosk') return navigationText(english);
+  // The Kiosk page's name for the group, as every page with one says it.
+  if (english === 'Ground Control Vision Match') return kioskText(english);
   const id = CALENDAR_PAGE_TEXT[english];
   return id ? t(id, {}, english) : english;
 }
@@ -435,20 +459,6 @@ export function voiceVadOption(value) {
   const labels = {default: 'Default', relaxed: 'Relaxed', aggressive: 'Aggressive'};
   return Object.hasOwn(labels, value) ? voiceText(labels[value])
     : value ? value[0].toUpperCase() + value.slice(1) : value;
-}
-
-
-export function voiceEntityOption(key, value) {
-  if (key === 'vad_sensitivity') return voiceVadOption(value);
-  if (key === 'wake_word_sensitivity' && ['Slightly sensitive', 'Moderately sensitive', 'Very sensitive'].includes(value)) return voiceText(value);
-  if (key === 'wake_word_detection') {
-    if (value === 'Disabled' || value === 'On Device') return voiceText(value);
-    for (const engine of ['microWakeWord', 'openWakeWord', 'vsWakeWord']) {
-      if (value === `On Device (${engine})`) return t('voiceOnDeviceEngine', {engine});
-    }
-  }
-  if (key === 'wake_word_model_2' && value === 'Disabled') return voiceText(value);
-  return value;
 }
 
 export function overviewText(english) { return t(overviewTextMessageIds[english], {}, english); }

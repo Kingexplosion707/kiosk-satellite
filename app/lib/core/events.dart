@@ -6,6 +6,8 @@ library;
 
 import 'dart:typed_data';
 
+import '../managers/battery_saver/battery_saver_state.dart';
+
 sealed class AppEvent {
   const AppEvent();
 
@@ -86,8 +88,9 @@ class ScreensaverStateChanged extends AppEvent {
   });
   final bool active;
 
-  /// The session starts with Now Playing up, so the return to the dashboard
-  /// can make way for the Now Playing dismissal target (issue #899).
+  /// Whether the session is showing Now Playing when it starts or ends, so
+  /// the return to the dashboard can make way for the Now Playing dismissal
+  /// target (issue #899).
   final bool nowPlaying;
 
   @override
@@ -218,6 +221,16 @@ class LightLevelChanged extends AppEvent {
   final double lux;
 }
 
+/// A light or proximity sensor that was missing at startup turned up later
+/// (issue #1674: a dynamic sensor registered after the process started).
+/// Internal: ESPHome restarts its server so the entity list includes it.
+class DeviceSensorAppeared extends AppEvent {
+  const DeviceSensorAppeared(this.sensor);
+
+  /// `light` or `proximity`.
+  final String sensor;
+}
+
 /// The light level adaptive brightness follows moved, or its source did
 /// (issue #911): the device's own sensor, or a Home Assistant entity in
 /// its place. [lux] is null while the source has nothing to report yet,
@@ -234,6 +247,17 @@ class AdaptiveLightChanged extends AppEvent {
   final String source;
   final double? lux;
   final bool live;
+}
+
+/// The room's light level moved, or its source did (issue #1636): the
+/// Home Assistant entity adaptive brightness follows, else the device
+/// sensor. Night mode and plugins read this one. Internal-only.
+class RoomLightChanged extends AppEvent {
+  const RoomLightChanged({required this.source, required this.lux});
+
+  /// `sensor` or `entity`.
+  final String source;
+  final double lux;
 }
 
 /// A GPS fix arrived (issue #363): the location manager relays the native
@@ -272,6 +296,20 @@ class LocationChanged extends AppEvent {
 class PowerChanged extends AppEvent {
   const PowerChanged({required this.charging});
   final bool charging;
+}
+
+/// External power or battery charge percentage changed. Emitted on startup
+/// and whenever Android broadcasts a battery update that moves either value.
+class BatteryStateUpdated extends AppEvent {
+  const BatteryStateUpdated({required this.charging, required this.level});
+  final bool charging;
+  final int? level;
+}
+
+/// Battery Saver Mode's effective state changed.
+class BatterySaverChanged extends AppEvent {
+  const BatterySaverChanged(this.state);
+  final BatterySaverState state;
 }
 
 // ── Network ────────────────────────────────────────────────────────────
@@ -314,6 +352,12 @@ class FleetSyncChanged extends AppEvent {
   String get wireName => 'fleetsync';
 }
 
+/// Something about companion screens changed: the list, an invitation, a
+/// link coming up or going down.
+class CompanionChanged extends AppEvent {
+  const CompanionChanged();
+}
+
 /// The page's Home Assistant connection reported that the dashboard set
 /// may have moved: a dashboard created, deleted or edited (HA's own
 /// `panels_updated` and `lovelace_updated` events), or the connection
@@ -325,6 +369,21 @@ class HaDashboardsChanged extends AppEvent {
 
   /// `panels`, `lovelace` or `ready`, as the page reported it.
   final String reason;
+}
+
+/// A native dashboard was saved, deleted or renamed, on this kiosk or by
+/// the fleet. Internal: the dashboard view selects re-read their native
+/// options off it.
+class NativeDashboardsChanged extends AppEvent {
+  const NativeDashboardsChanged();
+}
+
+/// The native dashboard view on screen moved. [link] is its
+/// `ks://dashboard/<path>/<view>` link, or null when no native dashboard
+/// shows. Internal: the Dashboard view select follows it.
+class NativeDashboardShown extends AppEvent {
+  const NativeDashboardShown({required this.link});
+  final String? link;
 }
 
 // ── Updates ────────────────────────────────────────────────────────────
@@ -505,6 +564,14 @@ class ActivityDetected extends AppEvent {
   final String source; // 'touch' | 'motion' | 'remote' | 'page'
 }
 
+/// Physical touch or hardware button input observed at the device window,
+/// including volume keys and WebView scrolls that do not count as
+/// screensaver dismissal activity. Internal: adaptive brightness holds
+/// darkening back while a hand is at the device.
+class UserInputObserved extends AppEvent {
+  const UserInputObserved();
+}
+
 /// The owner whose interactions end together when it is replaced.
 /// Who reported an interaction: the dashboard page (the Voice Satellite
 /// integration), Sendspin, a command, or the native voice satellite.
@@ -521,14 +588,40 @@ class VoiceInteractionChanged extends AppEvent {
     required this.active,
     this.reason = '',
     this.source = InteractionSource.command,
+    this.slot = 0,
+    this.wakeWord = '',
   });
   final bool active;
   final InteractionSource source;
+
+  /// The Assistant (1 or 2) answering a built-in Voice Satellite turn,
+  /// realtime conversation or vs_show, 0 for everything else (issue #1545).
+  final int slot;
+
+  /// The phrase of the wake word that started the turn, or '' when none
+  /// did (a vs_show, a conversation Home Assistant started).
+  final String wakeWord;
 
   /// The reason an announcement from Home Assistant (the ESPHome announce
   /// action) holds with. It ducks the music and pauses wake word detection
   /// like a call, but the screensaver stays up under it (issue #1441).
   static const announcementReason = 'intercom_announcement';
+
+  /// The reason a Voice Match enrollment on this kiosk holds with. Its
+  /// reading screen covers the whole display, so the screensaver is
+  /// dismissed for it and the display is at its normal brightness.
+  static const enrollmentReason = 'voice_match_enroll';
+
+  /// The reason a companion screen holds with while the kiosk it shows has
+  /// a voice session on screen: the screensaver waits and the music ducks
+  /// as for a turn of its own.
+  static const companionReason = 'companion';
+
+  /// The reason the settings screen holds with while it is open. It only
+  /// keeps ambient features away (the screensaver, the dashboard
+  /// rotation). Nobody is talking, so other apps' music and Sendspin
+  /// keep playing at full volume (issue #1603).
+  static const settingsReason = 'settings';
 
   /// What kind of interaction, as reported by the page: 'voice',
   /// 'announcement', 'ask_question', 'start_conversation', 'timer', 'media',
@@ -547,8 +640,12 @@ class VoiceInteractionChanged extends AppEvent {
 /// [baseUrl] is its http(s) address (no trailing slash), null when there
 /// is none to use: Voice Match off, not found, or the kiosk's token refused.
 class GroundControlServiceChanged extends AppEvent {
-  const GroundControlServiceChanged(this.baseUrl);
+  const GroundControlServiceChanged(this.baseUrl, {this.ticket});
   final String? baseUrl;
+
+  /// What the session and enrollment sockets show the service: it took
+  /// this kiosk as Kiosk Satellite and it is approved.
+  final String? ticket;
 }
 
 /// Who is talking on this kiosk, for the Speaker sensor and the lights.
@@ -560,6 +657,7 @@ class VoiceSpeakerChanged extends AppEvent {
     this.id,
     this.by,
     this.score,
+    this.person,
   });
 
   /// Empty when a turn starts and for a voice nobody enrolled. That one
@@ -576,8 +674,13 @@ class VoiceSpeakerChanged extends AppEvent {
   /// How the voice was placed: `voice`, `wake_word` or `only_person`.
   final String? by;
 
-  /// The person's ring color in Voice Match, `#RRGGBB`.
+  /// The color of their user under Users & Roles, or their ring color in
+  /// Ground Control without one, `#RRGGBB`.
   final String? color;
+
+  /// Their Home Assistant person (`person.ana`), from their user or from
+  /// Ground Control. Null when not known.
+  final String? person;
 }
 
 /// Voice Match asks this kiosk to record a person's voice (the Voice Match
@@ -720,6 +823,20 @@ class IntercomHangupRequested extends AppEvent {
   final bool button;
 }
 
+/// Which words end the intercom call going on, from Hang up call by
+/// saying: both false outside a call and with the option off. With
+/// [wakeWord] the call no longer pauses wake word detection, and a wake
+/// word ends the call and starts no voice turn. With [stopWord] the stop
+/// word listens for the call and ends it when nothing else wanted it.
+class IntercomVoiceHangupChanged extends AppEvent {
+  const IntercomVoiceHangupChanged({
+    required this.wakeWord,
+    required this.stopWord,
+  });
+  final bool wakeWord;
+  final bool stopWord;
+}
+
 /// The intercom wants the microphone the page holds, or is done with it.
 /// A page that captures the microphone itself, such as Voice Satellite
 /// streaming to Home Assistant for its wake word, lets go for the call
@@ -781,6 +898,54 @@ class FaceDetected extends AppEvent {
   String get wireName => 'face';
 }
 
+/// Where the largest face in view is, as the motion camera reports it on
+/// every run that looks for faces. [x] and [y] are the box center,
+/// [width] and [height] its size, all fractions of the upright frame and
+/// mirrored for a camera facing the person, so [x] grows the way the
+/// person moves to their right. [frontal] says the face looks at the
+/// screen.
+class FacePosition {
+  const FacePosition({
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+    required this.frontal,
+    required this.score,
+  });
+
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+  final bool frontal;
+  final double score;
+
+  static double _round(double v) => (v * 1000).round() / 1000;
+
+  Map<String, Object?> toJson() => {
+    'present': true,
+    'x': _round(x),
+    'y': _round(y),
+    'width': _round(width),
+    'height': _round(height),
+    'frontal': frontal,
+    'score': _round(score),
+  };
+}
+
+/// The face in view moved, or left ([position] null). Fires on every
+/// detector run that finds a face, a few times a second at most, so it
+/// has no wireName: only the JavaScript API sends it on, to Home
+/// Assistant and custom pages, never to the remote admin feed.
+class FacePositionChanged extends AppEvent {
+  const FacePositionChanged(this.position);
+  final FacePosition? position;
+
+  @override
+  Map<String, Object?> toJson() => position?.toJson() ?? {'present': false};
+}
+
 /// A face just dismissed the screensaver (discussion #371): the
 /// screensaver manager's answer to a [FaceDetected] that passed every
 /// gate and woke the screen, published right before the stop. Internal:
@@ -789,6 +954,205 @@ class FaceDetected extends AppEvent {
 /// every second or so for as long as someone stays.
 class FaceDismissedScreensaver extends AppEvent {
   const FaceDismissedScreensaver();
+}
+
+/// A touch on a screensaver only chosen people dismiss, ignored while none
+/// of them is recognized. Someone is at the kiosk: the motion manager looks
+/// for their face at once with nothing moving, and in a dark room the face
+/// light comes on. Internal.
+class FaceLockTouched extends AppEvent {
+  const FaceLockTouched();
+}
+
+/// Face Recognition: who Ground Control sees at the kiosk, or nobody
+/// ([name] empty), and everyone it names in view ([people], the person at
+/// the kiosk first). Feeds the Face and People in view sensors, Faces that
+/// count and the camera preview.
+class FaceInViewChanged extends AppEvent {
+  const FaceInViewChanged({
+    this.id,
+    this.name = '',
+    this.score,
+    this.color,
+    this.people = const [],
+    this.colors = const {},
+    this.scores = const {},
+  });
+  final String? id;
+  final String name;
+  final double? score;
+
+  /// The person's color on the kiosk, as Ground Control keeps it (#RRGGBB).
+  final String? color;
+  final List<({String id, String name})> people;
+
+  /// The colors of everyone in view, by person id, for the recognition
+  /// cards.
+  final Map<String, String> colors;
+
+  /// How close each face in view was to the person's when Ground Control
+  /// placed it, 0 to 1, by person id.
+  final Map<String, double> scores;
+}
+
+/// Vision Match > Presence sensors: someone is in front of the kiosk
+/// ([present]: a face, turned away or not, or a raised hand seen lately)
+/// and someone looks at the screen ([looking]). From Ground Control's
+/// looks (VisionPresence). Feeds the Presence and Looking at the kiosk
+/// binary sensors.
+class VisionPresenceChanged extends AppEvent {
+  const VisionPresenceChanged({required this.present, required this.looking});
+  final bool present;
+  final bool looking;
+}
+
+/// Someone Face Recognition named arrived at the kiosk: the person at the
+/// kiosk now, out of view for at least a minute before.
+/// Fires whether or not the arrival card shows. Home Assistant gets it as
+/// `esphome.kiosk_satellite_face`.
+class FaceArrived extends AppEvent {
+  const FaceArrived({required this.id, required this.name});
+  final String id;
+  final String name;
+}
+
+/// Someone who arrived has been out of view for a minute.
+class FaceLeft extends AppEvent {
+  const FaceLeft({required this.id, required this.name});
+  final String id;
+  final String name;
+}
+
+/// Calendar > Focus on who is at the kiosk put [name]'s calendar forward on
+/// screen: the calendar showed it for them for the first time since it
+/// opened or since someone else was the person at the kiosk. [id] is their
+/// Ground Control person id, for the action card.
+class FaceCalendarFocused extends AppEvent {
+  const FaceCalendarFocused({required this.id, required this.name});
+  final String id;
+  final String name;
+}
+
+/// To-do > Focus on who is at the kiosk showed [name]'s list: the view
+/// opened on it or moved to it for them, for the first time since it
+/// opened or since someone else was the person at the kiosk. [id] is their
+/// Ground Control person id, for the action card.
+class FaceTodoFocused extends AppEvent {
+  const FaceTodoFocused({required this.id, required this.name});
+  final String id;
+  final String name;
+}
+
+/// At a Glance > Detect faces on Chosen people let a tap action run
+/// because this person is recognized at the kiosk. The recognition cards
+/// show it as an action.
+class FaceGlanceActionAllowed extends AppEvent {
+  const FaceGlanceActionAllowed({required this.id, required this.name});
+  final String id;
+  final String name;
+}
+
+/// Who Face Recognition sees at the kiosk changed, in the shape plugins
+/// with the face.recognition capability and Home Assistant and custom
+/// pages read it (GroundControlManager.faceRecognitionState). No
+/// wireName: the JS API hands it only to the pages allowed to see it.
+class FaceRecognitionChanged extends AppEvent {
+  const FaceRecognitionChanged(this.state);
+  final Map<String, Object?> state;
+}
+
+/// Who Vision Match sees at the kiosk changed, in the shape plugins with
+/// the vision.match capability and Home Assistant and custom pages read it
+/// (GroundControlManager.visionMatchState). No wireName, like
+/// [FaceRecognitionChanged].
+class VisionMatchChanged extends AppEvent {
+  const VisionMatchChanged(this.state);
+  final Map<String, Object?> state;
+}
+
+/// Who Voice Match placed in this kiosk's voice turn changed, in the shape
+/// plugins with the voice.match capability and Home Assistant and custom
+/// pages read it (GroundControlManager.voiceMatchState). No wireName.
+class VoiceMatchChanged extends AppEvent {
+  const VoiceMatchChanged(this.state);
+  final Map<String, Object?> state;
+}
+
+/// [FaceArrived] or [FaceLeft] with the person's Home Assistant person,
+/// as the `esphome.kiosk_satellite_face` event carries them, for plugins
+/// and pages. [type] is `arrived` or `left`. [who] is the person as
+/// vision.arrival carries them (GroundControlManager.who). No wireName,
+/// like [FaceRecognitionChanged].
+class FaceArrivalReported extends AppEvent {
+  const FaceArrivalReported({
+    required this.type,
+    required this.name,
+    required this.person,
+    this.who = const {},
+  });
+  final String type;
+  final String name;
+  final String person;
+  final Map<String, Object?> who;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'event': type,
+    'name': name,
+    'person': person,
+  };
+}
+
+/// Ground Control asked this kiosk to enroll a person's face, or someone
+/// started it here: the guided capture opens.
+class FaceEnrollRequested extends AppEvent {
+  const FaceEnrollRequested({
+    required this.personId,
+    required this.name,
+    this.color,
+  });
+  final String? personId;
+  final String name;
+  final String? color;
+}
+
+/// Skip the PIN for let an exit gesture through without the kiosk PIN
+/// because [name], one of the chosen people, was recognized at the kiosk.
+/// Reported to Ground Control's vision session.
+class FacePinSkipped extends AppEvent {
+  const FacePinSkipped({required this.lockdown, required this.name, this.id});
+
+  /// The lockdown exit gesture, not the kiosk one.
+  final bool lockdown;
+  final String name;
+
+  /// The person's Ground Control id, for the action card.
+  final String? id;
+}
+
+/// Disable Lockdown Mode for turned Lockdown Mode off because [name] was
+/// recognized at the kiosk, or Turn Lockdown Mode back on turned it on
+/// because nobody chosen was. Reported to Ground Control's vision session.
+class FaceLockdownChanged extends AppEvent {
+  const FaceLockdownChanged({required this.locked, this.name, this.id});
+  final bool locked;
+  final String? name;
+
+  /// The person's Ground Control id, for the action card.
+  final String? id;
+}
+
+/// Ground Control asked this kiosk to stop its face capture early, as its
+/// own Stop does.
+class FaceEnrollStopRequested extends AppEvent {
+  const FaceEnrollStopRequested();
+}
+
+/// A face put off the next screensaver (Postpone on face). Repeats with
+/// every face while someone stays. Vision Match reports it to Ground
+/// Control for the vision session it belongs to.
+class FacePostponedScreensaver extends AppEvent {
+  const FacePostponedScreensaver();
 }
 
 /// Someone is in view of the device's own person sensor (discussion #353,
@@ -816,11 +1180,18 @@ class PersonDetected extends AppEvent {
 }
 
 /// The device's person sensor reported someone in view, or the room empty
-/// again (discussion #353). Internal: the settings rows read the state;
-/// [PersonDetected] is what the screensaver consumes.
+/// again (discussion #353), or the number of people in view changed.
+/// Internal: the settings rows read the state; [PersonDetected] is what the
+/// screensaver consumes.
 class PersonSensorChanged extends AppEvent {
-  const PersonSensorChanged({required this.present});
+  const PersonSensorChanged({required this.present, this.people});
   final bool present;
+
+  /// How many people are in view, from the Portal's AI metrics log (issue
+  /// #2015). Null while that log is not being written, which is the
+  /// default: the presence heartbeat the sensor falls back to has no
+  /// count.
+  final int? people;
 }
 
 /// Something came close to the panel: the device's proximity sensor
@@ -921,51 +1292,6 @@ class AudioChunk extends AppEvent {
     'sampleRate': sampleRate,
     'preRoll': preRoll,
   };
-}
-
-// ── Native pipeline transport ──────────────────────────────────────────
-
-/// One event from a delegated voice_satellite/run_pipeline subscription,
-/// forwarded verbatim to the page. Internal-only (no wireName), like
-/// [AudioChunk]: streaming intent-progress deltas would otherwise flood the
-/// remote admin feed. The JS API bridge dispatches it explicitly as
-/// `kiosksatellite:pipeline`.
-class PipelineEvent extends AppEvent {
-  const PipelineEvent({required this.runId, required this.message});
-  final String runId;
-  final Map<String, Object?> message;
-
-  @override
-  Map<String, Object?> toJson() => {'runId': runId, 'message': message};
-}
-
-/// A delegated run's transport died underneath it (the app's HA websocket
-/// closed mid-run). Subscriptions cannot be resumed, so the page's pipeline
-/// recovery restarts the turn. Internal-only; dispatched explicitly as
-/// `kiosksatellite:pipeline-closed`.
-class PipelineClosed extends AppEvent {
-  const PipelineClosed({required this.runId, required this.reason});
-  final String runId;
-  final String reason;
-
-  @override
-  Map<String, Object?> toJson() => {'runId': runId, 'reason': reason};
-}
-
-/// Speech-weighted mic levels during a delegated turn, batched (~4/s).
-/// The page's reactive bar animates to audio it never receives. [levels]
-/// carries per-chunk entries as {o: ms offset from the first, v: level};
-/// the page replays them locally so the bar still moves at chunk cadence
-/// while the bridge is called a third as often. [level] is the newest
-/// value, for zero-forcing and older consumers. Internal-only; dispatched
-/// explicitly as `kiosksatellite:pipeline-level`.
-class PipelineMicLevel extends AppEvent {
-  const PipelineMicLevel({required this.level, this.levels = const []});
-  final double level;
-  final List<Map<String, Object?>> levels;
-
-  @override
-  Map<String, Object?> toJson() => {'level': level, 'levels': levels};
 }
 
 /// The stop word fired during an interruptible state (TTS, media, a ringing
@@ -1098,24 +1424,80 @@ class NavigationViewChanged extends AppEvent {
     required this.mode,
     required this.view,
     this.id,
+    this.dialog,
+    this.nowPlaying,
   });
 
   final String mode;
   final String view;
   final String? id;
 
+  /// What a native dashboard shows over its view while [view] is the
+  /// dashboard: `confirmation`, `more_info` or `popup`. Null for none.
+  final String? dialog;
+
+  /// How Now Playing is drawn while [view] is `now_playing`, null for
+  /// every other view and for the moment before the view is drawn.
+  /// Plugins hear it as flat fields, since their events carry scalars.
+  final NowPlayingLayout? nowPlaying;
+
   @override
-  Map<String, Object?> toJson() => {'mode': mode, 'view': view, 'id': id};
+  Map<String, Object?> toJson() => {
+    'mode': mode,
+    'view': view,
+    'id': id,
+    'dialog': dialog,
+    'nowPlayingLayout': nowPlaying?.layout,
+    'nowPlayingPanel': nowPlaying?.panel,
+    'nowPlayingSide': nowPlaying?.side,
+    'nowPlayingControls': nowPlaying?.controls,
+  };
 
   @override
   bool operator ==(Object other) =>
       other is NavigationViewChanged &&
       other.mode == mode &&
       other.view == view &&
-      other.id == id;
+      other.id == id &&
+      other.dialog == dialog &&
+      other.nowPlaying == nowPlaying;
 
   @override
-  int get hashCode => Object.hash(mode, view, id);
+  int get hashCode => Object.hash(mode, view, id, dialog, nowPlaying);
+}
+
+/// How the Now Playing view is drawn, as the view reports it after each
+/// frame that changes it (issue #1893). [layout] is the layout drawn:
+/// `vertical`, `horizontal` or `art_only`, which gives way to vertical
+/// while a panel shows and is always vertical beside the screensaver.
+/// [panel] is what fills the space beside or under the cover, `lyrics`
+/// or `queue`, null for none. [side] is the side the player takes when
+/// it shares the screen with the screensaver, `right` or `bottom`, null
+/// when it fills the screen. [controls] is whether the view has its
+/// transport, which Art only shows for a few seconds after a touch.
+class NowPlayingLayout {
+  const NowPlayingLayout({
+    required this.layout,
+    this.panel,
+    this.side,
+    required this.controls,
+  });
+
+  final String layout;
+  final String? panel;
+  final String? side;
+  final bool controls;
+
+  @override
+  bool operator ==(Object other) =>
+      other is NowPlayingLayout &&
+      other.layout == layout &&
+      other.panel == panel &&
+      other.side == side &&
+      other.controls == controls;
+
+  @override
+  int get hashCode => Object.hash(layout, panel, side, controls);
 }
 
 class CameraViewStateChanged extends AppEvent {
@@ -1307,9 +1689,19 @@ class NotificationsChanged extends AppEvent {
 // ── Settings ───────────────────────────────────────────────────────────
 
 class SettingChanged extends AppEvent {
-  const SettingChanged({required this.key, required this.value, this.previous});
+  const SettingChanged({
+    required this.key,
+    required this.value,
+    this.previous,
+    this.source,
+  });
   final String key;
   final Object? value;
+
+  /// Who asked for the write when it was not the device's own UI, as
+  /// SettingsManager.set takes it, such as `esphome` for Home Assistant or
+  /// `remote admin`. Null for the device's own UI.
+  final String? source;
 
   /// The value the setting held before this change (null when the publisher
   /// does not know it). Lets a listener react to what actually changed — the
@@ -1363,8 +1755,9 @@ class WebViewMissing extends AppEvent {
 /// A manager has new diagnostic state for subscribed remote viewers.
 /// The topic contains no settings or sensor payload.
 class RemoteStatusChanged extends AppEvent {
-  const RemoteStatusChanged(this.topic);
+  const RemoteStatusChanged(this.topic, [this.results]);
   final String topic;
+  final Map<String, Object?>? results;
 }
 
 /// The union of topics currently requested by remote viewers.
@@ -1442,4 +1835,66 @@ class SharedTimerDismissRequested extends AppEvent {
 /// The device certificate was replaced or renewed.
 class TlsIdentityChanged extends AppEvent {
   const TlsIdentityChanged();
+}
+
+/// The active user or their resolved role changed on this kiosk.
+class ActiveUserChanged extends AppEvent {
+  const ActiveUserChanged({
+    required this.userId,
+    required this.name,
+    required this.roleId,
+    this.dashboard = '',
+    this.previousDashboard = '',
+  });
+
+  final String userId;
+  final String name;
+  final String roleId;
+  final String dashboard;
+  final String previousDashboard;
+
+  @override
+  String get wireName => 'active-user';
+
+  @override
+  Map<String, Object?> toJson() => {
+    'userId': userId,
+    'name': name,
+    'roleId': roleId,
+  };
+}
+
+/// The users directory, roles or per-user tokens/PINs changed.
+class UsersDirectoryChanged extends AppEvent {
+  const UsersDirectoryChanged();
+}
+
+/// Vision Match automatically switched the active profile to [name].
+class FaceProfileSwitched extends AppEvent {
+  const FaceProfileSwitched({required this.id, required this.name});
+
+  final String id;
+  final String name;
+}
+
+/// Vision Match recognized [name] and asks to show a tappable recognition
+/// card offering to switch to [userId].
+class FaceProfilePromptRequested extends AppEvent {
+  const FaceProfilePromptRequested({
+    required this.id,
+    required this.name,
+    required this.userId,
+  });
+
+  final String id;
+  final String name;
+  final String userId;
+}
+
+/// A gesture, `ks://` link or dashboard card asked to open the Profile
+/// Switcher overlay, or switch directly to [targetUserId] when set.
+class ProfileSwitcherRequested extends AppEvent {
+  const ProfileSwitcherRequested({this.targetUserId});
+
+  final String? targetUserId;
 }

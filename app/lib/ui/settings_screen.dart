@@ -1,5 +1,8 @@
 import 'alarms_overlay.dart' show AlarmMusicSettingTile, AlarmsManageCard;
 import 'calendar_settings.dart';
+import 'profile_switcher.dart' show localizedRoleName, localizedUserName;
+import 'todo_settings.dart';
+import 'users_settings.dart';
 import '../l10n/fleet_messages.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -24,7 +27,7 @@ import '../managers/btproxy/ble_identity.dart' show rssiTier, sortNearbyJson;
 import '../managers/camera/models.dart'
     show decodeCameraViewIds, encodeCameraViewIds;
 import '../managers/launcher/app_launcher_manager.dart'
-    show LauncherApp, decodeKioskAllowedApps, decodeLauncherApps;
+    show LauncherApp, decodeLauncherApps;
 import '../managers/screensaver/immich_manager.dart'
     show ImmichNamed, decodeImmichNamed;
 import '../managers/notifications/notification_sounds.dart';
@@ -37,8 +40,14 @@ import '../managers/kiosk/drawer_items.dart';
 import '../managers/settings/definitions.dart';
 import '../managers/person/person_sensor_manager.dart' show LogAccess;
 import '../managers/sendspin/session_player.dart' show SessionPlayer;
-import '../managers/sendspin/sendspin_manager.dart' show SendspinManager;
+import '../managers/sendspin/sendspin_manager.dart'
+    show SendspinManager, SendspinPairingInfo;
+import '../managers/music_library/library_hidden.dart';
+import '../managers/music_library/library_model.dart' show LibrarySource;
+import '../managers/music_library/music_library_manager.dart'
+    show HideableSource;
 import '../managers/plugins/plugin_players.dart' show PluginPlayers;
+import '../managers/screen/adaptive_light_manager.dart' show followsLightEntity;
 import '../managers/service/service_manager.dart'
     show batteryAdbHint, overlayAdbHint;
 import '../managers/settings/export_filename.dart';
@@ -60,6 +69,7 @@ import 'glance_rows.dart';
 import 'esphome_entity_picker.dart';
 import 'camera_settings.dart';
 import 'tls_settings.dart';
+import 'companion_settings.dart';
 import 'fleet_settings.dart';
 import 'camera_views_picker.dart';
 import 'dashboard_view_picker.dart';
@@ -67,17 +77,18 @@ import 'import_options_dialog.dart';
 import 'intercom_settings.dart';
 import 'shared_timers_settings.dart';
 import 'timers_overlay.dart';
-import '../managers/home_assistant/custom_pages.dart' show viewPathUrl;
 import 'custom_pages_settings.dart';
 import 'url_filter_settings.dart';
 import 'custom_wake_models.dart';
 import 'kit.dart';
+import 'music_library_names.dart';
 import 'time_picker.dart';
 import 'media_picker.dart';
 import 'theme.dart';
 import 'toast.dart';
 import 'voice_settings.dart';
 import 'ground_control_settings.dart';
+import 'ground_control_tag.dart';
 import 'mic_level_meter.dart';
 import 'settings_search.dart';
 import 'subpage_icons.dart';
@@ -87,6 +98,8 @@ import 'wake_word_tester.dart';
 import 'wake_activations.dart';
 import 'compass/compass_settings.dart';
 import 'update_helper_settings.dart';
+import 'native_dashboard/dashboards_settings.dart';
+import 'native_dashboard/gradient_field.dart';
 import 'plugin_directory.dart';
 import 'plugin_settings.dart';
 import 'package:kiosk_satellite/core/lifecycle.dart';
@@ -155,8 +168,10 @@ List<Widget> _sectionedCards(
             subpage: def.subpage!,
           ),
         );
-        if (def.category == 'Device' &&
-            def.subpage == 'Remote Administration') {
+        final tlsAfter = container.settings.visible(batterySaverEnabled)
+            ? 'Battery Saver Mode'
+            : 'Remote Administration';
+        if (def.category == 'Device' && def.subpage == tlsAfter) {
           flush();
           buffer.add(
             _SubpageEntryTile(
@@ -184,6 +199,7 @@ List<Widget> _sectionedCards(
                   def.category == 'Home Assistant' ||
                   def.category == 'Screen & Audio' ||
                   def.category == 'Screensaver' ||
+                  def.category == 'Ground Control' ||
                   def.category == 'Voice Satellite' ||
                   def.category == 'Timers' ||
                   def.category == 'Browser' ||
@@ -226,6 +242,8 @@ const _voiceAlarmsDocsUrl =
     'https://kiosksatellite.com/docs/alarms/#setting-alarms-by-voice';
 const _voiceCalendarDocsUrl =
     'https://kiosksatellite.com/docs/calendar/#managing-the-calendar-by-voice';
+const _voiceTodoDocsUrl =
+    'https://kiosksatellite.com/docs/todo/#managing-lists-by-voice';
 const _voiceTimersDocsUrl =
     'https://kiosksatellite.com/docs/timers/#setting-timers-by-voice';
 const _voiceMusicDocsUrl =
@@ -238,20 +256,39 @@ const _voiceMusicDocsUrl =
 const _updateDocsUrl =
     'https://kiosksatellite.com/docs/updates/'
     '#custom-repository';
+const _batterySaverDocsUrl = 'https://kiosksatellite.com/docs/battery-saver/';
 
 /// (defs category, page title, icon, subtitle)
 // The icon is a Material [IconData], or the path of an SVG asset for a
 // category named after a product with a mark of its own.
 const _categories = <(String, String, Object, String)>[
-  // How the kiosk is moved around: the drawer menu or Compass.
-  ('Navigation', 'Navigation', Icons.explore_outlined, 'Classic or Compass'),
-  // Kiosk Satellite Ground Control: Voice Match on a capable machine. It
+  // Dashboards the kiosk draws itself: the list of them and how they
+  // look and answer a touch.
+  (
+    'Native Dashboards',
+    'Native Dashboards',
+    Icons.space_dashboard_outlined,
+    'Dashboards and user interface',
+  ),
+  (
+    'Navigation',
+    'Navigation',
+    Icons.explore_outlined,
+    'Compass layout and Quick Controls',
+  ),
+  // Kiosk Satellite Ground Control and its features. It
   // wears the Kiosk Satellite mark, as the Ground Control app does.
   (
     'Ground Control',
     'Ground Control',
     'assets/svg/kiosk-satellite.svg',
-    'Voice Match on a capable machine',
+    'Voice Match and Vision Match',
+  ),
+  (
+    'Users & Roles',
+    'Users & Roles',
+    Icons.people_outline,
+    'Local users, roles and account links',
   ),
   (
     'Home Assistant',
@@ -320,6 +357,12 @@ const _categories = <(String, String, Object, String)>[
     'Family calendars from Home Assistant',
   ),
   (
+    'To-do',
+    'To-do',
+    Icons.checklist_rounded,
+    'To-do lists from Home Assistant',
+  ),
+  (
     'Timers',
     'Timers',
     Icons.timer_outlined,
@@ -377,7 +420,7 @@ const _categories = <(String, String, Object, String)>[
 /// then choose among a few pages, instead of reading the whole list. The
 /// icon colors keep cycling across groups, so neighbors never share one.
 const _railGroups = <String, String>{
-  'Navigation': 'Kiosk Satellite',
+  'Native Dashboards': 'Kiosk Satellite',
   'Home Assistant': 'Home Assistant',
   'Screen & Audio': 'Display',
   'Sendspin': 'Media & Cameras',
@@ -574,6 +617,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         alarmsTextFor: (text) => settingsPageText(context, 'Alarms', text),
         timersTextFor: (text) => settingsPageText(context, 'Timers', text),
         calendarTextFor: (text) => settingsPageText(context, 'Calendar', text),
+        todoTextFor: (text) => settingsPageText(context, 'To-do', text),
         mediaTextFor: (text) => mediaText(context, text),
         cameraStreamsTextFor: (text) => cameraStreamsText(context, text),
         cameraTextFor: (text) => cameraText(context, text),
@@ -586,12 +630,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   List<SettingsSearchEntry> get _searchIndex => [
-    for (final entry in _staticSearchIndex)
-      if (matchesVoiceRuntime(
-        entry,
-        native: widget.container.voice.nativeRuntime,
-      ))
-        entry,
+    ..._staticSearchIndex,
     ...pluginSettingsSearchEntries(
       widget.container.plugins.installed.value,
       textFor: (text) => pluginText(context, text),
@@ -1029,6 +1068,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         ),
                                   icon: category == 'Plugins'
                                       ? Icons.extension_rounded
+                                      : category == 'Users & Roles'
+                                      ? usersSubpageIcon(_subpage!)
                                       : subpageIcon(_subpage!),
                                   onBack: () => setState(() => _subpage = null),
                                   child: _CategoryContent(
@@ -1535,7 +1576,7 @@ class _SubpageEntryTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final hint = subpageHints[subpage];
+    final hint = subpageHintFor(category, subpage);
     final nav = _SubpageNav.maybeOf(context);
     return SearchLandingTarget(
       id: 'sub:$subpage',
@@ -1578,6 +1619,19 @@ String pluginSubpageTitle(
   String category,
   String subpage,
 ) {
+  if (category == 'Users & Roles') {
+    if (subpage == userAddSubpage) return l10n(context).usersAddUser;
+    if (subpage == roleAddSubpage) return l10n(context).usersAddRole;
+    if (isRoleSubpage(subpage)) {
+      final rid = roleIdFromSubpage(subpage);
+      final role = rid == null
+          ? null
+          : container.users.roles.value.where((r) => r.id == rid).firstOrNull;
+      return role == null ? subpage : localizedRoleName(context, role);
+    }
+    final user = container.users.userById(subpage);
+    return user == null ? subpage : localizedUserName(context, user);
+  }
   if (category != 'Plugins') return subpage;
   if (subpage == pluginDirectoryPage) {
     return pluginText(context, 'Browse plugins');
@@ -1616,6 +1670,8 @@ class SubpageSettingsScreen extends StatelessWidget {
           children: [
             category == 'Plugins'
                 ? const Icon(Icons.extension_rounded)
+                : category == 'Users & Roles'
+                ? Icon(usersSubpageIcon(subpage))
                 : SubpageGlyph(subpage, size: 24),
             const SizedBox(width: 12),
             Flexible(
@@ -1744,8 +1800,6 @@ class _CategoryContentState extends State<_CategoryContent> {
     if (mounted && on != _btAdapterOn) setState(() => _btAdapterOn = on);
   }
 
-  Future<bool>? _vsDetected;
-
   StreamSubscription<FleetSyncChanged>? _fleetEcho;
 
   void _pluginScreensaversChanged() {
@@ -1765,9 +1819,6 @@ class _CategoryContentState extends State<_CategoryContent> {
     _fleetEcho = widget.container.bus.on<FleetSyncChanged>().listen((_) {
       if (mounted) setState(() {});
     });
-    if (widget.category == 'Voice Satellite') {
-      _vsDetected = widget.container.homeAssistant.detectVoiceSatellite();
-    }
     // These panes render differently on a camera-less device (disabled
     // switch, hidden rows); rebuild once the async probe has its answer.
     if (widget.category == 'Camera' || widget.category == 'Screensaver') {
@@ -1818,6 +1869,13 @@ class _CategoryContentState extends State<_CategoryContent> {
         const Duration(seconds: 5),
         (_) => _pollBtAdapter(),
       );
+    }
+    // The display rows show with a second display connected, read again
+    // each time the page opens (issue #1942).
+    if (widget.category == 'Launcher') {
+      widget.container.launcher.refreshDisplays().then((_) {
+        if (mounted) setState(() {});
+      });
     }
     // Remote saves, fleet updates and manager writes use the same event.
     // Listen while this pane is open, including cross-category dependencies.
@@ -1918,12 +1976,14 @@ class _CategoryContentState extends State<_CategoryContent> {
       backupDeviceName: config is Map && config['settings'] is Map
           ? '${config['settings']['device.name'] ?? ''}'
           : null,
+      dashboards: backupDashboardCount(config),
     );
     if (options == null) return;
     final result = await widget.container.commands.execute('importConfig', {
       'config': config,
       'adoptIdentity': options.adoptIdentity,
       'importLocalStorage': options.importLocalStorage,
+      'importDashboards': options.importDashboards,
     });
     if (result.ok) {
       _toast(
@@ -2502,7 +2562,60 @@ class _CategoryContentState extends State<_CategoryContent> {
               after: _rowExtras(container),
             ),
           )
-        else if (widget.category == 'Calendar') ...[
+        else if (widget.category == 'Native Dashboards') ...[
+          // The dashboards themselves and the ways to make one, then the
+          // Theme entry from the definitions. Mirrored on the remote's page
+          // (native_dashboards.js).
+          SearchLandingTarget(
+            id: 'x:native_dashboards',
+            child: NativeDashboardsPanel(container: container),
+          ),
+          ..._sectionedCards(
+            container,
+            _inlineDefsFor('Native Dashboards'),
+            () => setState(() {}),
+            replace: _rowReplacements(container),
+            after: _rowExtras(container),
+          ),
+        ] else if (widget.category == 'Users & Roles')
+          UsersSettingsPanel(container: container)
+        else if (widget.category == 'To-do') ...[
+          // Open To-do, then the lists themselves (hand-built), then
+          // Display, Editing and Kiosk from the definitions, then Voice
+          // To-do. Mirrored on the remote's To-do page.
+          TodoOpenCard(container: container),
+          SectionHeading(l10n(context).todoLists),
+          TodoListsCard(container: container),
+          ..._sectionedCards(
+            container,
+            _inlineDefsFor('To-do'),
+            () => setState(() {}),
+            replace: _rowReplacements(container),
+            after: _rowExtras(container),
+          ),
+          // The lists by voice live in Home Assistant (the blueprint), so
+          // this group only points at the guide, as Voice Calendar does.
+          SectionHeading(l10n(context).todoVoiceSection),
+          SettingsCard(
+            children: [
+              SearchLandingTarget(
+                id: 'x:todo_voice',
+                child: SettingsRow(
+                  leading: const Icon(Icons.record_voice_over_outlined),
+                  title: Text(l10n(context).todoVoiceManage),
+                  subtitle: Text(l10n(context).todoVoiceHint),
+                  trailing: const Icon(Icons.open_in_new),
+                  onTap: () {
+                    Navigator.of(context).popUntil((route) => route.isFirst);
+                    container.commands.execute('showLinkPage', {
+                      'url': _voiceTodoDocsUrl,
+                    });
+                  },
+                ),
+              ),
+            ],
+          ),
+        ] else if (widget.category == 'Calendar') ...[
           // Open calendar, then the calendars themselves (hand-built, the
           // Alarms list's twin), then Display and Kiosk from the
           // definitions, then Voice Calendar. Mirrored on the remote's
@@ -2540,15 +2653,14 @@ class _CategoryContentState extends State<_CategoryContent> {
             ],
           ),
         ] else if (widget.category == 'Timers') ...[
-          // The timers themselves (the full screen view, opened from
-          // here), then the definitions, then Voice timers. Mirrored on the
-          // remote's Timers page (timers.js).
-          // The untitled card first, as on the Alarms page.
+          // The untitled card, then the timers themselves (the full screen
+          // view, opened from here), then the pages one after another and
+          // Voice timers. Mirrored on the remote's Timers page (timers.js).
           ..._sectionedCards(
             container,
             [
               for (final def in _inlineDefsFor('Timers'))
-                if (def.section == null) def,
+                if (def.subpage == null) def,
             ],
             () => setState(() {}),
             replace: _rowReplacements(container),
@@ -2566,7 +2678,7 @@ class _CategoryContentState extends State<_CategoryContent> {
               container,
               [
                 for (final def in _inlineDefsFor('Timers'))
-                  if (def.section != null) def,
+                  if (def.subpage != null) def,
               ],
               () => setState(() {}),
               replace: _rowReplacements(container),
@@ -2813,11 +2925,28 @@ class _CategoryContentState extends State<_CategoryContent> {
             ),
           ),
         ],
-        // Return automatically's grants (issue #317), only while it is on:
-        // the launcher without it needs nothing from the OS.
+        // A display for each launcher app (issue #1942), while a second
+        // display is connected. Mirrored on the remote (settings.js).
         if (widget.category == 'Launcher' &&
             container.settings.get(launcherEnabled) &&
-            container.settings.get(launcherAutoReturn)) ...[
+            container.launcher.severalDisplays &&
+            container.launcher.apps.isNotEmpty) ...[
+          SectionHeading(launcherText(context, 'Display per app')),
+          SettingsCard(
+            children: [
+              _LauncherAppDisplays(
+                container: container,
+                onChanged: () => setState(() {}),
+              ),
+            ],
+          ),
+        ],
+        // The grants of the ways back (issues #317, #2076), only while one
+        // is on: the launcher without them needs nothing from the OS.
+        if (widget.category == 'Launcher' &&
+            container.settings.get(launcherEnabled) &&
+            (container.settings.get(launcherAutoReturn) ||
+                container.settings.get(launcherReturnButton))) ...[
           SectionHeading(launcherText(context, 'Required system permissions')),
           SearchLandingTarget(
             id: 'x:launcher_permissions',
@@ -2858,8 +2987,8 @@ class _CategoryContentState extends State<_CategoryContent> {
                   subtitle: Text(
                     deviceText(
                       context,
-                      "Save every setting and the page's local storage to a "
-                      'file.',
+                      "Save every setting, the page's local storage and the "
+                      'native dashboards to a file.',
                     ),
                   ),
                   trailing: Icon(Icons.download_outlined),
@@ -3099,17 +3228,13 @@ class _CategoryContentState extends State<_CategoryContent> {
     });
   }
 
-  /// Everything a proven connection unlocks: the dashboard picker, then the
-  /// regular Home Assistant settings — most of which now live one level down,
-  /// so what is left here is the row that opens each of those pages.
+  /// Everything a proven connection unlocks: the regular Home Assistant
+  /// settings, most of which live one level down, so what is left here is
+  /// the row that opens each of those pages. The default dashboard is on
+  /// Settings > Navigation, under the Classic style it belongs to.
   List<Widget> _haConfiguredCards(AppContainer container) {
     return [
-      SectionHeading(haText(context, 'Dashboard')),
-      SearchLandingTarget(
-        id: 'x:dashboard_picker',
-        child: _DashboardPickerCard(container: container),
-      ),
-      // The person's own pages, offered by the picker above beside the
+      // The person's own pages, offered by the dashboard picker beside the
       // dashboards. No setting draws the page, so its row is placed here.
       _subpageEntryCard(container, 'Home Assistant', 'Custom Pages'),
       ..._sectionedCards(container, [
@@ -3175,13 +3300,6 @@ class _CategoryContentState extends State<_CategoryContent> {
       voiceTimersShareWith.key: SearchLandingTarget(
         id: voiceTimersShareWith.key,
         child: SharedTimersShareWithRow(container: container),
-      ),
-    // The people a kiosk on Chosen people answers: names and a checkbox
-    // list of everyone enrolled in Ground Control. Mirrored on the remote.
-    if (widget.category == 'Voice Satellite')
-      voiceMatchPeople.key: SearchLandingTarget(
-        id: voiceMatchPeople.key,
-        child: VoiceMatchPeopleRow(container: container),
       ),
     if (widget.category == 'Voice Satellite')
       voiceTtsOutput.key: SearchLandingTarget(
@@ -3346,11 +3464,18 @@ class _CategoryContentState extends State<_CategoryContent> {
     },
     // The forecast's weather entity is picked, never typed. Mirrored on
     // the remote (rows.js).
-    if (widget.category == 'Calendar')
+    if (widget.category == 'Calendar') ...{
       calendarWeatherEntity.key: SearchLandingTarget(
         id: calendarWeatherEntity.key,
         child: CalendarWeatherRow(container: container),
       ),
+      // The to-do lists the calendar shows are picked from the lists of
+      // Settings > To-do. Mirrored on the remote (rows.js).
+      calendarTodoLists.key: SearchLandingTarget(
+        id: calendarTodoLists.key,
+        child: CalendarTodoListsRow(container: container),
+      ),
+    },
     if (widget.category == 'Timers') ...{
       timersTtsEngine.key: AnnouncementTtsEngineRow(
         container: container,
@@ -3385,8 +3510,12 @@ class _CategoryContentState extends State<_CategoryContent> {
     },
     // The Clock screensaver's Night mode (issue #391) has nothing to
     // watch without the sensor either: same disabled switch, same reason.
-    // Mirrored on the remote (notices.js, updateClockNightRows).
-    if (widget.category == 'Screensaver' && !container.device.hasLightSensor)
+    // The Home Assistant entity adaptive brightness follows stands in for
+    // a missing sensor (issue #1636). Mirrored on the remote (notices.js,
+    // updateClockNightRows).
+    if (widget.category == 'Screensaver' &&
+        !container.device.hasLightSensor &&
+        !followsLightEntity(container.settings))
       screensaverClockNight.key: SearchLandingTarget(
         id: screensaverClockNight.key,
         child: SwitchListTile(
@@ -3443,13 +3572,32 @@ class _CategoryContentState extends State<_CategoryContent> {
   /// Extra widgets rendered directly under a setting: notices, validate
   /// rows, live telemetry. Keyed and forwarded the same way.
   Map<String, Widget> _rowExtras(AppContainer container) => {
+    if (widget.category == 'Kiosk' && container.settings.get(kioskEnabled))
+      kioskAllowDrawer.key: ListTile(
+        title: Text(l10n(context).usersKioskGuestPermsTitle),
+        subtitle: Text(l10n(context).usersKioskGuestPermsDesc),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => openSettingsSubpage(
+          context,
+          container,
+          'Users & Roles',
+          roleSubpageKey('guest'),
+        ),
+      ),
     // Ground Control: whether the service was found, who is enrolled and
-    // Open for its app.
-    groundControlEnabled.key: GroundControlStatusRow(container: container),
-    // Under Features: what Ground Control will do next.
-    groundControlVoiceMatch.key: const GroundControlComingSoonRow(),
-    if (widget.category == 'Sendspin')
+    // Open for its app, under the switch and the address it uses (the
+    // address shows only with Ground Control on, and so do these).
+    groundControlAddress.key: GroundControlStatusRow(container: container),
+    // Under Enable Face Recognition: start the guided capture here.
+    if (container.settings.get(visionMatchFaceRecognition))
+      visionMatchFaceRecognition.key: FaceEnrollRow(container: container),
+    if (widget.category == 'Sendspin') ...{
       sendspinDuckPercent.key: AlbumArtCacheRow(container: container),
+      sendspinMasterVolume.key: SearchLandingTarget(
+        id: 'x:sendspin_pairing_token',
+        child: _SendspinPairingTokenRow(container: container),
+      ),
+    },
     // Under the key's copy box: paste one from another kiosk or make a
     // new one. Mirrored on the remote (intercom.js).
     if (widget.category == 'Intercom')
@@ -3540,8 +3688,21 @@ class _CategoryContentState extends State<_CategoryContent> {
       cameraEnabled.key: Column(
         children: [
           _NoCameraRow(container: container),
-          if (container.deviceCamera.effectiveEnabled)
+          if (container.deviceCamera.effectiveEnabled) ...[
             _CameraGrantRow(key: UniqueKey()),
+            ValueListenableBuilder<bool>(
+              valueListenable: container.motion.cameraFailed,
+              builder: (context, failed, _) => failed
+                  ? WarnRow(
+                      cameraText(
+                        context,
+                        'No frames received from the selected camera. Motion, '
+                        'face and hand detection are paused.',
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ],
         ],
       ),
     // Where the tuning rows used to be: camera pick, frame rate
@@ -3736,6 +3897,24 @@ class _CategoryContentState extends State<_CategoryContent> {
     // after it.
     if (widget.category == 'Fleet') {
       return [FleetProfilePage(container: container, name: subpage)];
+    }
+    if (widget.category == 'Users & Roles') {
+      if (isRoleSubpage(subpage)) {
+        return [
+          RoleEditSubpage(
+            key: ValueKey('role-subpage-$subpage'),
+            container: container,
+            roleId: roleIdFromSubpage(subpage),
+          ),
+        ];
+      }
+      return [
+        UserEditSubpage(
+          key: ValueKey('user-subpage-$subpage'),
+          container: container,
+          userId: subpage == userAddSubpage ? null : subpage,
+        ),
+      ];
     }
     void changed() => setState(() {});
     // The category's own replacements and extras come along: a validate row
@@ -4132,6 +4311,49 @@ class _CategoryContentState extends State<_CategoryContent> {
       return [TlsSettingsPanel(container: container)];
     }
 
+    if (widget.category == 'Device' && subpage == 'Battery Saver Mode') {
+      final pageDefs = [
+        for (final def in _defsFor(widget.category))
+          if (def.subpage == subpage) def,
+      ];
+      return [
+        ...sectioned([
+          for (final def in pageDefs)
+            if (def.section == 'Battery Saver Mode') def,
+        ]),
+        if (container.settings.get(batterySaverEnabled))
+          _BatterySaverStatusCard(container: container),
+        ...sectioned([
+          for (final def in pageDefs)
+            if (def.section != 'Battery Saver Mode') def,
+        ]),
+        SettingsCard(
+          children: [
+            SearchLandingTarget(
+              id: 'x:battery_saver_docs',
+              child: ListTile(
+                title: Text(deviceText(context, 'Battery Saver Mode guide')),
+                subtitle: Text(
+                  deviceText(
+                    context,
+                    'Read how each lock and background option behaves across '
+                    'Android manufacturers.',
+                  ),
+                ),
+                trailing: const Icon(Icons.open_in_new),
+                onTap: () {
+                  Navigator.of(context).popUntil((route) => route.isFirst);
+                  container.commands.execute('showLinkPage', {
+                    'url': _batterySaverDocsUrl,
+                  });
+                },
+              ),
+            ),
+          ],
+        ),
+      ];
+    }
+
     if (widget.category == 'Device' && subpage == 'Remote Administration') {
       return [
         ...sectioned([
@@ -4246,12 +4468,20 @@ class _CategoryContentState extends State<_CategoryContent> {
       ];
     }
 
-    if (widget.category == 'Voice Satellite' && container.voice.nativeRuntime) {
+    if (widget.category == 'Voice Satellite') {
       final pageDefs = [
         for (final def in _defsFor(widget.category))
           if (def.subpage == subpage) def,
       ];
       switch (subpage) {
+        case 'Companion screens':
+          return [CompanionScreensPage(container: container)];
+        case 'Conversation' when container.settings.companionScreen:
+          // How long it stays is the kiosk's whose session it is.
+          return sectioned([
+            for (final def in pageDefs)
+              if (!companionHiddenSettings.contains(def.key)) def,
+          ]);
         case 'Assistant':
           return [
             SectionHeading(voiceText(context, 'Pipelines')),
@@ -4342,25 +4572,6 @@ class _CategoryContentState extends State<_CategoryContent> {
         default:
           return sectioned(pageDefs);
       }
-    }
-
-    if (widget.category == 'Voice Satellite' && subpage == 'Chimes') {
-      return [...sectioned(_chimeRows)];
-    }
-
-    // Voice Satellite's two pages are almost entirely live rows from the
-    // integration, so they render through the same section that draws them
-    // on the page above rather than from the definitions.
-    if (widget.category == 'Voice Satellite') {
-      return [
-        VsControlsSection(
-          container: container,
-          subpage: subpage,
-          detectionCard: subpage == 'Wake Word'
-              ? _vsDetectionCard(container)
-              : null,
-        ),
-      ];
     }
 
     switch (subpage) {
@@ -4473,19 +4684,8 @@ class _CategoryContentState extends State<_CategoryContent> {
   /// Where the return-home timeout lands, so nobody has to guess which
   /// view "the dashboard" means. Wording shared with the remote admin
   /// (which carries its own copy in the HTML).
-  String _returnHomeTargetHint(AppContainer container) {
-    // Compass holds several dashboard views, each home to its own place.
-    if (container.settings.get(navStyle) == 'compass') {
-      return l10n(context).haReturnCompass;
-    }
-    final path = container.homeAssistant.homeViewPath();
-    return path == null
-        ? haText(
-            context,
-            'The configured dashboard has no view path to return to.',
-          )
-        : l10n(context).haReturnPath(path);
-  }
+  String _returnHomeTargetHint(AppContainer container) =>
+      l10n(context).haReturnCompass;
 
   /// For the native Voice Satellite page (an extension of this state).
   void _rebuild() {
@@ -4513,220 +4713,19 @@ class _CategoryContentState extends State<_CategoryContent> {
         ),
       ];
     }
-    if (container.voice.nativeRuntime) return _nativeVsContent(container);
-    return [
-      FutureBuilder<bool>(
-        future: _vsDetected,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState != ConnectionState.done) {
-            return SettingsCard(
-              children: [
-                ListTile(
-                  title: Text(
-                    voiceText(context, 'Checking for Voice Satellite…'),
-                  ),
-                  trailing: SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2.4),
-                  ),
-                ),
-              ],
-            );
-          }
-          if (snapshot.data != true) {
-            return SettingsCard(
-              children: [
-                ListTile(
-                  title: Text(
-                    voiceText(
-                      context,
-                      'Voice Satellite is not installed in Home Assistant',
-                    ),
-                  ),
-                  subtitle: Padding(
-                    padding: EdgeInsets.only(top: 4),
-                    child: Text(
-                      voiceText(
-                        context,
-                        'Voice Satellite turns this kiosk into a full '
-                        'hands-free voice assistant for Home Assistant: '
-                        'wake word detection, conversations, timers and '
-                        'announcements, right on the dashboard.\n\n'
-                        'It is available in the default HACS repository. '
-                        'Install it on your Home Assistant instance, then '
-                        'come back here.',
-                      ),
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 18, 16, 18),
-                  child: Align(
-                    alignment: Alignment.center,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(24),
-                      onTap: () {
-                        final url =
-                            '${container.homeAssistant.baseUrl}'
-                            '/hacs/repository/1159616380';
-                        // Back to the kiosk, which then shows the HACS
-                        // page — installing happens in Home Assistant.
-                        Navigator.of(
-                          context,
-                        ).popUntil((route) => route.isFirst);
-                        container.commands.execute('loadUrl', {'url': url});
-                      },
-                      child: Semantics(
-                        label: voiceText(context, 'Open HACS repository'),
-                        child: SvgPicture.asset(
-                          'assets/branding/hacs.svg',
-                          height: 44,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 18, 16, 18),
-                  child: Align(
-                    alignment: Alignment.center,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: () {
-                        Navigator.of(
-                          context,
-                        ).popUntil((route) => route.isFirst);
-                        container.browser.showLinkOverlay(
-                          'https://github.com/jxlarrea/voice-satellite-card-integration',
-                        );
-                      },
-                      child: Text.rich(
-                        TextSpan(
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.onSurfaceVariant,
-                              ),
-                          children: [
-                            TextSpan(
-                              text: voiceText(context, 'Learn more about '),
-                            ),
-                            WidgetSpan(
-                              alignment: PlaceholderAlignment.middle,
-                              child: Padding(
-                                padding: const EdgeInsets.only(right: 4),
-                                child: SvgPicture.string(
-                                  _githubMark,
-                                  height: 15,
-                                  colorFilter: ColorFilter.mode(
-                                    Theme.of(context).colorScheme.primary,
-                                    BlendMode.srcIn,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            TextSpan(
-                              text: voiceText(
-                                context,
-                                'Voice Satellite on Github',
-                              ),
-                              style: TextStyle(
-                                color: Theme.of(context).colorScheme.primary,
-                                decoration: TextDecoration.underline,
-                                decorationColor: Theme.of(
-                                  context,
-                                ).colorScheme.primary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            );
-          }
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // Still on the integration's engine: the way to native.
-              VoiceMigrationNotice(container: container),
-              VsControlsSection(
-                container: container,
-                // An important switch lives with the important rows: pulled
-                // out of the detection card into General, below Auto start.
-                backgroundTile: container.settings.visible(wakeWordBackground)
-                    ? Column(
-                        children: [
-                          for (final def in [
-                            wakeWordBackground,
-                            wakeWordReturnToBackground,
-                          ])
-                            if (container.settings.visible(def))
-                              SettingTile(
-                                container: container,
-                                def: def,
-                                onChanged: () => setState(() {}),
-                              ),
-                        ],
-                      )
-                    : null,
-              ),
-              // The tester: a live look at what the engine hears and scores,
-              // for diagnosing "the wake word isn't triggering".
-              if (container.settings.get(wakeWordEnabled)) ...[
-                SectionHeading(voiceText(context, 'Wake Word Tester')),
-                SearchLandingTarget(
-                  id: 'x:wake_word_tester',
-                  child: SettingsCard(
-                    children: [
-                      WakeWordTesterTile(container: container),
-                      // Diagnostics answers the same question after the
-                      // fact, so its page opens from the tester's group.
-                      if (container.settings.visible(wakeWordDiagnostics))
-                        _SubpageEntryTile(
-                          container: container,
-                          category: 'Voice Satellite',
-                          subpage: 'Wake word diagnostics',
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-              // Last, and on their own card: these are the OS's to give,
-              // not ours to set, and every one of them is a thing that
-              // stops working rather than a preference. Only while we are
-              // the one listening — with detection off, the browser asks
-              // for the microphone through its own flow.
-              if (container.settings.get(wakeWordEnabled)) ...[
-                SectionHeading(
-                  voiceText(context, 'Required system permissions'),
-                ),
-                SearchLandingTarget(
-                  id: 'x:vs_permissions',
-                  child: SettingsCard(
-                    children: [SystemPermissionsTile(container: container)],
-                  ),
-                ),
-              ],
-            ],
-          );
-        },
-      ),
-    ];
+    return _nativeVsContent(container);
   }
 }
 
 extension on _CategoryContentState {
-  /// Native Voice Satellite's page: the switch and status, the pages, the
-  /// tester and the permissions, and the way back to the integration while
-  /// it is still installed.
+  /// Voice Satellite's page: the switch and status, the pages, the tester
+  /// and the permissions.
   List<Widget> _nativeVsContent(AppContainer container) {
     final settings = container.settings;
     final enabled = settings.get(voiceEnabled);
+    // A companion screen runs no satellite of its own: only the switch,
+    // the status and the pages about how the sessions look are left.
+    final companion = settings.companionScreen;
     void changed() => _rebuild();
     SettingTile tile(SettingDef<Object> def) =>
         SettingTile(container: container, def: def, onChanged: changed);
@@ -4737,7 +4736,7 @@ extension on _CategoryContentState {
           container: container,
           rows: [
             tile(voiceEnabled),
-            if (enabled) ...[
+            if (enabled && !companion) ...[
               tile(voiceMute),
               for (final def in [
                 wakeWordBackground,
@@ -4748,15 +4747,22 @@ extension on _CategoryContentState {
           ],
         ),
       ),
-      if (enabled) ...[
+      if (enabled && companion)
+        for (final page in const [
+          'Appearance',
+          'Conversation',
+          'Companion screens',
+        ])
+          _subpageEntryCard(container, 'Voice Satellite', page),
+      if (enabled && !companion) ...[
         for (final page in const [
           'Wake Word',
           'Assistant',
           'Realtime',
-          'Ground Control Voice Match',
           'Appearance',
           'Conversation',
           'Chimes',
+          'Companion screens',
         ])
           _subpageEntryCard(container, 'Voice Satellite', page),
         SectionHeading(voiceText(context, 'Wake Word Tester')),
@@ -4782,15 +4788,6 @@ extension on _CategoryContentState {
           ),
         ),
       ],
-      FutureBuilder<bool>(
-        future: _vsDetected,
-        builder: (context, snapshot) => snapshot.data == true
-            ? SearchLandingTarget(
-                id: 'x:vs_rollback',
-                child: VoiceRollbackCard(container: container),
-              )
-            : const SizedBox.shrink(),
-      ),
     ];
   }
 }
@@ -5111,8 +5108,75 @@ class _HomeRoleTileState extends State<_HomeRoleTile>
   }
 }
 
+/// The App Launcher's Display per app group (issue #1942): a row per
+/// launcher app, in the launcher's order, with the display it opens on.
+/// Default follows Open apps in this display.
+class _LauncherAppDisplays extends StatelessWidget {
+  const _LauncherAppDisplays({
+    required this.container,
+    required this.onChanged,
+  });
+
+  final AppContainer container;
+  final VoidCallback onChanged;
+
+  /// The dropdown's value for an app that follows the setting. A display
+  /// is its key after `d:`, so no display's name can read as this.
+  static const _follow = 'follow';
+
+  @override
+  Widget build(BuildContext context) {
+    final launcher = container.launcher;
+    final picks = launcher.appDisplays;
+    final displays = launcher.displays;
+    final own =
+        displays.where((d) => d.key.isEmpty).map((d) => d.name).firstOrNull ??
+        'Built-in Screen';
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        HintRow(
+          launcherText(context, 'Default follows the display picked above.'),
+        ),
+        for (final app in launcher.apps)
+          _row(context, app, picks[app.package], own),
+      ],
+    );
+  }
+
+  Widget _row(BuildContext context, LauncherApp app, String? pick, String own) {
+    final displays = container.launcher.displays;
+    final missing =
+        pick != null && pick.isNotEmpty && !displays.any((d) => d.key == pick);
+    return DropdownRow<String>(
+      title: app.label,
+      description: missing
+          ? launcherText(context, launcherDisplayMissingNotice)
+          : app.package,
+      value: pick == null ? _follow : 'd:$pick',
+      options: [
+        (_follow, launcherText(context, 'Default')),
+        ('d:', own),
+        for (final display in displays)
+          if (display.key.isNotEmpty) ('d:${display.key}', display.key),
+        if (missing) ('d:$pick', pick),
+      ],
+      onChanged: (value) async {
+        if (value == null) return;
+        await container.launcher.setAppDisplay(
+          app.package,
+          value == _follow ? null : value.substring(2),
+        );
+        onChanged();
+      },
+    );
+  }
+}
+
 /// The App Launcher's Required system permissions group (issue #317):
-/// what Return automatically leans on, in the Kiosk group's shape.
+/// what Return automatically leans on, in the Kiosk group's shape. The
+/// return button (issue #2076) on its own needs the overlay grant alone.
 class _LauncherPermissionsTile extends StatefulWidget {
   const _LauncherPermissionsTile({required this.container});
 
@@ -5187,6 +5251,7 @@ class _LauncherPermissionsTileState extends State<_LauncherPermissionsTile>
 
   @override
   Widget build(BuildContext context) {
+    final autoReturn = widget.container.settings.get(launcherAutoReturn);
     return Column(
       children: separatedRows([
         _row(
@@ -5195,35 +5260,42 @@ class _LauncherPermissionsTileState extends State<_LauncherPermissionsTile>
           title: launcherText(context, 'Display over other apps'),
           held: launcherText(
             context,
-            'Kiosk Satellite can bring itself back in the foreground and '
-            'notice touches in the other app.',
+            autoReturn
+                ? 'Kiosk Satellite can bring itself back in the foreground and '
+                      'notice touches in the other app.'
+                : 'The return button can show over the other app and bring '
+                      'the kiosk back.',
           ),
           missing: launcherText(
             context,
-            'Without this the kiosk cannot come back on its own, and '
-            'touches in the other app go unseen.',
+            autoReturn
+                ? 'Without this the kiosk cannot come back on its own, and '
+                      'touches in the other app go unseen.'
+                : 'Without this the return button cannot show over the other app.',
           ),
           onGrant: () => requestOsPermission(Permission.systemAlertWindow),
         ),
-        _row(
-          granted: _perms?.batteryUnrestricted,
-          missingIcon: Icons.battery_alert_outlined,
-          title: launcherText(context, 'Unrestricted battery'),
-          held: launcherText(
-            context,
-            'Allows the process to run in the background without being '
-            'paused or killed.',
+        if (autoReturn)
+          _row(
+            granted: _perms?.batteryUnrestricted,
+            missingIcon: Icons.battery_alert_outlined,
+            title: launcherText(context, 'Unrestricted battery'),
+            held: launcherText(
+              context,
+              'Allows the process to run in the background without being '
+              'paused or killed.',
+            ),
+            missing: launcherText(
+              context,
+              'Android may pause the app behind the other one, and a paused '
+              'clock never brings the kiosk back.',
+            ),
+            onGrant: BackgroundListening.requestBatteryUnrestricted,
           ),
-          missing: launcherText(
-            context,
-            'Android may pause the app behind the other one, and a paused '
-            'clock never brings the kiosk back.',
-          ),
-          onGrant: BackgroundListening.requestBatteryUnrestricted,
-        ),
         // Wait during media and calls reads other apps' media sessions
         // (issue #1055), which Android shows to no one without this.
-        if (widget.container.settings.get(launcherAutoReturnMedia))
+        if (autoReturn &&
+            widget.container.settings.get(launcherAutoReturnMedia))
           _row(
             granted: _perms?.notificationAccess,
             missingIcon: Icons.notifications_off_outlined,
@@ -5925,8 +5997,11 @@ class _ScheduleEditorState extends State<_ScheduleEditor> {
                           Expanded(
                             child: Slider(
                               value: level.clamp(0.0, 1.0),
-                              onChanged: (v) =>
-                                  setDialogState(() => entry['brightness'] = v),
+                              divisions: 100,
+                              onChanged: (v) => setDialogState(
+                                () => entry['brightness'] =
+                                    (v * 100).round() / 100,
+                              ),
                             ),
                           ),
                           SizedBox(
@@ -5991,9 +6066,9 @@ class _ScheduleEditorState extends State<_ScheduleEditor> {
                           ),
                           Expanded(
                             child: Slider(
-                              value: screenOff.clamp(0, 60).toDouble(),
-                              max: 60,
-                              divisions: 60,
+                              value: screenOff.clamp(0, 120).toDouble(),
+                              max: 120,
+                              divisions: 120,
                               onChangeStart: (_) => screenOffBefore = screenOff,
                               onChanged: (v) => setDialogState(
                                 () => entry['screen_off'] = v.round(),
@@ -6661,6 +6736,31 @@ class _WidgetsEditorState extends State<_WidgetsEditor> {
                               setDialogState(() => config['days'] = d ?? 1),
                         ),
                       ),
+                      // What it lists. One of the two stays on: switching
+                      // the last one off switches the other on.
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(l10n(context).calendarWidgetShowEvents),
+                        value:
+                            config['events'] != false ||
+                            config['todos'] != true,
+                        onChanged: (v) => setDialogState(() {
+                          config['events'] = v;
+                          if (!v) config['todos'] = true;
+                        }),
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(l10n(context).calendarWidgetShowTodos),
+                        subtitle: Text(
+                          l10n(context).calendarWidgetShowTodosHint,
+                        ),
+                        value: config['todos'] == true,
+                        onChanged: (v) => setDialogState(() {
+                          config['todos'] = v;
+                          if (!v) config['events'] = true;
+                        }),
+                      ),
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
                         title: Text(l10n(context).calendarWidgetAllDay),
@@ -6734,45 +6834,49 @@ class _WidgetsEditorState extends State<_WidgetsEditor> {
                           onChanged: (v) => config['label'] = v.trim(),
                         ),
                       ),
-                      LabeledField(
-                        label: screensaverText(context, 'Displayed value'),
-                        child: ChoiceBox(
-                          text: '${config['attribute'] ?? ''}'.isEmpty
-                              ? screensaverText(context, 'State')
-                              : '${config['attribute']}',
-                          onTap: weatherEntity.isEmpty
-                              ? null
-                              : () async {
-                                  final picked = await showEntityValuePicker(
-                                    context,
-                                    widget.container,
-                                    entityId: weatherEntity,
-                                    current: '${config['attribute'] ?? ''}',
-                                  );
-                                  if (picked != null) {
-                                    setDialogState(
-                                      () => config['attribute'] = picked,
+                      // An image entity shows its picture, which has no value
+                      // to pick, to compare with or to put an icon beside.
+                      if (!entityWidgetShowsPicture(weatherEntity)) ...[
+                        LabeledField(
+                          label: screensaverText(context, 'Displayed value'),
+                          child: ChoiceBox(
+                            text: '${config['attribute'] ?? ''}'.isEmpty
+                                ? screensaverText(context, 'State')
+                                : '${config['attribute']}',
+                            onTap: weatherEntity.isEmpty
+                                ? null
+                                : () async {
+                                    final picked = await showEntityValuePicker(
+                                      context,
+                                      widget.container,
+                                      entityId: weatherEntity,
+                                      current: '${config['attribute'] ?? ''}',
                                     );
-                                  }
-                                },
-                        ),
-                      ),
-                      // Compared with the displayed value above, so the
-                      // list follows whatever that shows.
-                      LabeledField(
-                        label: screensaverText(context, 'Visible states'),
-                        child: TextField(
-                          controller: statesCtrl,
-                          decoration: InputDecoration(
-                            helperText: screensaverText(
-                              context,
-                              'Show the widget only when its value is one of these, separated by commas. Leave empty to always show it.',
-                            ),
-                            helperMaxLines: 3,
+                                    if (picked != null) {
+                                      setDialogState(
+                                        () => config['attribute'] = picked,
+                                      );
+                                    }
+                                  },
                           ),
-                          onChanged: (v) => config['show_states'] = v.trim(),
                         ),
-                      ),
+                        // Compared with the displayed value above, so the
+                        // list follows whatever that shows.
+                        LabeledField(
+                          label: screensaverText(context, 'Visible states'),
+                          child: TextField(
+                            controller: statesCtrl,
+                            decoration: InputDecoration(
+                              helperText: screensaverText(
+                                context,
+                                'Show the widget only when its value is one of these, separated by commas. Prefix a value with ! to hide it instead. Leave empty to always show it.',
+                              ),
+                              helperMaxLines: 4,
+                            ),
+                            onChanged: (v) => config['show_states'] = v.trim(),
+                          ),
+                        ),
+                      ],
                       colorRow(),
                       scaleRow(),
                       fontRow(),
@@ -6781,10 +6885,11 @@ class _WidgetsEditorState extends State<_WidgetsEditor> {
                         screensaverText(context, 'Show name'),
                         'show_name',
                       ),
-                      toggle(
-                        screensaverText(context, 'Show icon'),
-                        'show_icon',
-                      ),
+                      if (!entityWidgetShowsPicture(weatherEntity))
+                        toggle(
+                          screensaverText(context, 'Show icon'),
+                          'show_icon',
+                        ),
                     ],
                   ],
                 ),
@@ -7667,7 +7772,7 @@ class _NotificationSoundTileState extends State<_NotificationSoundTile> {
     ];
     if (_isChime) {
       return SettingsRow(
-        title: Text(def.localizedTitle(context)),
+        title: settingTitle(context, def),
         subtitle: Text(def.localizedDescription(context)),
         stack: true,
         trailing: SizedBox(
@@ -8080,6 +8185,46 @@ String? _offlineNotice(BuildContext context, AppContainer container) {
       : sendspinOff
       ? strings.mediaOfflineSendspin(player)
       : strings.mediaOfflineAirplay(player);
+}
+
+/// Read-only copy box for the local Sendspin player's 107-char `SP:` pairing
+/// token, with live status when a server is paired. Mirrored on the remote
+/// (`updateSendspinPairingRow` in `panels.js`).
+class _SendspinPairingTokenRow extends StatelessWidget {
+  const _SendspinPairingTokenRow({required this.container});
+
+  final AppContainer container;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<SendspinPairingInfo>(
+      valueListenable: container.sendspin.pairing,
+      builder: (context, info, _) {
+        final subtitle = info.paired && info.serverName.isNotEmpty
+            ? l10n(context).mediaSendspinPairedServer(info.serverName)
+            : info.paired || info.hasPairingRecord
+            ? mediaText(
+                context,
+                'Paired. Paste into Reconfigure Player in Music Assistant to '
+                'pair another server.',
+              )
+            : mediaText(
+                context,
+                'Paste into Reconfigure Player in Music Assistant to pair '
+                'this player.',
+              );
+        return SettingsRow(
+          stack: true,
+          title: Text(mediaText(context, 'Pairing token')),
+          subtitle: Text(subtitle),
+          trailing: CopyBox(
+            value: info.pairingToken,
+            placeholder: mediaText(context, 'Generated on first start'),
+          ),
+        );
+      },
+    );
+  }
 }
 
 /// Whether this device's AirPlay receiver is the pick: the surfaces follow
@@ -9284,56 +9429,6 @@ class _OptimizationsCardState extends State<_OptimizationsCard> {
   );
 }
 
-/// The dashboard chooser: one Default dashboard row whose field opens the
-/// dashboard picker; the chosen view becomes the start URL. The kiosk
-/// navigates immediately, since picking a view and not seeing it would
-/// read as a failed tap.
-class _DashboardPickerCard extends StatefulWidget {
-  const _DashboardPickerCard({required this.container});
-
-  final AppContainer container;
-
-  @override
-  State<_DashboardPickerCard> createState() => _DashboardPickerCardState();
-}
-
-class _DashboardPickerCardState extends State<_DashboardPickerCard> {
-  AppContainer get c => widget.container;
-  String get _base => c.homeAssistant.baseUrl;
-
-  Future<void> _apply(String path) async {
-    final url = viewPathUrl(_base, path);
-    await c.settings.set(startUrl, url);
-    await c.commands.execute('loadUrl', {'url': url});
-    if (mounted) setState(() {});
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final current =
-        dashboardPathOfUrl(
-          c.settings.get(startUrl),
-          _base,
-          pages: c.homeAssistant.customPages,
-        ) ??
-        '';
-    return SettingsCard(
-      children: [
-        DashboardViewRow(
-          container: c,
-          title: haText(context, 'Default dashboard'),
-          description: haText(
-            context,
-            'The view the kiosk shows when it starts.',
-          ),
-          value: current,
-          onPick: _apply,
-        ),
-      ],
-    );
-  }
-}
-
 /// Dashboard view rotation: the enable toggle, the dwell time, then (once
 /// on) the picked views in order with an Add views row that opens the
 /// dashboard picker. The selection is stored as a JSON array of navigation
@@ -10080,7 +10175,9 @@ class _ServiceStatusTileState extends State<_ServiceStatusTile> {
         ),
         _row(
           deviceText(context, 'CPU wake lock'),
-          st['cpuAwake'] == false
+          st['cpuLockSuppressed'] == true
+              ? deviceText(context, 'Off: released by Battery Saver Mode.')
+              : st['cpuAwake'] == false
               ? deviceText(context, 'Off: the setting below is off.')
               : st['cpuLockHeld'] == true
               ? deviceText(context, 'Held: the screen is off.')
@@ -10090,7 +10187,9 @@ class _ServiceStatusTileState extends State<_ServiceStatusTile> {
         ),
         _row(
           deviceText(context, 'Wi-Fi lock'),
-          st['wifiLockHeld'] == true
+          st['wifiLockSuppressed'] == true
+              ? deviceText(context, 'Off: released by Battery Saver Mode.')
+              : st['wifiLockHeld'] == true
               ? deviceText(
                   context,
                   'Held: the radio stays out of power saving.',
@@ -10111,6 +10210,64 @@ class _ServiceStatusTileState extends State<_ServiceStatusTile> {
                 ),
         ),
       ]),
+    );
+  }
+}
+
+/// Live status card for Battery Saver Mode when enabled.
+class _BatterySaverStatusCard extends StatefulWidget {
+  const _BatterySaverStatusCard({required this.container});
+
+  final AppContainer container;
+
+  @override
+  State<_BatterySaverStatusCard> createState() =>
+      _BatterySaverStatusCardState();
+}
+
+class _BatterySaverStatusCardState extends State<_BatterySaverStatusCard> {
+  StreamSubscription<Object?>? _sub;
+
+  @override
+  void initState() {
+    super.initState();
+    _sub = widget.container.bus.on<BatterySaverChanged>().listen((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final st = widget.container.batterySaver.state;
+    final paused = st.pausedWhilePlugged;
+    final levelSuffix = st.batteryLevel != null ? ' (${st.batteryLevel}%)' : '';
+    return SettingsCard(
+      children: [
+        ListTile(
+          leading: Icon(
+            paused ? Icons.power_outlined : Icons.battery_saver_outlined,
+          ),
+          title: Text(
+            '${deviceText(context, 'Battery Saver status')}$levelSuffix',
+          ),
+          subtitle: Text(
+            deviceText(
+              context,
+              paused
+                  ? 'Paused while plugged in at or above the minimum battery '
+                        'level.'
+                  : 'Active. Selected locks and background features follow '
+                        'Battery Saver Mode.',
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -11251,7 +11408,9 @@ class _PersonSensorLogAccessTileState extends State<_PersonSensorLogAccessTile>
 /// What the device's person sensor reports, under Dismiss on person,
 /// refreshed every few seconds while the page is open: someone in view or not with the age
 /// of the last heartbeat, or why nothing is being read (off, the grant, a
-/// tail waiting for its first beat).
+/// tail waiting for its first beat). While the tail is attached, an AI
+/// logging row under it says whether the Portal's AI metrics frames lead
+/// (issue #2015), with a button to Meta's AI service while they do not.
 class _PersonSensorStatusRow extends StatefulWidget {
   const _PersonSensorStatusRow({required this.container});
 
@@ -11263,6 +11422,7 @@ class _PersonSensorStatusRow extends StatefulWidget {
 
 class _PersonSensorStatusRowState extends State<_PersonSensorStatusRow> {
   Timer? _timer;
+  StreamSubscription<PersonSensorChanged>? _changes;
 
   @override
   void initState() {
@@ -11270,11 +11430,17 @@ class _PersonSensorStatusRowState extends State<_PersonSensorStatusRow> {
     _timer = Timer.periodic(const Duration(seconds: 5), (_) {
       if (mounted) setState(() {});
     });
+    // The AI metrics frames change the reading within a second, faster
+    // than the timer.
+    _changes = widget.container.bus.on<PersonSensorChanged>().listen((_) {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _changes?.cancel();
     super.dispose();
   }
 
@@ -11289,6 +11455,13 @@ class _PersonSensorStatusRowState extends State<_PersonSensorStatusRow> {
       text = screensaverText(context, sensor.error!);
     } else if (!sensor.running) {
       text = screensaverText(context, 'Starting...');
+    } else if (sensor.frames) {
+      text = l10n(
+        context,
+      ).screensaverDetectionPeopleInView('${sensor.people ?? 0}');
+      value = sensor.present
+          ? screensaverText(context, 'Detected')
+          : l10n(context).screensaverDetectionClear;
     } else if (sensor.lastBeat == null) {
       text = screensaverText(
         context,
@@ -11311,11 +11484,45 @@ class _PersonSensorStatusRowState extends State<_PersonSensorStatusRow> {
           ? screensaverText(context, 'Detected')
           : l10n(context).screensaverDetectionClear;
     }
-    return SettingsRow(
+    final occupancy = SettingsRow(
       leading: const Icon(Icons.sensor_occupied_outlined),
       title: Text(screensaverText(context, 'Occupancy')),
       subtitle: Text(text),
       trailing: value == null ? null : Text(value),
+    );
+    if (!sensor.running) return occupancy;
+    final frames = sensor.frames;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        occupancy,
+        SettingsRow(
+          leading: Icon(
+            frames ? Icons.check_circle_outline : Icons.speed_outlined,
+          ),
+          title: Text(screensaverText(context, 'AI logging')),
+          subtitle: Text(
+            frames
+                ? screensaverText(
+                    context,
+                    'On. Presence updates within seconds and includes a people count.',
+                  )
+                : screensaverText(
+                    context,
+                    "Turn on Enable AI logging in Meta's AI service for presence updates within seconds and a people count. It stays on after a restart.",
+                  ),
+          ),
+          trailing: frames
+              ? null
+              : TextButton(
+                  onPressed: () => widget.container.commands.execute(
+                    'openPortalAiService',
+                    const {},
+                  ),
+                  child: Text(screensaverText(context, 'Open')),
+                ),
+        ),
+      ],
     );
   }
 }
@@ -11651,7 +11858,7 @@ class _SliderTileState extends State<_SliderTile> {
     return Column(
       children: [
         ListTile(
-          title: Text(def.localizedTitle(context)),
+          title: settingTitle(context, def),
           subtitle: Text(def.localizedDescription(context)),
           trailing: Text(
             _label(value),
@@ -11725,7 +11932,7 @@ class _SliderTileState extends State<_SliderTile> {
 }
 
 /// A single setting rendered by its declared type.
-class SettingTile extends StatelessWidget {
+class SettingTile extends StatelessWidget implements ContinuesRow {
   const SettingTile({
     super.key,
     required this.container,
@@ -11850,6 +12057,9 @@ class SettingTile extends StatelessWidget {
   }
 
   @override
+  bool get continuesRow => def.key == nativeDashboardsBackgroundGradient.key;
+
+  @override
   Widget build(BuildContext context) =>
       // Every definition-rendered row is a search landing: the settings
       // search scrolls to and blinks the row whose key it resolved.
@@ -11859,18 +12069,39 @@ class SettingTile extends StatelessWidget {
     // A row that stands for another setting: a plain row to it, mirrored
     // on the remote (rows.js).
     if (def.linksTo case final target?) {
+      // Vision Match > Used in other settings: the setting's value too.
+      final to = c.settings.defByKey(target);
+      final value = to?.groundControl == null
+          ? null
+          : groundControlValueText(context, c.settings, to!);
       return ListTile(
         title: Text(def.localizedTitle(context)),
         subtitle: Text(def.localizedDescription(context)),
-        trailing: const Icon(Icons.chevron_right),
+        trailing: value == null
+            ? const Icon(Icons.chevron_right)
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 220),
+                    child: Text(
+                      value,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  const Icon(Icons.chevron_right),
+                ],
+              ),
         onTap: () => openSettingRow(context, c, target),
       );
     }
-    // Settings > Navigation: the style cards and the Compass layout map,
-    // mirrored on the remote (compass.js).
-    if (def.key == navStyle.key) {
-      return CompassStyleRow(container: c, onChanged: onChanged);
-    }
+    // Settings > Navigation: the Compass layout map, mirrored on the remote
+    // (compass.js).
     if (def.key == navCompassLayout.key) {
       return CompassLayoutEditor(container: c, onChanged: onChanged);
     }
@@ -11878,7 +12109,7 @@ class SettingTile extends StatelessWidget {
     // shared picker, never typed as JSON.
     if (def.key == uiDrawerItems.key) {
       return ListTile(
-        title: Text(def.localizedTitle(context)),
+        title: settingTitle(context, def),
         subtitle: Text(def.localizedDescription(context)),
         trailing: const Icon(Icons.edit_outlined),
         onTap: () => _pickDrawerItems(context),
@@ -11893,7 +12124,7 @@ class SettingTile extends StatelessWidget {
             : c.settings.defByKey(def.offWhen!);
         final off = offBy != null && def.offBy(c.settings.get(offBy));
         return SwitchListTile(
-          title: Text(def.localizedTitle(context)),
+          title: settingTitle(context, def),
           subtitle: off
               ? Text(
                   '${def.localizedDescription(context)}\n'
@@ -11916,7 +12147,7 @@ class SettingTile extends StatelessWidget {
         final options = _optionsFor(def);
         if (options.isEmpty && def.key == cameraRtspResolution.key) {
           return ListTile(
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(
               cameraText(
                 context,
@@ -11940,7 +12171,13 @@ class SettingTile extends StatelessWidget {
         );
         return DropdownRow<String>(
           title: def.localizedTitle(context),
-          description: def.localizedDescription(context),
+          // An unplugged display says so in place of the description
+          // (issue #1942). Mirrored on the remote (rows.js).
+          description:
+              def.key == launcherDisplay.key &&
+                  c.settings.launcherDisplayMissing
+              ? launcherText(context, launcherDisplayMissingNotice)
+              : def.localizedDescription(context),
           value: options.contains(current) ? current : options.first,
           options: [for (final option in options) (option, label(option))],
           onChanged: (v) async {
@@ -11978,7 +12215,7 @@ class SettingTile extends StatelessWidget {
               ? Color.fromARGB(255, parts[0]!, parts[1]!, parts[2]!)
               : const Color(0xFFFAFAFA);
           return ListTile(
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(def.localizedDescription(context)),
             trailing: GestureDetector(
               onTap: () async {
@@ -12008,17 +12245,54 @@ class SettingTile extends StatelessWidget {
             ),
           );
         }
+        // The native dashboards' gradient, drawn as the grid and the
+        // controls the dashboard editor has.
+        if (def.key == nativeDashboardsBackgroundGradient.key) {
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(Ks.inset, 0, Ks.inset, 14),
+            child: GradientField(
+              value: value as String,
+              dark: gradientsDark(
+                context,
+                c.settings.get(nativeDashboardsTheme),
+              ),
+              onChanged: (v, {merge = false}) async {
+                await c.settings.setFromJson(def.key, v);
+                onChanged();
+              },
+            ),
+          );
+        }
         // The clock's background photo (issue #132): one image via the
         // system photo picker, copied into app documents the same way the
         // gallery set is, or an image URL typed in (issue #464), the same
         // text editor the remote admin's row is. Clear returns to the
-        // solid color and removes the copy when the value is one.
-        if (def.key == screensaverClockBackground.key) {
+        // solid color and removes the copy when the value is one. The
+        // native dashboards' background image is picked the same way.
+        if (def.key == screensaverClockBackground.key ||
+            def.key == nativeDashboardsBackgroundImage.key) {
           final path = value as String;
           final isUrl = isClockBackgroundUrl(path);
+          // The dashboards' image is only ever picked from the gallery: it
+          // has its own Image URL setting, and a typed path asks too much.
+          final picksOnly = def.key == nativeDashboardsBackgroundImage.key;
+          Future<void> browse() async {
+            final picked = await ImagePicker().pickImage(
+              source: ImageSource.gallery,
+            );
+            if (picked == null) return;
+            final dir = await _photoCopies();
+            if (await dir.exists()) await dir.delete(recursive: true);
+            await dir.create(recursive: true);
+            final dest = '${dir.path}/${picked.name.replaceAll('/', '_')}';
+            await File(picked.path).copy(dest);
+            await c.settings.setFromJson(def.key, dest);
+            onChanged();
+          }
+
           return SettingsRow(
             stack: true,
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(
               path.isEmpty
                   ? screensaverText(context, 'No photo selected')
@@ -12028,7 +12302,7 @@ class SettingTile extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
-            onTap: () => _editText(context),
+            onTap: picksOnly ? browse : () => _editText(context),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -12036,30 +12310,18 @@ class SettingTile extends StatelessWidget {
                   TextButton(
                     onPressed: () async {
                       await c.settings.setFromJson(def.key, '');
-                      await _deleteClockBackgroundCopy(path);
+                      await _deletePhotoCopy(path);
                       onChanged();
                     },
                     child: Text(screensaverText(context, 'Clear')),
                   ),
+                if (!picksOnly)
+                  TextButton(
+                    onPressed: () => _editText(context),
+                    child: Text('URL'),
+                  ),
                 TextButton(
-                  onPressed: () => _editText(context),
-                  child: Text('URL'),
-                ),
-                TextButton(
-                  onPressed: () async {
-                    final picked = await ImagePicker().pickImage(
-                      source: ImageSource.gallery,
-                    );
-                    if (picked == null) return;
-                    final dir = await _clockBackgroundCopies();
-                    if (await dir.exists()) await dir.delete(recursive: true);
-                    await dir.create(recursive: true);
-                    final dest =
-                        '${dir.path}/${picked.name.replaceAll('/', '_')}';
-                    await File(picked.path).copy(dest);
-                    await c.settings.setFromJson(def.key, dest);
-                    onChanged();
-                  },
+                  onPressed: browse,
                   child: Text(screensaverText(context, 'Browse')),
                 ),
               ],
@@ -12099,7 +12361,7 @@ class SettingTile extends StatelessWidget {
             count = (jsonDecode(value as String) as List).length;
           } catch (_) {}
           return ListTile(
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(
               count == 0
                   ? screensaverText(context, 'No photos selected')
@@ -12117,7 +12379,7 @@ class SettingTile extends StatelessWidget {
         // the moment the user understands why.
         if (def.key == screensaverLocalFolder.key) {
           return ListTile(
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(
               display,
               maxLines: 1,
@@ -12175,6 +12437,21 @@ class SettingTile extends StatelessWidget {
         // The Home Assistant Dashboard screensaver's view and Now Playing's
         // chosen view are picked from the instance's dashboards in the
         // dashboard picker, never typed.
+        // The Native Dashboard screensaver's view, from the native
+        // dashboards alone.
+        if (def.key == screensaverNativeDashboard.key) {
+          return DashboardViewRow(
+            container: c,
+            title: def.localizedTitle(context),
+            description: def.localizedDescription(context),
+            value: c.settings.get(def as SettingDef<String>),
+            nativeOnly: true,
+            onPick: (path) async {
+              await c.settings.setFromJson(def.key, path);
+              onChanged();
+            },
+          );
+        }
         if (def.key == screensaverDashboardView.key ||
             def.key == sendspinFullscreenReturnView.key) {
           return DashboardViewRow(
@@ -12191,7 +12468,7 @@ class SettingTile extends StatelessWidget {
         // The screensaver's media is picked from Home Assistant, not typed.
         if (def.key == screensaverMediaId.key) {
           return ListTile(
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(
               display,
               maxLines: 1,
@@ -12226,7 +12503,7 @@ class SettingTile extends StatelessWidget {
         if (def.key == launcherApps.key) {
           final chosen = decodeLauncherApps(value as String);
           return ListTile(
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(
               chosen.isEmpty
                   ? launcherText(
@@ -12239,61 +12516,13 @@ class SettingTile extends StatelessWidget {
             onTap: () => _pickLauncherApps(context),
           );
         }
-        // The launcher's apps a locked kiosk offers (issue #1067): a switch
-        // per launcher app, in the launcher's order. Mirrored on the remote
-        // (rows.js).
-        if (def.key == kioskAllowedApps.key) {
-          final apps = c.settings.get(launcherEnabled)
-              ? decodeLauncherApps(c.settings.get(launcherApps))
-              : const <LauncherApp>[];
-          if (apps.isEmpty) {
-            return ListTile(
-              title: Text(def.localizedTitle(context)),
-              subtitle: Text(
-                kioskText(
-                  context,
-                  'Add apps in Settings > App Launcher first.',
-                ),
-              ),
-              enabled: false,
-            );
-          }
-          final allowed = decodeKioskAllowedApps(value as String);
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final app in apps)
-                SwitchListTile(
-                  title: Text(app.label),
-                  subtitle: Text(
-                    app.package,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  value: allowed.contains(app.package),
-                  onChanged: (on) async {
-                    final next = {...allowed};
-                    on ? next.add(app.package) : next.remove(app.package);
-                    await c.settings.setFromJson(
-                      def.key,
-                      jsonEncode([
-                        for (final a in apps)
-                          if (next.contains(a.package)) a.package,
-                      ]),
-                    );
-                    onChanged();
-                  },
-                ),
-            ],
-          );
-        }
         // The Immich albums and the people and tag filters: names ticked
         // off the server's lists, never typed as JSON (issue #345).
         final immichNamed = _immichNamedRows[def.key];
         if (immichNamed != null) {
           final chosen = decodeImmichNamed(value as String);
           return ListTile(
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(
               chosen.isEmpty
                   ? screensaverText(context, immichNamed.empty)
@@ -12301,6 +12530,16 @@ class SettingTile extends StatelessWidget {
             ),
             trailing: const Icon(Icons.edit_outlined),
             onTap: () => _pickImmichNamed(context, immichNamed),
+          );
+        }
+        // Show lists and folders: what the Music Library shows, ticked off
+        // in a dialog of what each source lists rather than typed as JSON.
+        if (def.key == libraryHidden.key) {
+          return _LibraryHiddenRow(
+            container: c,
+            def: def,
+            value: value as String,
+            onChanged: onChanged,
           );
         }
         // Show system toast notifications: the toasts shown, ticked off in a
@@ -12336,7 +12575,7 @@ class SettingTile extends StatelessWidget {
                 if (view.id == id) view,
           ];
           return ListTile(
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(
               views.isEmpty
                   ? screensaverText(
@@ -12373,7 +12612,7 @@ class SettingTile extends StatelessWidget {
             def.key == androidUpdateWindowEnd.key) {
           final current = value as String;
           return ListTile(
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(def.localizedDescription(context)),
             trailing: TimeBox(
               value: current,
@@ -12388,7 +12627,7 @@ class SettingTile extends StatelessWidget {
             def.key == screensaverImmichTakenTo.key) {
           final current = value as String;
           return ListTile(
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(def.localizedDescription(context)),
             trailing: DateBox(
               value: current,
@@ -12405,7 +12644,7 @@ class SettingTile extends StatelessWidget {
         if (def.key == btproxyKey.key || def.key == intercomKey.key) {
           return SettingsRow(
             stack: true,
-            title: Text(def.localizedTitle(context)),
+            title: settingTitle(context, def),
             subtitle: Text(def.localizedDescription(context)),
             trailing: CopyBox(
               value: value as String,
@@ -12414,7 +12653,7 @@ class SettingTile extends StatelessWidget {
           );
         }
         return ListTile(
-          title: Text(def.localizedTitle(context)),
+          title: settingTitle(context, def),
           // A multiline blob (pasted JavaScript) is edited, not read off the
           // row — the description carries the row instead.
           subtitle: Text(
@@ -12492,6 +12731,8 @@ class SettingTile extends StatelessWidget {
     final all = [
       for (final action in drawerPluginActions(c))
         drawerPluginItem('${action['pluginId']}', '${action['command']}'),
+      for (final view in c.pluginViews.all)
+        if (view.quickControls) drawerPluginViewItem(view.id),
       ...drawerItemOrder,
     ];
     final ids = await showItemMultiPicker(
@@ -12688,18 +12929,23 @@ class SettingTile extends StatelessWidget {
     onChanged();
   }
 
-  /// Where Browse keeps its copy of the picked clock background.
-  Future<Directory> _clockBackgroundCopies() async {
+  /// Where Browse keeps its copy of the picked photo: the clock's
+  /// background or the native dashboards', each in a folder of its own.
+  Future<Directory> _photoCopies() async {
     final docs = await getApplicationDocumentsDirectory();
-    return Directory('${docs.path}/clock_bg');
+    return Directory(
+      def.key == nativeDashboardsBackgroundImage.key
+          ? '${docs.path}/dashboard_bg'
+          : '${docs.path}/clock_bg',
+    );
   }
 
-  /// Remove Browse's copy behind a cleared clock background, and only
-  /// that: a raw device path or a URL written from the remote admin or
-  /// Home Assistant is not the app's to delete.
-  Future<void> _deleteClockBackgroundCopy(String path) async {
+  /// Remove Browse's copy behind a cleared photo, and only that: a raw
+  /// device path or a URL written from the remote admin or Home Assistant
+  /// is not the app's to delete.
+  Future<void> _deletePhotoCopy(String path) async {
     try {
-      final copies = await _clockBackgroundCopies();
+      final copies = await _photoCopies();
       if (path.startsWith('${copies.path}/')) {
         await copies.delete(recursive: true);
       }
@@ -12723,7 +12969,7 @@ class SettingTile extends StatelessWidget {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
-          title: Text(def.localizedTitle(context)),
+          title: settingTitle(context, def),
           content: SizedBox(
             width: def.multiline ? 560 : 420,
             child: TextField(
@@ -12801,673 +13047,6 @@ class SettingTile extends StatelessWidget {
       await c.settings.setFromJson(def.key, value);
       onChanged();
     }
-  }
-}
-
-/// The Voice Satellite control surface: the settings that live in Home
-/// Assistant (the satellite binding and its sibling select entities) and
-/// in the page itself (auto start and appearance), editable from the kiosk
-/// and synced back. One snapshot read (the vsControls command) serves all
-/// three cards; entity writes re-read after a beat so dependent option
-/// lists (wake word models per engine, pipeline 2 availability) follow.
-class VsControlsSection extends StatefulWidget {
-  const VsControlsSection({
-    super.key,
-    required this.container,
-    this.subpage,
-    this.detectionCard,
-    this.backgroundTile,
-  });
-
-  final AppContainer container;
-
-  /// Which of this section's groups to render. Null is the Voice Satellite
-  /// page itself: the General card, then a row opening each of the two
-  /// second-level pages. 'Wake Word' and 'Appearance' render those pages.
-  /// One widget for all three so they share the entity snapshot's shape and
-  /// its refresh rules.
-  final String? subpage;
-
-  /// The app's own wake word detection card, shown under the live wake word
-  /// rows on the Wake Word page. Only that page passes one.
-  final Widget? detectionCard;
-
-  /// Background listening settings shown below Auto start in General.
-  /// Null while their dependency hides them.
-  final Widget? backgroundTile;
-
-  @override
-  State<VsControlsSection> createState() => _VsControlsSectionState();
-}
-
-class _VsControlsSectionState extends State<VsControlsSection> {
-  Map<String, dynamic>? _data;
-
-  /// External changes (the HA UI, the Voice Satellite panel, a voice
-  /// command) move these entities without touching this page, so the rows
-  /// follow: instantly on a wake state change, and on a slow poll for the
-  /// selects no wake event announces. Unchanged reads are dropped before
-  /// setState so the poll never disturbs the page.
-  Timer? _refresh;
-  StreamSubscription<WakeWordStateChanged>? _wakeSub;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-    _wakeSub = widget.container.bus.on<WakeWordStateChanged>().listen(
-      (_) => _load(),
-    );
-    _refresh = Timer.periodic(const Duration(seconds: 10), (_) {
-      // vsControls is an expensive round-trip, and a pushed second-level
-      // page leaves the page beneath it mounted with its own copy of this
-      // section. Only the one on screen polls.
-      if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
-      _load();
-    });
-  }
-
-  @override
-  void dispose() {
-    _refresh?.cancel();
-    _wakeSub?.cancel();
-    super.dispose();
-  }
-
-  Future<void> _load() async {
-    final result = await widget.container.commands.execute(
-      'vsControls',
-      const {},
-    );
-    if (!mounted) return;
-    final next = result.ok && result.data is Map
-        ? (result.data as Map).cast<String, dynamic>()
-        : <String, dynamic>{};
-    if (_data != null && jsonEncode(next) == jsonEncode(_data)) return;
-    setState(() => _data = next);
-  }
-
-  Map<String, dynamic>? _entity(String key) {
-    final entities = _data?['entities'];
-    final entity = entities is Map ? entities[key] : null;
-    return entity is Map ? entity.cast<String, dynamic>() : null;
-  }
-
-  Map<String, dynamic>? get _browserConfig {
-    final browser = _data?['browser'];
-    final config = browser is Map ? browser['config'] : null;
-    return config is Map ? config.cast<String, dynamic>() : null;
-  }
-
-  Future<void> _selectOption(String key, String option) async {
-    final entity = _entity(key);
-    if (entity == null) return;
-    setState(() => entity['state'] = option);
-    await widget.container.commands.execute('haCallService', {
-      'domain': 'select',
-      'service': 'select_option',
-      'entity_id': entity['entity_id'],
-      'data': {'option': option},
-    });
-    // Engine and wake word picks reshape the sibling selects; re-read
-    // once Home Assistant has settled.
-    await Future<void>.delayed(const Duration(milliseconds: 800));
-    if (mounted) await _load();
-  }
-
-  bool _engineBusy = false;
-
-  Future<void> _engine(String action) async {
-    setState(() => _engineBusy = true);
-    await widget.container.commands.execute('vsEngine', {'action': action});
-    // Starting is a next-frame affair in the page; let it settle before
-    // re-reading so the row lands on the real state.
-    await Future<void>.delayed(const Duration(milliseconds: 1200));
-    if (!mounted) return;
-    await _load();
-    if (mounted) setState(() => _engineBusy = false);
-  }
-
-  Widget? _engineRow(BuildContext context) {
-    final browser = _data?['browser'];
-    final engine = browser is Map ? browser['engine'] : null;
-    if (engine is! Map) return null;
-    final running = engine['running'] == true;
-    // Both halves must agree a start can work: the page's own answer AND a
-    // satellite actually assigned - without one there is nothing to start.
-    final canStart =
-        engine['canStart'] == true && '${_data?['satellite'] ?? ''}'.isNotEmpty;
-    final scheme = Theme.of(context).colorScheme;
-    return SettingsRow(
-      stack: true,
-      title: Text(voiceText(context, 'Engine')),
-      subtitle: Text(
-        voiceText(context, 'Start or Stop the Voice Satellite engine.'),
-      ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            running
-                ? voiceText(context, 'Running')
-                : voiceText(context, 'Stopped'),
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-              color: running ? scheme.primary : scheme.onSurfaceVariant,
-            ),
-          ),
-          const SizedBox(width: 12),
-          FilledButton(
-            style: running
-                ? FilledButton.styleFrom(
-                    backgroundColor: scheme.error,
-                    foregroundColor: scheme.onError,
-                  )
-                : null,
-            onPressed: _engineBusy || (!running && !canStart)
-                ? null
-                : () => _engine(running ? 'stop' : 'start'),
-            child: Text(
-              _engineBusy
-                  ? '…'
-                  : (running
-                        ? voiceText(context, 'Stop')
-                        : voiceText(context, 'Start')),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _switchEntity(String key, bool on) async {
-    final entity = _entity(key);
-    if (entity == null) return;
-    setState(() => entity['state'] = on ? 'on' : 'off');
-    await widget.container.commands.execute('haCallService', {
-      'domain': 'switch',
-      'service': on ? 'turn_on' : 'turn_off',
-      'entity_id': entity['entity_id'],
-    });
-    await Future<void>.delayed(const Duration(milliseconds: 800));
-    if (mounted) await _load();
-  }
-
-  Widget? _entitySwitchRow(String key, String title, String description) {
-    final entity = _entity(key);
-    if (entity == null) return null;
-    if (entity['available'] != true) {
-      return ListTile(
-        title: Text(voiceText(context, title)),
-        subtitle: Text(voiceText(context, description)),
-        trailing: Text(
-          voiceText(context, 'Not available'),
-          style: Theme.of(context).textTheme.bodyMedium,
-        ),
-      );
-    }
-    return SwitchListTile(
-      title: Text(voiceText(context, title)),
-      subtitle: Text(voiceText(context, description)),
-      value: '${entity['state']}' == 'on',
-      onChanged: (v) => _switchEntity(key, v),
-    );
-  }
-
-  Future<void> _applyBrowser(Map<String, Object?> partial) async {
-    final config = _browserConfig;
-    if (config == null) return;
-    setState(() => config.addAll(partial));
-    final result = await widget.container.commands.execute(
-      'vsSetBrowserSettings',
-      {'settings': partial},
-    );
-    if (!mounted) return;
-    final updated = result.ok && result.data is Map
-        ? (result.data as Map)['config']
-        : null;
-    if (updated is Map) {
-      setState(
-        () => (_data!['browser'] as Map)['config'] = updated
-            .cast<String, dynamic>(),
-      );
-    }
-  }
-
-  Future<void> _setSatellite(String entity) async {
-    setState(() => _data?['satellite'] = entity);
-    await widget.container.commands.execute('vsSetSatellite', {
-      'entity_id': entity,
-    });
-    // The page reloads to renegotiate; give it a moment before re-reading
-    // so the browser half answers for the new satellite.
-    await Future<void>.delayed(const Duration(seconds: 3));
-    if (mounted) await _load();
-  }
-
-  Widget? _entityRow(String key, String title, String description) {
-    final entity = _entity(key);
-    if (entity == null) return null;
-    final options = [
-      for (final o in (entity['options'] as List? ?? const [])) '$o',
-    ];
-    final state = '${entity['state'] ?? ''}';
-    if (entity['available'] != true || options.isEmpty) {
-      return ListTile(
-        title: Text(voiceText(context, title)),
-        subtitle: Text(voiceText(context, description)),
-        trailing: Text(
-          voiceText(context, 'Not available'),
-          style: Theme.of(context).textTheme.bodyMedium,
-        ),
-      );
-    }
-    // Options whose values are bare lowercase words render like Home
-    // Assistant shows them; the raw value is what gets written.
-    String label(String o) => voiceEntityOption(context, key, o);
-    return DropdownRow<String>(
-      title: voiceText(context, title),
-      description: voiceText(context, description),
-      value: options.contains(state) ? state : null,
-      options: [for (final o in options) (o, label(o))],
-      onChanged: (v) {
-        if (v != null && v != state) _selectOption(key, v);
-      },
-    );
-  }
-
-  Widget _satelliteRow(BuildContext context) {
-    final title = voiceText(context, 'Assigned satellite');
-    final description = voiceText(
-      context,
-      'The assist_satellite entity this kiosk identifies as in Home '
-      'Assistant. Changing it reloads the dashboard.',
-    );
-    final list = _data?['satellites'];
-    final satellites = [
-      for (final s in (list is List ? list : const []))
-        if (s is Map) ('${s['entity_id']}', '${s['name']}'),
-    ];
-    final current = '${_data?['satellite'] ?? ''}';
-    if (satellites.isEmpty) {
-      return ListTile(
-        title: Text(title),
-        subtitle: Text(description),
-        trailing: Text(
-          current.isEmpty ? voiceText(context, 'None assigned') : current,
-          style: Theme.of(context).textTheme.bodyMedium,
-        ),
-      );
-    }
-    final options = [
-      // Disabled clears the binding: this kiosk stops identifying as a
-      // satellite until one is picked again.
-      ('', voiceText(context, 'Disabled')),
-      ...satellites,
-      if (current.isNotEmpty && !satellites.any((s) => s.$1 == current))
-        (current, current),
-    ];
-    return DropdownRow<String>(
-      title: title,
-      description: description,
-      value: current,
-      options: options,
-      onChanged: (v) {
-        if (v != null && v != current) _setSatellite(v);
-      },
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final data = _data;
-    if (data == null) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          SettingsCard(
-            children: [
-              ListTile(
-                title: Text(
-                  voiceText(context, 'Loading Voice Satellite controls…'),
-                ),
-                trailing: SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2.4),
-                ),
-              ),
-            ],
-          ),
-          // The app's own detection settings are not the integration's to
-          // report, so they are on screen while its controls load.
-          if (widget.detectionCard != null) widget.detectionCard!,
-          if (widget.subpage == null) ..._vsPageEntries(),
-        ],
-      );
-    }
-
-    final browser = _browserConfig;
-    // An outdated Voice Satellite runs without the settings hook; that
-    // asks for an update, not for showing the dashboard.
-    final browserHint = '${_data?['browserState']}' == 'outdated'
-        ? 'Update the Voice Satellite integration in Home Assistant to '
-              'control these settings from the kiosk.'
-        : 'Available while the kiosk is showing your Home Assistant '
-              'dashboard.';
-
-    final general = <Widget>[
-      ?_engineRow(context),
-      _satelliteRow(context),
-      if (browser != null)
-        SwitchListTile(
-          title: Text(voiceText(context, 'Auto start')),
-          subtitle: Text(
-            voiceText(context, 'Auto start Voice Satellite on dashboard load.'),
-          ),
-          value: browser['auto_start'] != false,
-          onChanged: (v) => _applyBrowser({'auto_start': v}),
-        ),
-      ?widget.backgroundTile,
-      ?_entitySwitchRow('mute', 'Mute', 'Stop listening for wake words.'),
-      ?_entityRow(
-        'pipeline',
-        'Assist pipeline 1',
-        'The Assist pipeline voice commands run through.',
-      ),
-      ?_entityRow(
-        'pipeline_2',
-        'Assist pipeline 2',
-        'The pipeline used when the second wake word triggers.',
-      ),
-      ?_entityRow(
-        'vad_sensitivity',
-        'Finished speaking detection',
-        'How long a pause ends a voice command.',
-      ),
-      // Only offered once the settings hook reports the key: an older
-      // Voice Satellite silently drops writes it does not know.
-      if (browser != null &&
-          browser.containsKey('disable_muted_microphone_warning'))
-        SwitchListTile(
-          title: Text(voiceText(context, 'Disable muted microphone warning')),
-          subtitle: Text(
-            voiceText(
-              context,
-              'Hide the muted microphone warning at startup and whenever '
-              'the satellite microphone is muted.',
-            ),
-          ),
-          value: browser['disable_muted_microphone_warning'] == true,
-          onChanged: (v) =>
-              _applyBrowser({'disable_muted_microphone_warning': v}),
-        ),
-      if (browser != null && browser.containsKey('debug'))
-        SwitchListTile(
-          title: Text(voiceText(context, 'Debug logging')),
-          subtitle: Text(
-            voiceText(
-              context,
-              'Show Voice Satellite debug info in the browser console.',
-            ),
-          ),
-          value: browser['debug'] == true,
-          onChanged: (v) => _applyBrowser({'debug': v}),
-        ),
-      if ('${_data?['version'] ?? ''}'.isNotEmpty)
-        ListTile(
-          title: Text(voiceText(context, 'Voice Satellite version')),
-          subtitle: Text(
-            voiceText(
-              context,
-              'The integration version installed in Home Assistant.',
-            ),
-          ),
-          trailing: Text(
-            'v${_data?['version']}',
-            style: Theme.of(context).textTheme.bodyMedium,
-          ),
-        ),
-    ];
-
-    // With detection handed to the Home Assistant server or off entirely,
-    // the on-device rows (models, sensitivity, gate, stop word) configure
-    // nothing; only the engine select stays.
-    final engineState = '${_entity('wake_word_detection')?['state'] ?? ''}';
-    final onDevice =
-        engineState != 'Home Assistant' && engineState != 'Disabled';
-    final wake = <Widget>[
-      ?_entityRow(
-        'wake_word_detection',
-        'Wake word engine',
-        'Where detection runs and which engine listens.',
-      ),
-      if (onDevice) ...[
-        ?_entityRow(
-          'wake_word_model',
-          'Wake word 1',
-          'The word that starts a voice command.',
-        ),
-        ?_entityRow(
-          'wake_word_model_2',
-          'Wake word 2',
-          'A second wake word, answered by Assist pipeline 2.',
-        ),
-        ?_entityRow(
-          'wake_word_sensitivity',
-          'Wake word sensitivity',
-          'How easily the wake word triggers.',
-        ),
-        ?_entitySwitchRow(
-          'noise_gate',
-          'Wake word noise gate',
-          'Skip local wake word inference while the room is quiet, '
-              'saving CPU.',
-        ),
-        ?_entitySwitchRow(
-          'stop_word',
-          'Stop word interruption',
-          'Say the stop word to interrupt responses.',
-        ),
-      ],
-    ];
-
-    final appearance = <Widget>[
-      if (browser == null)
-        HintRow(voiceText(context, browserHint))
-      else ...[
-        DropdownRow<String>(
-          title: voiceText(context, 'Skin'),
-          description: voiceText(
-            context,
-            'The look of the voice assistant overlay.',
-          ),
-          value: '${browser['skin'] ?? 'default'}',
-          options: [
-            for (final s
-                in ((_data?['browser'] as Map?)?['skins'] as List? ?? const []))
-              if (s is Map) ('${s['value']}', '${s['label']}'),
-          ],
-          onChanged: (v) {
-            if (v != null) _applyBrowser({'skin': v});
-          },
-        ),
-        DropdownRow<String>(
-          title: voiceText(context, 'Theme mode'),
-          description: voiceText(
-            context,
-            'Light or dark rendering of the overlay.',
-          ),
-          value: '${browser['theme_mode'] ?? 'auto'}',
-          options: [
-            ('auto', voiceText(context, 'Auto')),
-            ('light', voiceText(context, 'Light')),
-            ('dark', voiceText(context, 'Dark')),
-          ],
-          onChanged: (v) {
-            if (v != null) _applyBrowser({'theme_mode': v});
-          },
-        ),
-        SwitchListTile(
-          title: Text(voiceText(context, 'Reactive activity bar')),
-          subtitle: Text(
-            voiceText(
-              context,
-              'The activity bar reacts to audio. NOT RECOMMENDED for '
-              'low-power devices like the Echo Show.',
-            ),
-          ),
-          value: browser['reactive_bar'] != false,
-          onChanged: (v) => _applyBrowser({'reactive_bar': v}),
-        ),
-        _VsSliderRow(
-          title: voiceText(context, 'Reactive bar update rate'),
-          description: voiceText(
-            context,
-            'How often the activity bar redraws. Higher is smoother and '
-            'uses more CPU.',
-          ),
-          min: 5,
-          max: 60,
-          step: 1,
-          unit: ' fps',
-          value:
-              (1000 /
-                      ((browser['reactive_bar_update_interval_ms'] as num?) ??
-                          33))
-                  .roundToDouble()
-                  .clamp(5, 60),
-          onChanged: (fps) => _applyBrowser({
-            'reactive_bar_update_interval_ms': (1000 / fps).round(),
-          }),
-        ),
-        _VsSliderRow(
-          title: voiceText(context, 'Text scale'),
-          description: voiceText(context, 'The size of the overlay text.'),
-          min: 50,
-          max: 200,
-          step: 5,
-          unit: '%',
-          value: ((browser['text_scale'] as num?) ?? 100).toDouble().clamp(
-            50,
-            200,
-          ),
-          onChanged: (v) => _applyBrowser({'text_scale': v.round()}),
-        ),
-      ],
-    ];
-
-    // No headings on the second-level pages: the bar already carries the
-    // name, and repeating it says it twice.
-    if (widget.subpage == 'Wake Word') {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          SearchLandingTarget(
-            id: 'x:vs_wake',
-            child: SettingsCard(
-              children: wake.isEmpty
-                  ? [
-                      HintRow(
-                        voiceText(
-                          context,
-                          'Assign a satellite to control these settings.',
-                        ),
-                      ),
-                    ]
-                  : wake,
-            ),
-          ),
-          if (widget.detectionCard != null) widget.detectionCard!,
-        ],
-      );
-    }
-    if (widget.subpage == 'Appearance') {
-      return SearchLandingTarget(
-        id: 'x:vs_appearance',
-        child: SettingsCard(children: appearance),
-      );
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        SectionHeading(voiceText(context, 'General')),
-        SearchLandingTarget(
-          id: 'x:assigned_satellite',
-          child: SettingsCard(children: general),
-        ),
-        ..._vsPageEntries(),
-      ],
-    );
-  }
-
-  /// Entries for the Voice Satellite settings groups.
-  List<Widget> _vsPageEntries() => [
-    for (final page in const ['Wake Word', 'Appearance', 'Chimes'])
-      _subpageEntryCard(widget.container, 'Voice Satellite', page),
-  ];
-}
-
-/// A hand-built slider row for the Voice Satellite appearance card, where
-/// the value is the page's rather than a declared setting's. Same layout
-/// as the declarative slider rows.
-class _VsSliderRow extends StatefulWidget {
-  const _VsSliderRow({
-    required this.title,
-    required this.description,
-    required this.min,
-    required this.max,
-    required this.step,
-    required this.unit,
-    required this.value,
-    required this.onChanged,
-  });
-
-  final String title;
-  final String description;
-  final double min;
-  final double max;
-  final double step;
-  final String unit;
-  final double value;
-  final ValueChanged<double> onChanged;
-
-  @override
-  State<_VsSliderRow> createState() => _VsSliderRowState();
-}
-
-class _VsSliderRowState extends State<_VsSliderRow> {
-  /// Value under the finger mid-drag; null reads the passed value.
-  double? _drag;
-
-  @override
-  Widget build(BuildContext context) {
-    final value = (_drag ?? widget.value).clamp(widget.min, widget.max);
-    return Column(
-      children: [
-        ListTile(
-          title: Text(widget.title),
-          subtitle: Text(widget.description),
-          trailing: Text(
-            '${value.round()}${widget.unit}',
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-          child: Slider(
-            value: value,
-            min: widget.min,
-            max: widget.max,
-            divisions: ((widget.max - widget.min) / widget.step).round(),
-            onChanged: (v) => setState(() => _drag = v),
-            onChangeEnd: (v) {
-              _drag = null;
-              widget.onChanged(v);
-            },
-          ),
-        ),
-      ],
-    );
   }
 }
 
@@ -13822,7 +13401,7 @@ class _ToastsHiddenRow extends StatelessWidget {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setState) => AlertDialog(
-          title: Text(def.localizedTitle(context)),
+          title: settingTitle(context, def),
           content: SizedBox(
             width: 420,
             child: EdgeFade(
@@ -13877,10 +13456,203 @@ class _ToastsHiddenRow extends StatelessWidget {
           ].join(', ');
     final field = ChoiceBox(text: text, onTap: () => _open(context));
     return SettingsRow(
-      title: Text(def.localizedTitle(context)),
+      title: settingTitle(context, def),
       stack: true,
       subtitle: Text(def.localizedDescription(context)),
       trailing: tightPane(context) ? field : SizedBox(width: 300, child: field),
+    );
+  }
+}
+
+/// Show lists and folders as a settings row: how many are hidden at rest
+/// in a dropdown-style box, opening a dialog of what each music source
+/// lists, a box ticked per one shown. Mirrored on the remote
+/// (pickers.js openLibraryHiddenPicker).
+class _LibraryHiddenRow extends StatelessWidget {
+  const _LibraryHiddenRow({
+    required this.container,
+    required this.def,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final AppContainer container;
+  final SettingDef<Object> def;
+  final String value;
+  final VoidCallback onChanged;
+
+  Future<void> _open(BuildContext context) async {
+    final encoded = await showLibraryHiddenDialog(
+      context,
+      container: container,
+      title: settingTitle(context, def),
+      initialValue: value,
+    );
+    if (encoded == null) return;
+    await container.settings.setFromJson(def.key, encoded);
+    onChanged();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final count = decodeLibraryHidden(
+      value,
+    ).values.fold(0, (sum, ids) => sum + ids.length);
+    final field = ChoiceBox(
+      text: count == 0
+          ? deviceText(context, 'All')
+          : l10n(context).libraryHiddenCount('$count'),
+      onTap: () => _open(context),
+    );
+    return SettingsRow(
+      title: settingTitle(context, def),
+      stack: true,
+      subtitle: Text(def.localizedDescription(context)),
+      trailing: tightPane(context) ? field : SizedBox(width: 300, child: field),
+    );
+  }
+}
+
+/// Opens the Music Library lists-and-folders visibility dialog. Returns the
+/// encoded `library.hidden` JSON on Save, `'default'` when [resetLabel] is
+/// tapped, or null on Cancel.
+Future<String?> showLibraryHiddenDialog(
+  BuildContext context, {
+  required AppContainer container,
+  required Widget title,
+  required String initialValue,
+  String? resetLabel,
+}) async {
+  final hidden = decodeLibraryHidden(initialValue);
+  final listed = container.musicLibrary.hideable();
+  final outcome = await showDialog<String>(
+    context: context,
+    builder: (context) => _LibraryHiddenDialog(
+      title: title,
+      listed: listed,
+      hidden: hidden,
+      resetLabel: resetLabel,
+    ),
+  );
+  if (outcome == 'reset') return 'default';
+  if (outcome == 'save') return encodeLibraryHidden(hidden);
+  return null;
+}
+
+/// The dialog of [_LibraryHiddenRow]: each source's lists, then the
+/// entries at the root of its Browse. Unticking one adds it to [hidden],
+/// which keeps what it holds for entries not listed now, such as another
+/// Home Assistant speaker's.
+class _LibraryHiddenDialog extends StatelessWidget {
+  const _LibraryHiddenDialog({
+    required this.title,
+    required this.listed,
+    required this.hidden,
+    this.resetLabel,
+  });
+
+  final Widget title;
+  final Future<List<HideableSource>> listed;
+  final Map<String, Set<String>> hidden;
+  final String? resetLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = l10n(context);
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    return StatefulBuilder(
+      builder: (context, setState) {
+        Widget box(String source, String id, String name, String where) {
+          final off = hidden[source]?.contains(id) ?? false;
+          return CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            value: !off,
+            title: Text(name),
+            subtitle: Text(where),
+            onChanged: (on) => setState(() {
+              final ids = hidden.putIfAbsent(source, () => {});
+              if (on == true) {
+                ids.remove(id);
+              } else {
+                ids.add(id);
+              }
+            }),
+          );
+        }
+
+        return AlertDialog(
+          title: title,
+          content: SizedBox(
+            width: 460,
+            child: FutureBuilder<List<HideableSource>>(
+              future: listed,
+              builder: (context, snap) {
+                final sources = snap.data;
+                if (sources == null) {
+                  return const SizedBox(
+                    height: 120,
+                    child: Center(child: CircularProgressIndicator()),
+                  );
+                }
+                if (sources.isEmpty) return Text(s.libraryNoSource);
+                return EdgeFade(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final source in sources) ...[
+                        Padding(
+                          padding: const EdgeInsets.only(top: 12, bottom: 4),
+                          child: Text(
+                            [
+                              librarySourceName(s, source.key),
+                              if (source.speaker.isNotEmpty) source.speaker,
+                            ].join(' · '),
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                        ),
+                        if (source.error != null)
+                          Text(
+                            s.libraryLoadFailed,
+                            style: TextStyle(color: muted),
+                          ),
+                        for (final key in source.categories)
+                          box(
+                            source.key,
+                            LibrarySource.hiddenCategoryId(key),
+                            libraryCategoryName(s, key),
+                            s.libraryLibrary,
+                          ),
+                        for (final entry in source.entries)
+                          box(
+                            source.key,
+                            entry.id,
+                            entry.title,
+                            s.libraryBrowse,
+                          ),
+                      ],
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+          actions: [
+            if (resetLabel != null)
+              TextButton(
+                onPressed: () => Navigator.pop(context, 'reset'),
+                child: Text(resetLabel!),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(deviceText(context, 'Cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, 'save'),
+              child: Text(deviceText(context, 'Save')),
+            ),
+          ],
+        );
+      },
     );
   }
 }
@@ -13924,7 +13696,7 @@ class _WakeToScreensaverRow extends StatelessWidget {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setState) => AlertDialog(
-          title: Text(def.localizedTitle(context)),
+          title: settingTitle(context, def),
           content: SizedBox(
             width: 420,
             child: EdgeFade(
@@ -13994,7 +13766,7 @@ class _WakeToScreensaverRow extends StatelessWidget {
           ].join(', ');
     final field = ChoiceBox(text: text, onTap: () => _open(context));
     return SettingsRow(
-      title: Text(def.localizedTitle(context)),
+      title: settingTitle(context, def),
       stack: true,
       subtitle: Text(def.localizedDescription(context)),
       trailing: tightPane(context) ? field : SizedBox(width: 300, child: field),

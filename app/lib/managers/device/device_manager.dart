@@ -84,6 +84,16 @@ class DeviceManager extends Manager {
   /// Whether [lightLux] came from the sensor this session.
   bool lightLive = false;
   StreamSubscription<dynamic>? _lightSub;
+
+  /// Asks for the light sensor again after a miss at startup, for a
+  /// dynamic sensor registered after this process started (issue #1674).
+  Timer? _lightRecheck;
+  static const _lightRecheckDelays = [
+    Duration(seconds: 5),
+    Duration(seconds: 10),
+    Duration(seconds: 20),
+    Duration(seconds: 40),
+  ];
   static const _lightMethods = MethodChannel('kiosk_satellite/light_sensor');
 
   /// Where the last reading is kept across restarts. The ESPHome entity
@@ -576,6 +586,13 @@ class DeviceManager extends Manager {
     // first real sample.
     unawaited(_sampleHistory());
     _historyTimer = Timer.periodic(history.interval, (_) => _sampleHistory());
+    _screenSub = bus.on<ScreenStateChanged>().listen((e) {
+      _screenIsOn = e.on;
+      _syncHistoryTimer();
+    });
+    _batterySaverSub = bus.on<BatterySaverChanged>().listen(
+      (_) => _syncHistoryTimer(),
+    );
 
     _watchPower();
   }
@@ -592,21 +609,51 @@ class DeviceManager extends Manager {
     return s == BatteryState.charging || s == BatteryState.connectedNotCharging;
   }
 
-  /// The last value the push path saw, so only genuine flips become events.
+  /// The last values the push path saw, so only genuine flips become events.
   bool? _chargingSeen;
+  int? _batteryLevelSeen;
+  StreamSubscription<Object?>? _batterySaverSub;
+  StreamSubscription<ScreenStateChanged>? _screenSub;
+  bool _screenIsOn = true;
 
-  /// Pushes charging flips as they happen. Android broadcasts every battery
-  /// change (level, plugged, status alike); each broadcast is only a cue to
-  /// re-read the plugged flag — the carried status is the very value issue
-  /// #205 showed lying. Without this the Charging entity trailed the cable
-  /// by up to a minute, the entity poll interval.
+  void _syncHistoryTimer() {
+    final pause = _settings.batterySaverState.releaseCpuLock && !_screenIsOn;
+    if (pause) {
+      _historyTimer?.cancel();
+      _historyTimer = null;
+    } else {
+      _historyTimer ??= Timer.periodic(
+        history.interval,
+        (_) => _sampleHistory(),
+      );
+    }
+  }
+
+  /// Pushes charging and battery level changes as they happen. Android
+  /// broadcasts every battery change (level, plugged and status alike). Each
+  /// broadcast is a cue to re-read the plugged flag and charge percent.
   void _watchPower() {
     DeviceDetails.listenPower(() async {
       final charging = await _chargingNow();
-      if (charging == _chargingSeen) return;
+      final level = await _batteryLevel();
+      final chargingMoved = charging != _chargingSeen;
+      final levelMoved = level != _batteryLevelSeen;
       _chargingSeen = charging;
-      bus.publish(PowerChanged(charging: charging));
+      _batteryLevelSeen = level;
+      if (chargingMoved) {
+        bus.publish(PowerChanged(charging: charging));
+      }
+      if (chargingMoved || levelMoved) {
+        bus.publish(BatteryStateUpdated(charging: charging, level: level));
+      }
     });
+    unawaited(() async {
+      final charging = await _chargingNow();
+      final level = await _batteryLevel();
+      _chargingSeen = charging;
+      _batteryLevelSeen = level;
+      bus.publish(BatteryStateUpdated(charging: charging, level: level));
+    }());
   }
 
   /// Logged once per run: which source the network uptime came from.
@@ -782,8 +829,38 @@ class DeviceManager extends Manager {
           await _lightMethods.invokeMethod<bool>('hasSensor') ?? false;
       if (!hasLightSensor) {
         log.info(name, 'no ambient light sensor');
+        _scheduleLightRecheck(0);
         return;
       }
+      _startLightStream();
+    } catch (e) {
+      // A host without the channel (tests, older platform code): no sensor.
+      log.warn(name, 'light sensor unavailable: $e');
+    }
+  }
+
+  void _scheduleLightRecheck(int attempt) {
+    if (attempt >= _lightRecheckDelays.length) return;
+    _lightRecheck = Timer(_lightRecheckDelays[attempt], () async {
+      _lightRecheck = null;
+      try {
+        if (await _lightMethods.invokeMethod<bool>('hasSensor') != true) {
+          _scheduleLightRecheck(attempt + 1);
+          return;
+        }
+      } catch (_) {
+        return;
+      }
+      if (hasLightSensor) return;
+      hasLightSensor = true;
+      log.info(name, 'ambient light sensor found after startup');
+      _startLightStream();
+      bus.publish(const DeviceSensorAppeared('light'));
+    });
+  }
+
+  void _startLightStream() {
+    try {
       final remembered = num.tryParse(_settings.internal(_lastLuxKey));
       if (remembered != null) lightLux = remembered.toDouble();
       const stream = EventChannel('kiosk_satellite/light_sensor_stream');
@@ -813,7 +890,6 @@ class DeviceManager extends Manager {
                   'until the first reading)'}',
       );
     } catch (e) {
-      // A host without the channel (tests, older platform code): no sensor.
       log.warn(name, 'light sensor unavailable: $e');
     }
   }
@@ -864,6 +940,9 @@ class DeviceManager extends Manager {
   @override
   Future<void> dispose() async {
     _historyTimer?.cancel();
+    await _screenSub?.cancel();
+    await _batterySaverSub?.cancel();
+    _lightRecheck?.cancel();
     DeviceDetails.listenPower(null);
     await _lightSub?.cancel();
     _lightMethods.setMethodCallHandler(null);

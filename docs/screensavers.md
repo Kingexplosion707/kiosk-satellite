@@ -20,7 +20,7 @@ Navigate to **Settings > Screensaver** (available in the on device settings and 
 | Use a black screen instead | off | Appears when **Turn screen off after** is greater than 0. Shows a plain black screen at zero brightness without powering off the panel. Hides widgets, timers, notifications and Now Playing. |
 | Wake to screensaver | Off | Picks what brings the screensaver back instead of the dashboard after the screen has turned off: motion, face, proximity, person, the power button and touch. The **Turn screen off after** countdown starts over. See [Turning the Screen Off](#turning-the-screen-off). |
 | Pixel shift | off | Periodically shifts on screen elements every minute to prevent image retention on OLED displays. Not applicable to Black mode. |
-| Show in the kiosk menu | on | Opens [Device > User Interface > Drawer menu items](drawer-menu.md), where the **Start Screensaver** entry is turned on or off. Turn it off to shorten the menu on a device that never starts the screensaver by hand. The idle timeout, gestures, the ESPHome switch and the API commands still start it. |
+| Show in Quick Controls | on | Opens [Quick Controls items](drawer-menu.md), where the **Start Screensaver** entry is turned on or off. Turn it off to shorten Quick Controls on a device that never starts the screensaver by hand. The idle timeout, gestures, the ESPHome switch and the API commands still start it. |
 | Follow Android animation settings | off | Pauses Weather Mood and the Celestial twinkle on a still frame while Android's **Transition animation scale** is off in Developer options. Turn it on to save CPU on low-power devices where the animation scales are zeroed. |
 | Fade in and out | off | The screensaver fades in over the dashboard and fades out when it is dismissed. The Home Assistant Media, Website and Camera Streams screensavers switch without a fade, as do Dim and Home Assistant Dashboard, which show the page itself. Plugin screensavers fade on Android 8 and later. The fade runs even when Android animations are off, unless **Follow Android animation settings** is on. |
 | Screensaver mode | Black | Selects the active screensaver display mode. Options for the chosen mode appear directly below this selector. |
@@ -39,9 +39,9 @@ Weather Mood starts with only the animated scene. Its **Clock** and **Weather in
 
 Turn on **Enable clock** to reveal **Font Family**, **Font weight**, **24-hour clock**, **Show AM/PM**, **Show seconds**, **Show date**, **Clock size**, **Clock color** and **Text drop shadow**. The clock uses the same digital face and defaults as the Clock screensaver, with a drop shadow enabled for readability. These settings belong to Weather Mood and do not change the Clock screensaver.
 
-Weather information appears as chips over the scene. A chip at the bottom left shows the conditions icon, temperature and conditions. Each reading gets a matching chip at the bottom right with its icon and value. The chips default to white text with a drop shadow on frosted glass with a thin light rim, so they take on the colors of every sky. The glass blurs the scene behind it, except on 32-bit devices, where the blur would cost too many frames. Devices that do not use the Impeller renderer show tinted chips instead.
+Weather information appears as chips over the scene. A chip at the bottom left shows the conditions icon, temperature and conditions. Each reading gets a matching chip at the bottom right with its icon and value. The chips default to white text with a drop shadow on thick glass, so they take on the colors of every sky. The glass bends the scene along its rim, frosts it lightly and catches light on its edge. Over bright cloud it darkens, so the text stays readable. Devices that do not use the Impeller renderer show tinted chips instead, with the same light on their rim and no bend.
 
-Turn on **Enable weather bar** to show the selected entity's temperature and conditions along the bottom, with today's high and low, humidity, wind speed and visibility when available. **High and low** needs a weather entity with a daily forecast. Set **Location name** to add a place name, enable **Feels like** or **Feels like only** for the apparent temperature and switch individual readings off as needed. **Text scale**, **Text color**, **Background opacity** and **Text drop shadow** control the chips. Background opacity sets how dark the glass is, down to text alone at 0%. The reading values match the size of the temperature. Turn on **Show titles** to name each reading above its value. On narrow screens the reading chips move above the main chip and wrap as needed. At a Glance pills and bottom corner widgets sit above the chips. Over Weather Mood the At a Glance pills wear the same glass, tinted by the same Background opacity, so both rows match. They also share the Text drop shadow, and a colored icon shows in its color on a clear disc. Preview scenes leave the readings tied to live weather. No readings appear until the entity reports valid weather.
+Turn on **Enable weather bar** to show the selected entity's temperature and conditions along the bottom, with today's high and low, humidity, wind speed and visibility when available. **High and low** needs a weather entity with a daily, twice daily or hourly forecast. Set **Location name** to add a place name, enable **Feels like** or **Feels like only** for the apparent temperature and switch individual readings off as needed. **Text scale**, **Text color**, **Background opacity** and **Text drop shadow** control the chips. Background opacity sets how dark the glass is, down to text alone at 0%. The reading values match the size of the temperature. Turn on **Show titles** to name each reading above its value. On narrow screens the reading chips move above the main chip and wrap as needed. At a Glance pills and bottom corner widgets sit above the chips. Over Weather Mood the At a Glance pills wear the same glass, tinted by the same Background opacity, so both rows match. They also share the Text drop shadow, and a colored icon shows in its color on a clear disc. Preview scenes leave the readings tied to live weather. No readings appear until the entity reports valid weather.
 
 The **Weather Preview** group on the device and in Remote Admin lets you try any scene. Turn on **Enable weather preview** to reveal **Weather type** and **Time of day**. The active Weather Mood screensaver changes immediately to your selection, including when no weather entity is configured. Turn preview off to follow Home Assistant again. Preview changes only the animated background, so weather widgets continue showing their own entity readings. Preview settings stay local to each kiosk.
 
@@ -108,7 +108,7 @@ Constellation names follow the interface language in Spanish, German, French, Ru
 
 ### Calendar
 
-Shows the [calendar](calendar.md) as the screensaver, on today, with the calendars, colors and hidden chips set up for it. Selecting the mode reveals the **Calendar screensaver** group with one row, **Calendar view**, which picks Day, Week (the default), Month or Schedule. It is separate from the calendar's own **Default view**, so the kiosk menu can open the calendar on one view while the screensaver shows another.
+Shows the [calendar](calendar.md) as the screensaver, on today, with the calendars, colors and hidden chips set up for it. Selecting the mode reveals the **Calendar screensaver** group with one row, **Calendar view**, which picks Day, Week (the default), Month or Schedule. It is separate from the calendar's own **Default view**, so Quick Controls or Compass can open the calendar on one view while the screensaver shows another.
 
 The calendar stays usable while it is the screensaver: tap an event, switch views, move between days and hide calendars with their chips as usual. A tap does not dismiss it. Use the X button in the top corner instead. The X is hidden while the calendar shows alongside Now Playing as the center view of a [Compass](navigation.md) layout, since closing it there would only open both again. The calendar's **Close when idle** does not apply, and widgets and the At a Glance row stay off it. Motion, face, proximity and person detection, the wake word, the brightness settings, the schedule and **Turn screen off after** work as in the other modes. Like the open calendar, the screensaver keeps the calendars live from Home Assistant while it shows.
 
@@ -130,7 +130,7 @@ Renders a full screen clock with four selectable styles via **Style**: **Digital
 | Font weight | Available across all faces. Default matches the face's native style. Options include Light, Regular, Medium, Bold, or Black. The LCD font uses a single fixed weight. |
 | 24-hour clock | Applies to every clock face except Hand Clock. |
 | Show AM/PM | Digital face only. Appears when **24-hour clock** is off. Turn it off to show the time as 7:45 instead of 7:45 PM. |
-| Show seconds | Digital face only. |
+| Show seconds | Digital and Flip faces, each with its own switch. The Flip Clock shows the seconds on a third card. The three cards are smaller than the two, so they fit across the screen, or down it with **Vertical mode** on. |
 | Show date | Digital face only (enabled by default). |
 | Clock size | Scales the display size from 50% to 300%. |
 | Numbers | Hand Clock only. Shows numbers at 12, 3, 6 and 9 (default) or at every hour. |
@@ -144,7 +144,7 @@ When picking a **Background photo** on the device, the image file is copied into
 
 Changes apply live while the clock is running, and writing an empty value clears the photo. Every write reloads the image, even when the value did not change, so an automation can rewrite the entity to fetch a new image served under the same URL, or to pick up a file replaced under its old name. A file replaced in place is also picked up on its own within a minute. The value is limited to 255 characters, the most Home Assistant allows in a text entity, and a failed fetch keeps the current photo and tries again a minute later.
 
-**Night mode** recolors on screen text when the room gets dark to reduce room illumination. It relies on a physical ambient light sensor and is automatically disabled on hardware lacking one.
+**Night mode** recolors on screen text when the room gets dark to reduce room illumination. It reads the device's ambient light sensor. While [Adaptive brightness](screen.md) follows a Home Assistant entity, Night mode reads that entity instead. On a device without a sensor, Night mode is disabled unless Adaptive brightness follows an entity.
 
 | Setting | Notes |
 | --- | --- |
@@ -214,11 +214,17 @@ Rotation can be stepped manually in either direction using the **Screensaver nex
 
 Shows a Home Assistant dashboard view as the screensaver. Selecting the mode reveals the **Home Assistant Dashboard screensaver** group. Pick the view by tapping the field on its **Dashboard view** row, which opens the dashboard picker the **Go to a dashboard view** gesture also uses. The mode needs a connected Home Assistant.
 
-The view opens in the dashboard's own web view with the same in-page navigation view rotation uses, so Home Assistant does not reload and the Voice Satellite integration keeps running. When the screensaver ends, the dashboard goes back to the view it was on before. With **Return to home dashboard view** on it goes to the home view instead. If something in Home Assistant navigated the dashboard while the screensaver was up, it stays where that navigation left it.
+The view opens in the dashboard's own web view with the same in-page navigation view rotation uses, so Home Assistant does not reload. When the screensaver ends, the dashboard goes back to the view it was on before. If **Return to home dashboard view** came due while the screensaver was up, it goes to the home view instead. If something in Home Assistant navigated the dashboard while the screensaver was up, it stays where that navigation left it.
 
 The screensaver follows **HA kiosk mode** by default. Turn on **HA kiosk mode override** to pick what it hides with its own **Hide the header** and **Hide the sidebar** switches. They apply only while the screensaver is up, so the dashboard can keep its header and sidebar for moving between views and the screensaver can still fill the screen.
 
 A tap anywhere dismisses the screensaver without pressing the card under the finger. Turn on **Double tap to dismiss** to use the dashboard while the screensaver is up. Single taps then press buttons, move sliders and open popups, and a double tap dismisses the screensaver. Motion, face, proximity and person detection, the brightness settings, the schedule, widgets and the At a Glance row work as in the other modes. When no view is picked the screensaver keeps whatever the dashboard shows. Like Dim, this mode keeps the dashboard rendering, so **Pause dashboard during screensaver** does not apply.
+
+### Native Dashboard
+
+Shows a view of a [native dashboard](native-dashboards.md) as the screensaver, drawn by Kiosk Satellite itself with no web view. Use it for a light dashboard made for the screensaver, such as the weather, the next calendar events and the power use, on devices where a Home Assistant dashboard is slow. Selecting the mode reveals the **Native Dashboard screensaver** group. Pick the view on its **Native dashboard** row, which opens the dashboard picker with only the native dashboards.
+
+The dashboard's states stay live while the screensaver is up, and it is drawn in the current skin, with its docks. A tap anywhere dismisses the screensaver without pressing the card under the finger. Turn on **Double tap to dismiss** to use the dashboard while the screensaver is up. Single taps then press buttons, move sliders and open more info and popups, and a double tap dismisses the screensaver. A dialog or popup left open closes with it. Motion, face, proximity and person detection, the brightness settings, the schedule, widgets and the fade work as in the other modes. The At a Glance row stays off, as the dashboard shows its own information. When no view is picked, or the dashboard was deleted, the screensaver shows black. A view that is gone from the dashboard gives way to its first view.
 
 ## Slideshow Behavior
 
@@ -233,7 +239,7 @@ Photo slideshow modes (Home Assistant Media, Local Media, Photo Gallery, Image U
   | Smart | Crops up to roughly 25% along one axis to fill the display if the image aspect ratio is close to the panel's aspect ratio (covering standard 4:3 and 16:9 camera formats). Portrait and square photos retain their full frame over an enlarged, blurred, and dimmed copy of the image instead of black bars. |
   | Always | Scales the image to cover the display completely regardless of aspect ratio, cropping overflow. A 4:3 image on a 2:1 display loses approximately one-third of its vertical framing. |
 
-* **Videos** play muted. **Video length** (Whole video by default) picks how long. Whole video plays each one to its end, and Same as photos stops it once the seconds per photo run out, or at its end if it is shorter. Videos follow **Fill the screen** too, but one that is not enlarged keeps black bars instead of the blurred backdrop. Unplayable video files are skipped automatically.
+* **Videos** play muted. **Video length** (Whole video by default) picks how long. Whole video plays each one to its end and Same as photos stops it once the seconds per photo run out. Up to 15 seconds, 30 seconds, 1 minute, 2 minutes or 5 minutes stops it at that length, so long videos get cut without tying them to how long photos show. A shorter video always plays to its end. Videos follow **Fill the screen** too, but one that is not enlarged keeps black bars instead of the blurred backdrop. Unplayable video files are skipped automatically.
 * The slideshow playlist builds upon screensaver activation. Newly added files appear during the next screensaver launch rather than mid-session. Image URL has no playlist and fetches a new photo for every slide.
 * Images decode at the native panel resolution, and memory for previous slides is released immediately to prevent memory exhaustion on low-RAM devices.
 * **Tap edges to change slides** (on by default): A tap on the left or right fifth of the screen shows the previous or next slide and resets its full display interval. Taps on the middle three fifths dismiss the screensaver as usual. Each slideshow mode has its own switch on its settings page, and turning it off makes every tap dismiss again. Home Assistant Media offers it for image folders only, since a single image, video, or camera stream has nothing to step.
@@ -295,7 +301,7 @@ Lists the coming days of a Home Assistant `weather` entity's daily forecast over
 | Include today | On | Starts the list with today. Turn it off to start with tomorrow, such as next to a **Weather** widget that already shows today. |
 | Colored icons | On | Shows the weather icons in their own colors. Turn it off to draw them in the widget color. While the Clock screensaver's Night mode is on, the icons always take the night color. |
 
-Once the sun sets, today's row shows the moon instead of the sun for sunny and partly cloudy, the same as the **Weather** widget. Later days keep their daytime icons. The forecast updates live while the screensaver runs. An entity whose integration has no daily forecast shows nothing, and the low column is left out when the integration only reports highs.
+Once the sun sets, today's row shows the moon instead of the sun for sunny and partly cloudy, the same as the **Weather** widget. Later days keep their daytime icons. The forecast updates live while the screensaver runs. For an integration with no daily forecast, such as the National Weather Service, the days come from its twice daily forecast. Each day's high is the daytime temperature and its low is the temperature of the night that follows. In the evening, today's row has only the night's low. For an integration with only an hourly forecast, such as OpenWeatherMap's free forecast, each day shows the highest and the lowest temperature of its hours and the conditions most of its daytime hours have. Today's row covers the hours left in the day. An entity with no forecast shows nothing, and the low column is left out when the integration only reports highs.
 
 ### Battery
 
@@ -323,12 +329,16 @@ Shows the next [alarm](alarms.md) set on the kiosk when it rings within 24 hours
 
 Shows what is still to come on the [calendar](calendar.md), over any mode except Calendar and Camera Streams: the picture of the person linked to each event's calendar, the start time and the title. A calendar with no person linked shows its initial on its color, and a shared event shows everyone on it. Calendars hidden with their chips are left out. The corner stays empty once nothing else is on in the days shown. A tap on the widget opens the calendar on the Schedule view. Times follow **Settings > Calendar > 24-hour clock**.
 
+Turn on **Show to-do items** to add one line for the [to-do lists](todo.md) under the events, such as **6 to do today · 1 overdue**. It counts the items due today, the overdue ones included, and shows the marks of the lists they are on: a person's picture or the list's icon. Items with no due date and lists hidden on the kiosk are left out. The line goes away once nothing is due. A tap on it opens the To-do view on **Today**. Turn off **Show calendar events** for a widget with that line alone. One of the two always stays on.
+
 | Setting | Default | Notes |
 | --- | --- | --- |
 | Corner | First free corner | Displays in the first available corner. |
 | Color | White | Applies to the times and titles. |
 | Events shown | 3 | How many coming events it lists, 1 to 5. |
 | Days shown | Today | How far ahead it looks: Today, Today and tomorrow or Next 7 days. |
+| Show calendar events | On | Lists the coming events of the calendar. |
+| Show to-do items | Off | Adds a line with how many to-do items are due today and overdue. |
 | Show all-day events | On | Turn this off to list only events with a start time. |
 | Colored dots | Off | Marks each event with a small dot in its calendar's color instead of the pictures. Night mode always uses the dots. |
 
@@ -338,10 +348,10 @@ Displays a single Home Assistant entity in a display corner over any mode except
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| Entity | None | Selected by entity name or ID via the picker. The widget remains hidden until assigned. |
+| Entity | None | Selected by entity name or ID via the picker. The widget remains hidden until assigned. An `image` entity shows its picture. |
 | Name | Empty | Custom label displayed under the value. If left empty, the default Home Assistant entity name displays. |
 | Displayed value | State | Selects whether to display the primary entity state or a specific attribute value. |
-| Visible states | Empty | A comma separated list of values. The widget only shows when its value matches one of them, such as `Open` or `on`. The list matches the displayed value or the raw Home Assistant value and ignores case. Leave it empty to always show the widget. |
+| Visible states | Empty | A comma separated list of values. The widget only shows when its value matches one of them, such as `Open` or `on`. Prefix a value with `!` to hide matching states instead, such as `!none, !unavailable`. Every entry matches against both the displayed value and the raw Home Assistant value while ignoring case. Leave it empty to always show the widget. |
 | Corner | First free corner | Displays in the first available corner. |
 | Color | White | Applies to icon, value, and label text. |
 | Show name | On | Disabling this hides the bottom label, displaying only the icon and value. |
@@ -350,6 +360,8 @@ Displays a single Home Assistant entity in a display corner over any mode except
 The widget hides completely, vignette included, while the value is blank. A text sensor that clears when an alert ends takes the widget with it and brings it back with the next alert. Unknown and Unavailable still display.
 
 Entity formatting matches At a Glance rules: custom Home Assistant icons display when set (falling back to domain defaults), numeric states round to configured precision with units, and state strings convert to clean text. Values update in real time over a live Home Assistant subscription and persist through brief network drops.
+
+Pick an `image` entity to show its picture instead, such as a guest Wi-Fi QR code or a logo. **Name** appears centered under the picture while **Show name** is on. The picture takes 15% of the screen's width. **Scale** and **Global widget scaling** change that up to a maximum of 20%. A tall picture is limited to 40% of the screen's height. A new picture in Home Assistant replaces the one on screen. If Home Assistant is unavailable, the last picture stays up. In the Clock screensaver's Night mode the picture takes the night color. **Displayed value**, **Visible states** and **Show icon** do not apply to pictures and are hidden for an `image` entity.
 
 ## Brightness
 
@@ -367,7 +379,7 @@ The screensaver pauses when another application takes the foreground. The idle t
 
 **Use a black screen instead** uses the same countdown, including schedule overrides, to cover the app with a plain black screen at zero brightness. It keeps the panel powered on and does not need Device admin permission. Widgets, timers, notifications and Now Playing stay hidden until the screen wakes. Touch restores the dashboard and its brightness. Detection follows the existing dismiss switches, including **Only when screen is off** and **Wake to screensaver**. A detection picked under **Wake to screensaver** restores the configured screensaver and starts a fresh countdown. With **Touch** picked, the first touch does the same and a second touch opens the dashboard.
 
-The screensaver holds a CPU wake lock while active, preventing Android's system display timeout from turning off the screen. **Turn screen off after** powers off the display panel after the screensaver has been running for a set duration. Both the global setting and schedule overrides range from 1 to 60 minutes in 1-minute increments. Set the value to 0 to disable panel power off. Powering off the display panel requires the **Device admin** permission (**Settings > Device > Permissions Manager**). If this permission is missing, a warning is logged and the panel remains powered on.
+The screensaver holds a CPU wake lock while active, preventing Android's system display timeout from turning off the screen. **Turn screen off after** powers off the display panel after the screensaver has been running for a set duration. Both the global setting and schedule overrides range from 1 to 120 minutes in 1-minute increments. Set the value to 0 to disable panel power off. Powering off the display panel requires the **Device admin** permission (**Settings > Device > Permissions Manager**). If this permission is missing, a warning is logged and the panel remains powered on.
 
 Android automatically arms the lock screen when display admin power-off is called, regardless of whether a PIN is configured. Waking a panel to an active lock screen causes the display to turn off again seconds later while the kiosk remains paused underneath. To prevent this, Kiosk Satellite automatically clears unsecured lock screens (swipe-to-unlock screens without PINs, patterns, or passwords) upon waking. On Android 10 and newer, clearing lock screens requires the **Display over other apps** permission. Secured lock screens are left intact. The kiosk waits behind them until someone unlocks the device, unless **Show over lock screen** is on under **Screen & Audio > Screen**, which shows the dashboard on top of them. Fire OS 8 strictly blocks non-Amazon apps from clearing lock screens, requiring a specific ADB setting change and reboot (see [Amazon Fire tablets](fire.md)). Kiosks configured to turn off display panels operate best with lock screens disabled entirely.
 
@@ -397,7 +409,7 @@ A standard schedule uses two entries: a photo slideshow at normal brightness sta
 
 Widget and At a glance overrides control [widgets](#widgets) and the [At a Glance](#at-a-glance) row per schedule block. Setting an override to Default follows global configurations, while setting it to Off suppresses those overlays during that schedule window. Overrides cannot enable widgets that have not been configured globally. Schedule edits made while a screensaver is active take effect live.
 
-**Show Now Playing next to the screensaver** controls the music display for each schedule entry. **Default** follows the global **Show alongside screensaver** setting. **On** requests the shared layout when Now Playing is enabled and has a track to show. **Off** hides Now Playing entirely during those hours and prevents playback from launching it automatically. Music keeps playing. This lets a nighttime screensaver keep its own brightness and dismissal rules even when **Override screensaver brightness** is enabled for shared layouts. The override updates live when you edit the schedule or cross a scheduled start time, including midnight.
+**Show Now Playing next to the screensaver** controls the music display for each schedule entry. **Default** follows the global **Show alongside screensaver** setting. **On** requests the shared layout when Now Playing is on screen with a track to show. **Off** hides Now Playing entirely during those hours and prevents playback from launching it automatically. Music keeps playing. This lets a nighttime screensaver keep its own brightness and dismissal rules even when **Override screensaver brightness** is enabled for shared layouts. The override updates live when you edit the schedule or cross a scheduled start time, including midnight.
 
 ## Motion Detection
 
@@ -430,12 +442,73 @@ Core operational rules:
 * **Voice interactions pause face detection.** Face and motion analysis pause from the moment a wake word triggers until Voice Satellite finishes listening, ensuring voice interactions do not accidentally dismiss screensavers and freeing CPU cores for audio processing.
 * **Dismiss on motion takes priority.** When both motion and face detection are enabled, motion detection takes precedence and face detection remains idle. Disable Dismiss on motion to use face wake.
 * **Face detection requires ambient light.** Motion detection works in total darkness, whereas face detection requires sufficient light to resolve facial features. Use the [schedule](#schedule) feature to run Face detection during the day and Motion detection at night.
+* **Exposure follows the frames.** Some front cameras settle on a dark image even in a lit room. While face detection runs, the camera's exposure compensation goes up a step every couple of seconds when the frames are dark and back down when they are bright. Snapshots taken meanwhile use the same exposure. Each step is written to App Logs under `camera`, along with an `exposure limit` line when the frames are still dark at the highest compensation the camera offers.
 
 **Postpone screensaver on face** mirrors Postpone screensaver on motion: the camera monitors for faces between screensaver sessions, resetting the idle timeout clock whenever someone looks at the dashboard to keep the screen awake while being read. This requires Dismiss on face to be enabled and runs the camera continuously. Dismiss on motion retains priority over face postpone settings.
 
 To conserve system resources, the face detection model executes only when frame movement is detected. The lightweight motion grid evaluates frame changes first; if movement occurs or a face was recently detected, the face model runs at most twice per second on a single CPU core. On low-powered hardware, execution rates drop further so that face detection never exceeds roughly 20% of a single CPU core. An empty room incurs zero model inference overhead.
 
 Under [Lockdown Mode](kiosk.md), face events will neither dismiss nor postpone screensavers.
+
+### Ground Control Vision Match
+
+With [Face Recognition](vision-match.md#face-recognition) on Ground Control, the **Ground Control Vision Match** group on the Face Detection page sets whose face dismisses or postpones the screensaver. It works like **Answer** on the Voice Match page. The group also has the settings for a dark room.
+
+| Setting | What it does |
+| --- | --- |
+| Detect faces | **Anyone**, the default, counts any face looking at the kiosk. With **Allowed users on this kiosk**, only recognized users allowed on this kiosk under [Users & Roles](users.md) dismiss or postpone the screensaver. A visitor or an excluded profile looking at the kiosk doesn't. |
+| Only allowed users dismiss it | Shown on **Allowed users on this kiosk**. Off by default. Nothing at the kiosk but an allowed user's face dismisses the screensaver. See [Only allowed users dismiss it](#only-allowed-users-dismiss-it). |
+| Look for faces in the dark | Off by default. Checks for faces every second while the room is dark, even when nothing moves. Needs Face Detection on Ground Control. See [In the Dark](#in-the-dark). |
+| Face light | Off by default. Turns on a light when a face looking at the kiosk is too dark to recognize. See [In the Dark](#in-the-dark). |
+| Light | The light **Face light** turns on: **Screen light**, the default, or **Flashlight**. Only on devices with a camera flash. Other devices use the screen light. |
+| Screen light brightness | 25% by default. The brightest the screen light gets, from 5% to 100% of the screen's brightness. |
+| Screen light fade-in | 3 seconds by default. How long the screen light takes to reach its brightness, from 0 to 10 seconds. |
+
+A face counts once Ground Control recognizes it. That takes a look or two, so the screensaver is dismissed a little later than with Anyone. The kiosk looks up to 5 times a second while a face in view has no name yet and the screensaver is dismissed by the look that brings the name. An allowed user still counts when someone else is in view too. The group appears while Face Detection runs on Ground Control. Without Face Recognition it only has **Look for faces in the dark**.
+
+#### Only allowed users dismiss it
+
+With **Only allowed users dismiss it** on, the screensaver ends at the kiosk only when an allowed user looks at it.
+
+Some screensavers stay up when an allowed user looks at them: a full screen Now Playing with **Dismiss "Now Playing" on motion** off, or a lit screen with **Only when screen is off** on under Face Detection. Those take touches again while an allowed user is in view and for 10 seconds after, so that person can use the player's buttons or close it. Each touch in those 10 seconds starts them again. After that the screensaver is locked until an allowed user looks at it again.
+
+- **Ignored:** touch, the device's buttons including Back and Home, motion, proximity, the person sensor and anyone else's face. While locked the screensaver takes no touches, so its widgets, links and buttons do nothing and Now Playing has no close or library button. A touch on a black screen still brings the screensaver back.
+- **Gestures:** only Show fingers gestures run while an allowed user whose role permits **Gestures** is recognized in view. Claps and touch gestures do nothing while the screensaver is locked.
+- **Still dismisses it:** Kiosk Satellite's own features, such as a ringing alarm or timer, an intercom call or a camera view that opens for a doorbell, plus Home Assistant, the remote admin and the APIs.
+- **Motion:** faces are looked for even with **Dismiss on motion** on, since motion doesn't dismiss the screensaver.
+- **Without Face Recognition:** if Ground Control can't be reached or the camera is off, the screensaver stays locked and only Kiosk Satellite and Home Assistant can end it.
+
+A photo of an allowed user can be recognized as them. It keeps visitors from using the kiosk, not a determined person. See [Face Recognition Is Not Security](vision-match.md#face-recognition-is-not-security).
+
+#### In the Dark
+
+Two things get in the way of Face Detection and Face Recognition in a dark room. **Look for faces in the dark** and **Face light** each handle one.
+
+**Nobody is looked for.** The kiosk looks for faces when something moves in front of the camera. In a dark room the camera sees too little of a person standing still to count it as motion, so the screensaver stays up until they move a hand past the camera. With **Look for faces in the dark** on, the kiosk checks for faces every second while the camera's picture is dark, whether or not something moves. It is off by default because a kiosk in a dark room then sends a look to Ground Control every second all night. That is light work for a GPU. Leave it off on a kiosk whose Ground Control runs on a small computer such as a Raspberry Pi.
+
+A touch on a screensaver with **Only allowed users dismiss it** on also starts the looks at once and keeps them going for 5 seconds. This needs no setting.
+
+**A face is seen but not recognized.** A dark face scores lower against the enrolled one, so the name can take several seconds or never come. With **Face light** on, the kiosk turns on a light for that face until it is recognized. It needs Ground Control 2026.12.8 or later.
+
+**Light** picks the light:
+
+- **Screen light:** a warm white view fades in over the screensaver. **Screen light fade-in** sets how slowly and **Screen light brightness** how bright. It shows over every screensaver including **Black**, whose screen is raised to that brightness for the light and put back after. If the screen is already brighter, it stays as it is and the light stops at the same amount of light. The screen light only shows while a screensaver is up because a dashboard on screen already lights the face. Touches go through it to the screensaver.
+- **Flashlight:** the camera flash, also without a screensaver. On a wall-mounted tablet the flash is on the back, so its light reaches the face off the wall. The **Turn on flashlight** switch under **Settings > Camera** stays as it is. A flashlight that is already on stays on.
+
+The light comes on in two cases:
+
+- **Ground Control asks for it.** A face looks at the kiosk, is close (about a meter or less from a tablet), is dark, partly matches someone enrolled and still has no name after about a second. A guest gets no light. Most dark faces are named within a second, so the light stays off for them.
+- **Someone touches a screensaver that only allowed users dismiss while the camera's picture is dark.** In a room that dark the camera may see no face at all, so the touch is what says someone is there.
+
+Motion alone, someone walking by and a face far away or turned away never turn it on.
+
+The light goes off when someone is recognized, when the face that was looking at the kiosk has been gone for 2.5 seconds, when the screensaver is dismissed (screen light) and after 8 seconds at the latest. After a light that Ground Control asked for, it stays off for a minute so a face that is never recognized can't make it blink. A touch turns it on again at any time. A guided face capture and a ringing alarm or its sunrise get no light.
+
+Ground Control's vision session shows **Face light on** with the light used and keeps the frame it was turned on for.
+
+**Face light** and its three settings are per device and Fleet Management never syncs them, so a light can be on for a hallway kiosk and off for a bedroom one.
+
+To see the light as it is set, run the `faceLightPreview` command through the [Remote API](remote-api.md). It turns the light on for 8 seconds whatever is on screen.
 
 ### Camera Preview
 
@@ -449,6 +522,8 @@ Under [Lockdown Mode](kiosk.md), face events will neither dismiss nor postpone s
 
 The preview triggers exclusively when a face dismisses an active screensaver; it does not display for postpone events. The camera stream remains active during the preview window and releases immediately afterward unless Postpone screensaver on face is enabled. Enabling Camera Preview increases the analysis resolution from 320x240 to 640x480 to improve preview image clarity.
 
+With Face Recognition on Ground Control, a ring in the recognized person's color appears around the preview and their card slides out beside it. **Show arrivals** and **Show face actions** under **Settings > Ground Control > Vision Match** decide which cards show. See [Recognition Cards](vision-match.md#recognition-cards).
+
 ## Proximity Detection
 
 Proximity Detection uses the device's physical proximity sensor instead of the camera:
@@ -457,7 +532,7 @@ Proximity Detection uses the device's physical proximity sensor instead of the c
 * **Only when screen is off**: Keeps the visible screensaver up when something approaches. Once the display turns off, a new approach dismisses the screensaver and wakes the dashboard. Requires Dismiss on proximity.
 * **Postpone screensaver on proximity**: Monitors the sensor between screensaver sessions, resetting the idle timeout clock while an object remains close. Requires Dismiss on proximity. Proximity sensing incurs virtually zero power overhead as it relies on hardware interrupt lines.
 
-Proximity sensing requires no camera permissions and functions in complete darkness. However, hardware availability is limited: most kiosk-class tablets (such as Galaxy Tab devices, Fire tablets, and Echo Show hardware) lack physical proximity sensors. On unsupported devices, this setting appears disabled. While modern smartphones include proximity sensors, many use virtual "palm proximity" software sensors designed for phone calls that only trigger on direct screen contact. The settings page displays the reported sensor hardware name: physical infrared or time-of-flight sensors (such as STK3310, VCNL4040, or TMD2755) support hover detection at a few centimeters, whereas virtual "palm" or "touch" sensors do not. Some devices, such as the Sonoff NSPanel Pro and the Lenovo Smart Clock, report a raw reading that rises as something comes closer instead of a distance. Kiosk Satellite recognizes these and treats a clear rise over the resting reading as an approach, which on the NSPanel Pro reaches about 20 cm.
+Proximity sensing requires no camera permissions and functions in complete darkness. However, hardware availability is limited: most kiosk-class tablets (such as Galaxy Tab devices, Fire tablets, and Echo Show hardware) lack physical proximity sensors. On unsupported devices, this setting appears disabled. While modern smartphones include proximity sensors, many use virtual "palm proximity" software sensors designed for phone calls that only trigger on direct screen contact. The settings page displays the reported sensor hardware name: physical infrared or time-of-flight sensors (such as STK3310, VCNL4040, or TMD2755) support hover detection at a few centimeters, whereas virtual "palm" or "touch" sensors do not. Some devices, such as the Sonoff NSPanel Pro, the Lenovo Smart Clock and the Lenovo Smart Display 7, report a raw reading that rises as something comes closer instead of a distance. Kiosk Satellite recognizes these and treats a clear rise over the resting reading as an approach, which on the NSPanel Pro reaches about 20 cm. The Lenovo Smart Clock and Smart Display 7 also register their sensors a few seconds after boot. If they are missing when the app starts, Kiosk Satellite checks again for about a minute and leaves Dismiss on proximity as it was.
 
 Objects resting on the sensor when monitoring begins do not trigger an approach event, preventing tablet cases or mounts from causing continuous wake loops. While an object remains near the sensor, presence checks repeat every few seconds to hold off screensaver activation when Postpone is enabled. Repeat checks do not trigger wake events; only initial approach events dismiss the screensaver. Under [Lockdown Mode](kiosk.md), proximity events will neither dismiss nor postpone screensavers.
 
@@ -483,9 +558,9 @@ The toggles restrict dismissal, so the camera and sensors keep monitoring while 
 
 What a detection does once the display has turned off is decided by **Wake to screensaver** (see [Turning the Screen Off](#turning-the-screen-off)). A detection that is not picked there wakes the dashboard. A picked one only lights the panel and the screensaver carries on.
 
-The standard method for launching the screensaver is the idle timeout clock. Manual launch options include selecting **Start Screensaver** in the kiosk menu, triggering a mapped [gesture](gestures.md), toggling the ESPHome **Screensaver active** switch, or sending the `startScreensaver` command via the [remote API](remote-api.md) or [JavaScript API](js-api.md).
+The standard method for launching the screensaver is the idle timeout clock. Manual launch options include selecting **Start Screensaver** in [Quick Controls](drawer-menu.md), triggering a mapped [gesture](gestures.md), toggling the ESPHome **Screensaver active** switch or sending the `startScreensaver` command via the [remote API](remote-api.md) or [JavaScript API](js-api.md).
 
-Touch interactions instantly dismiss the screensaver and reset the idle clock. There are four exceptions. A tap on the left or right fifth of a photo slideshow with **Tap edges to change slides** on steps the slide instead (see [Slideshow behavior](#slideshow-behavior)). The [Celestial](#celestial) screensaver takes a double tap, since a drag there looks around the sky. The [Website](#website) and [Home Assistant Dashboard](#home-assistant-dashboard) screensavers take a double tap when their **Double tap to dismiss** is on. The [Calendar](#calendar) screensaver stays until its X button is pressed. The same applies to the screensaver panel while Now Playing is [shown alongside it](sendspin.md#full-screen-now-playing). Additional dismissal triggers include:
+Touch interactions instantly dismiss the screensaver and reset the idle clock. There are four exceptions. A tap on the left or right fifth of a photo slideshow with **Tap edges to change slides** on steps the slide instead (see [Slideshow behavior](#slideshow-behavior)). The [Celestial](#celestial) screensaver takes a double tap, since a drag there looks around the sky. The [Website](#website), [Home Assistant Dashboard](#home-assistant-dashboard) and [Immich Media](#immich-media) screensavers take a double tap when their **Double tap to dismiss** is on. The [Calendar](#calendar) screensaver stays until its X button is pressed. The same applies to the screensaver panel while Now Playing is [shown alongside it](sendspin.md#full-screen-now-playing). Additional dismissal triggers include:
 
 * **Wake Word**: Dismisses the screensaver immediately and pauses the idle clock for the entire voice turn so the display remains active during conversation.
 * **Camera Motion**: Triggers wake when Dismiss on motion is active.
@@ -494,17 +569,15 @@ Touch interactions instantly dismiss the screensaver and reset the idle clock. T
 * **Camera Views**: Opening a camera view dismisses the screensaver and pauses the idle timeout clock while the view remains open.
 * **Home Assistant Navigation**: Navigating via the Dashboard view select or `haNavigate` dismisses the screensaver to display the target view.
 * **DLNA Media**: Casting DLNA video or image media to the kiosk dismisses the screensaver and holds it off during playback. Background DLNA audio playback deliberately does not dismiss the screensaver.
-* **Media Player**: Active music playback holds off the screensaver unless the player's **"Now Playing" instead of the screensaver** mode is enabled, which renders a full screen Now Playing view during playback (see [Media Player](sendspin.md)).
+* **Media Player**: Active music playback holds off the screensaver unless **Show Now Playing on the screensaver** is enabled, which shows Now Playing full screen or alongside the screensaver during playback (see [Media Player](sendspin.md)).
 * **ESPHome Controls**: Toggling the **Screensaver** master switch off removes active screensavers. Toggling **Screensaver active** off or pressing **Postpone screensaver** dismisses active screensavers and re-arms the timeout clock.
-* **Hold Mode**: Activating Hold Mode in Home Assistant settings pins the current view, preventing screensaver activation, pausing dashboard view rotation, and suspending home return timers. Activating Hold Mode dismisses active screensavers, except a Now Playing view you opened yourself, which stays on screen. Hold Mode can be toggled from app settings, drawer notices, gestures, optional kiosk menu items, or the Hold mode switch in Home Assistant, with optional auto-expiry timers available.
+* **Hold Mode**: Activating Hold Mode in Home Assistant settings pins the current view, preventing screensaver activation, pausing dashboard view rotation and suspending home return timers. If you press **Start screensaver** in the remote admin while Hold Mode is on, a message says so. Activating Hold Mode dismisses active screensavers, except a Now Playing view you opened yourself, which stays on screen. Hold Mode can be toggled from app settings, gestures, optional Quick Controls items or the Hold mode switch in Home Assistant, with optional auto-expiry timers available.
 
 ## Around the Dashboard
 
 While a screensaver obscures the web page, the **Pause dashboard during screensaver** optimization (enabled by default) completely halts web view rendering. This produces the majority of screensaver power and thermal savings (see benchmark details in [Optimizations](optimizations.md)). Dim and Home Assistant Dashboard are the exceptions, as the dashboard remains visible.
 
 Automated dashboard view rotation pauses while a screensaver is active, resuming from its current position when dismissed. Conversely, the **Return to home dashboard view** timer continues running quietly behind screensavers, ensuring the kiosk resets to the primary home dashboard view overnight without illuminating the display. If the start URL has a hash, such as a Bubble Card popup address, the return lands on that view with the popup open. Under the Home Assistant Dashboard screensaver that return happens when the screensaver ends. Now Playing can land somewhere else with its [After dismissing](sendspin.md#full-screen-now-playing) setting.
-
-When using the Voice Satellite integration on the dashboard, the **Turn off the Voice Satellite screensaver** setting (enabled by default in Voice Satellite settings) automatically disables the web integration's internal screensaver to prevent software conflicts.
 
 ## At a Glance
 

@@ -9,8 +9,10 @@ import '../../core/events.dart';
 import '../../core/headless.dart';
 import '../../core/tls_identity.dart';
 import '../../core/manager.dart';
+import '../battery_saver/battery_saver_state.dart';
 import '../device_camera/camera_resolutions.dart';
 import '../kiosk/drawer_items.dart';
+import '../users/user_model.dart';
 import '../wake_word/pryon/pryon_catalog.dart';
 import 'definitions.dart';
 import '../plugins/plugin_players.dart';
@@ -33,6 +35,9 @@ class SettingsManager extends Manager {
   /// Installed plugins that offer a voice skin: `plugin:ID` to the plugin's
   /// name. Supplied by the plugin runtime.
   Map<String, String> Function() pluginVoiceSkins = () => const {};
+
+  /// The native dashboard skins plugins bring, by the Skin setting's value.
+  Map<String, String> Function() pluginDashboardSkins = () => const {};
   List<String>? _cameraStreamResolutions;
   List<String>? get cameraStreamResolutions => _cameraStreamResolutions;
   CameraStreamingCapabilities? _cameraStreamingCapabilities;
@@ -70,6 +75,41 @@ class SettingsManager extends Manager {
     bus.publish(SettingOptionsChanged(cameraRtspResolution.key));
   }
 
+  /// The displays apps can open on (issue #1942): the kiosk's own first,
+  /// under the empty key, then each connected one under its name. Set by
+  /// AppLauncherManager at start and whenever one is plugged or unplugged.
+  List<({String key, String name})> _launcherDisplays = const [];
+
+  void updateLauncherDisplays(List<({String key, String name})> displays) {
+    final was = _launcherDisplays.map((d) => '${d.key}\n${d.name}').join('\n');
+    final now = displays.map((d) => '${d.key}\n${d.name}').join('\n');
+    _launcherDisplays = List.unmodifiable(displays);
+    if (was != now) bus.publish(SettingOptionsChanged(launcherDisplay.key));
+  }
+
+  /// Whether the display saved for the App Launcher is not connected, so
+  /// apps open on the kiosk's own.
+  bool get launcherDisplayMissing {
+    final current = get(launcherDisplay);
+    return current.isNotEmpty &&
+        !_launcherDisplays.any((d) => d.key == current);
+  }
+
+  /// The kiosk's own display, each connected one, and the one saved when
+  /// it is unplugged.
+  List<String> _launcherDisplayOptions() {
+    final current = get(launcherDisplay);
+    return [
+      '',
+      for (final display in _launcherDisplays)
+        if (display.key.isNotEmpty) display.key,
+      if (launcherDisplayMissing) current,
+    ];
+  }
+
+  /// Latest Battery Saver Mode snapshot, updated by BatterySaverManager.
+  BatterySaverState batterySaverState = BatterySaverState.inactive;
+
   /// Each realtime provider's models and voices: fetched from it when the
   /// kiosk talks to it directly, else the ones built in (VoiceManager).
   final _realtimeCatalog =
@@ -84,6 +124,8 @@ class SettingsManager extends Manager {
     voiceRealtimeXaiVoice.key: ('xai', false),
     voiceRealtimeGeminiModel.key: ('gemini', true),
     voiceRealtimeGeminiVoice.key: ('gemini', false),
+    voiceRealtimeVercelModel.key: ('vercel', true),
+    voiceRealtimeVercelVoice.key: ('vercel', false),
   };
 
   void updateRealtimeCatalog(
@@ -142,6 +184,8 @@ class SettingsManager extends Manager {
       ? PryonCatalog.locales
       : def.key == micEchoCancellationMethod.key
       ? _echoMethodOptions()
+      : def.key == launcherDisplay.key
+      ? _launcherDisplayOptions()
       : _realtimeOptions(def) ??
             [
               for (final option in def.options ?? const <String>[])
@@ -154,6 +198,10 @@ class SettingsManager extends Manager {
               if (isVoiceSkinSetting(def.key)) ...{
                 ...pluginVoiceSkins().keys,
                 if (isPluginVoiceSkin(get(def))) get(def) as String,
+              },
+              if (def.key == nativeDashboardsTheme.key) ...{
+                ...pluginDashboardSkins().keys,
+                if (isPluginDashboardSkin(get(def))) get(def) as String,
               },
               if (def.key == librarySource.key) ...{
                 ...pluginLibraries().keys,
@@ -173,6 +221,15 @@ class SettingsManager extends Manager {
       ? cameraResolutionLabel(value)
       : def.key == voiceAmazonLocale.key
       ? PryonCatalog.localeLabel(value)
+      // A display reads as Android names it, the kiosk's own included.
+      : def.key == launcherDisplay.key
+      ? (value.isNotEmpty
+            ? value
+            : _launcherDisplays
+                      .where((d) => d.key.isEmpty)
+                      .map((d) => d.name)
+                      .firstOrNull ??
+                  'Built-in Screen')
       // Model ids read as they are; voices are names.
       : _realtimeLists[def.key] != null && value.isNotEmpty
       ? (_realtimeLists[def.key]!.$2
@@ -187,6 +244,11 @@ class SettingsManager extends Manager {
                 : isVoiceSkinSetting(def.key)
                 ? pluginVoiceSkins()[value] ??
                       (isPluginVoiceSkin(value)
+                          ? 'Unavailable plugin skin'
+                          : null)
+                : def.key == nativeDashboardsTheme.key
+                ? pluginDashboardSkins()[value] ??
+                      (isPluginDashboardSkin(value)
                           ? 'Unavailable plugin skin'
                           : null)
                 : def.key == librarySource.key
@@ -253,10 +315,23 @@ class SettingsManager extends Manager {
           name: 'exportConfig',
           description:
               'Full configuration for backup or cloning: every setting '
-              '(secrets included) plus the page\'s localStorage.',
-          handler: (_) async {
+              '(secrets included), the page\'s localStorage and the native '
+              'dashboards.',
+          params: const {
+            'dashboards':
+                'include the native dashboards and their background image '
+                '(default true)',
+          },
+          handler: (p) async {
             // Browser-owned; fails harmlessly when no page is up.
             final local = await commands.execute('getLocalStorage', const {});
+            final withDashboards = p['dashboards'] != false;
+            final boards = withDashboards
+                ? await commands.execute('nativeDashboardsBackup', const {})
+                : null;
+            final background = withDashboards
+                ? await commands.execute('dashboardBackgroundBackup', const {})
+                : null;
             return CommandResult.ok({
               'kind': 'kiosk-satellite-config',
               'version': 1,
@@ -267,6 +342,10 @@ class SettingsManager extends Manager {
               'exportedAt': DateTime.now().toIso8601String(),
               'settings': export(withSecrets: true),
               if (local.ok && local.data is String) 'localStorage': local.data,
+              if (boards != null && boards.ok)
+                'nativeDashboards': (boards.data as Map)['dashboards'],
+              if (background != null && background.ok)
+                'dashboardBackground': background.data,
             });
           },
         ),
@@ -286,6 +365,10 @@ class SettingsManager extends Manager {
                 'Voice Satellite selection; false leaves it (and the '
                 'satellite entity setting) alone so this device answers as '
                 'its own satellite (default true)',
+            'importDashboards':
+                "put the backup's native dashboards, each in place of the "
+                'one with its id. In a fleet that shares dashboards they are '
+                'saved on the leader and reach every kiosk (default false)',
           },
           secretParams: const {'config'},
           handler: (p) async {
@@ -304,6 +387,7 @@ class SettingsManager extends Manager {
             }
             final adoptIdentity = p['adoptIdentity'] != false;
             final importLocal = p['importLocalStorage'] != false;
+            final importDashboards = p['importDashboards'] == true;
             // Whether this device was still unconfigured, read before the
             // import flips it: it decides the permission pass below.
             final firstSetup = get(startUrl).isEmpty;
@@ -312,13 +396,6 @@ class SettingsManager extends Manager {
             // along (issues #25, #136); see shedImportedIdentity.
             if (!adoptIdentity) {
               await shedImportedIdentity(map);
-            }
-            // Same idea for the satellite: the entity selection lives in
-            // the page's localStorage plus this seed setting, and two
-            // devices answering as one assist_satellite displace each
-            // other mid-turn.
-            if (!importLocal) {
-              map.remove(haSatelliteEntity.key);
             }
             // Backups from builds before the Camera section carry motion
             // detection but no camera master switch; enable the camera for
@@ -345,6 +422,31 @@ class SettingsManager extends Manager {
             final prompts = firstSetup && !Headless.active;
             final heldStartUrl = prompts ? map.remove(startUrl.key) : null;
             var applied = await import(map);
+            // The gallery background the settings name, kept on this
+            // device, and the dashboards when asked for, before the start
+            // page loads one of them.
+            final background = config['dashboardBackground'];
+            if (background is Map &&
+                get(nativeDashboardsBackgroundImage).isNotEmpty) {
+              // Keeping it makes the image the background: the kind the
+              // backup chose stays.
+              final kind = get(nativeDashboardsBackground);
+              await commands.execute('dashboardBackgroundRestore', {
+                'name': background['name'],
+                'data': background['data'],
+              });
+              await set(nativeDashboardsBackground, kind);
+            }
+            Map<String, Object?>? dashboards;
+            final boards = config['nativeDashboards'];
+            if (importDashboards && boards is List && boards.isNotEmpty) {
+              final r = await commands.execute('nativeDashboardsRestore', {
+                'dashboards': boards,
+              });
+              dashboards = r.ok
+                  ? (r.data as Map).cast<String, Object?>()
+                  : {'error': r.error};
+            }
             // A stale backup can carry Immich credentials with the
             // validated flag off (exported after something reset it).
             // The user's remedy was a manual re-validate that a machine
@@ -421,6 +523,7 @@ class SettingsManager extends Manager {
               return CommandResult.ok({
                 'applied': applied,
                 'pendingSetup': heldStartUrl != null,
+                'dashboards': ?dashboards,
               });
             }
             // The imported start URL should be what ends up on screen.
@@ -428,7 +531,10 @@ class SettingsManager extends Manager {
               await commands.execute('loadUrl', {'url': get(startUrl)});
             }
             log.info(name, 'imported configuration ($applied settings)');
-            return CommandResult.ok({'applied': applied});
+            return CommandResult.ok({
+              'applied': applied,
+              'dashboards': ?dashboards,
+            });
           },
         ),
       );
@@ -439,28 +545,20 @@ class SettingsManager extends Manager {
   /// back to the default — so a rename in place has to be rewritten once,
   /// here, before anything reads it.
   Future<void> _migrate() async {
-    // Native Voice Satellite: a kiosk that already runs Voice Satellite in
-    // the dashboard (a satellite assigned) keeps doing so until its owner
-    // migrates; every other install starts native. Written once, the first
-    // time this version starts, so a later assignment never flips it.
-    if (_prefs.get(_prefix + voiceRuntime.key) == null) {
-      final assigned =
-          (_prefs.get(_prefix + haSatelliteEntity.key) as String? ?? '')
-              .trim()
-              .isNotEmpty;
-      await _prefs.setString(
-        _prefix + voiceRuntime.key,
-        assigned ? 'dashboard' : 'native',
-      );
-      log.info(
-        name,
-        'Voice Satellite runtime set to ${assigned ? 'dashboard' : 'native'}',
-      );
-    }
-    // The calendar and alarms used to follow Android's clock. They keep
-    // what they showed and are the user's to change from here on. Written
-    // once, so a fresh install starts on the device's clock too.
-    for (final clock in [calendarClock24h, alarmsClock24h]) {
+    await _prefs.remove('${_prefix}voice.runtime');
+    await _prefs.remove('${_prefix}ha.satellite_entity');
+    await _prefs.remove('${_prefix}wake_word.prefer_fp32');
+    await _prefs.remove('${_prefix}wake_word.resume_timeout_seconds');
+    await _prefs.remove('${_prefix}vs.native_pipeline');
+    // The calendar, alarms and the camera stream's time used to follow
+    // Android's clock. They keep what they showed and are the user's to
+    // change from here on. Written once, so a fresh install starts on the
+    // device's clock too.
+    for (final clock in [
+      calendarClock24h,
+      alarmsClock24h,
+      cameraRtspDateTime24h,
+    ]) {
       if (_prefs.get(_prefix + clock.key) == null) {
         await _prefs.setBool(
           _prefix + clock.key,
@@ -564,25 +662,8 @@ class SettingsManager extends Manager {
     // one design now, so the rows are gone and stored values with them.
     await _prefs.remove('${_prefix}launcher.layout');
     await _prefs.remove('${_prefix}launcher.show_icons');
-    // The locked kiosk offered every launcher app before it had its own
-    // list (issue #1067). Seeded once with all of them, so the quick menu
-    // keeps what it offered and later additions wait to be allowed.
-    if (_prefs.get(_prefix + kioskAllowedApps.key) == null) {
-      var packages = const <Object?>[];
-      try {
-        final apps = jsonDecode(get(launcherApps));
-        if (apps is List) {
-          packages = [
-            for (final app in apps)
-              if (app is Map && app['package'] is String) app['package'],
-          ];
-        }
-      } catch (_) {}
-      await _prefs.setString(
-        _prefix + kioskAllowedApps.key,
-        jsonEncode(packages),
-      );
-    }
+    await _migrateLegacyKioskToGuestRole();
+    await _seedDefaultAdminUser();
     // The kiosk menu's rows each had their own Show in the kiosk menu
     // switch before Drawer menu items decided them all (issue #1194).
     // Seeded once from those switches, in the menu's old order, and the
@@ -690,12 +771,46 @@ class SettingsManager extends Manager {
       await _prefs.setString('${_prefix}sendspin.player_source', source);
       log.info(name, 'migrated sendspin.player_source = $source');
     }
+    // Show TV and line-in was a switch on the Sonos page and one on the
+    // Music Assistant page, and is one setting for every source now. A
+    // kiosk keeps what the switch of the source it follows said.
+    final retiredInputs = {
+      for (final key in sendspinRetiredInputs.values)
+        key: _prefs.get(_prefix + key),
+    };
+    if (retiredInputs.values.any((value) => value != null)) {
+      final shown = sendspinInputsFromRetired(
+        _prefs.getString('${_prefix}sendspin.player_source') ?? '',
+        retiredInputs,
+      );
+      if (shown != null &&
+          _prefs.get(_prefix + sendspinShowInputs.key) == null) {
+        await _prefs.setBool(_prefix + sendspinShowInputs.key, shown);
+      }
+      for (final key in retiredInputs.keys) {
+        await _prefs.remove(_prefix + key);
+      }
+      log.info(name, 'migrated ${sendspinShowInputs.key} ($shown)');
+    }
     // The wake word master switch is retired (hidden, forced on): with the
     // switch gone from the UI, a stored false would strand detection off
     // with no way back, so it is rewritten once.
     if (_prefs.get('${_prefix}wake_word.enabled') == false) {
       await _prefs.setBool('${_prefix}wake_word.enabled', true);
       log.info(name, 'migrated wake_word.enabled to always-on');
+    }
+    // Snooze length was a pick of 5 to 30 minutes and is now a slider of
+    // 1 to 60 (issue #1585). The stored pick carries straight over.
+    final snoozeKey = _prefix + alarmsSnoozeMinutes.key;
+    final snooze = _prefs.get(snoozeKey);
+    if (snooze is String) {
+      final minutes = snoozeMinutesFrom(snooze);
+      if (minutes == null) {
+        await _prefs.remove(snoozeKey);
+      } else {
+        await _prefs.setInt(snoozeKey, minutes);
+      }
+      log.info(name, 'migrated $snoozeKey ($snooze)');
     }
     // "Fill the screen" was a switch in the four photo modes and is now a
     // choice of how far a photo may be cropped. The switch on is what
@@ -756,6 +871,17 @@ class SettingsManager extends Manager {
       await _prefs.remove(fullScreenKey);
       log.info(name, 'migrated screen.full_screen ($fullScreen)');
     }
+    // Prefer MSE over WebRTC merged into Prefer HLS over WebRTC: the camera
+    // view plays a Go2RTC camera over Go2RTC's HLS where the WebView player
+    // used MSE. A kiosk that preferred MSE keeps its Go2RTC cameras on HLS
+    // first.
+    final preferMseKey = '${_prefix}camera.prefer_mse';
+    final preferMse = _prefs.get(preferMseKey);
+    if (preferMse is bool) {
+      if (preferMse) await _prefs.setBool(_prefix + cameraPreferHls.key, true);
+      await _prefs.remove(preferMseKey);
+      log.info(name, 'migrated camera.prefer_mse ($preferMse)');
+    }
     // Assistant 2 got its own skin (issue #1121). Its turns keep the skin
     // they wore before.
     const skin2Migration = 'voice.skin_2.migrated';
@@ -773,13 +899,84 @@ class SettingsManager extends Manager {
     // dropped once, so every install starts on the full screen view.
     const timerPillsMigration = 'voice.timer_pills_off.migrated';
     if (internal(timerPillsMigration).isEmpty) {
-      if (_prefs.get(_prefix + voiceTimerPills.key) != null) {
-        await _prefs.remove(_prefix + voiceTimerPills.key);
+      if (_prefs.get(_prefix + timersRetiredPillsKey) != null) {
+        await _prefs.remove(_prefix + timersRetiredPillsKey);
         log.info(name, 'moved timers to the full screen view on upgrade');
       }
       await setInternal(timerPillsMigration, '1');
     }
+    // Show timers as pills was a switch and is now Show timers as, a pick
+    // of the full screen view, the pills or nothing (issue #1808). A kiosk
+    // with the pills on keeps them. It runs after the drop above, which
+    // takes a switch stored before the pills became opt in.
+    final pillsKey = _prefix + timersRetiredPillsKey;
+    final pills = _prefs.get(pillsKey);
+    if (pills is bool) {
+      if (_prefs.get(_prefix + timersDisplay.key) == null) {
+        await _prefs.setString(
+          _prefix + timersDisplay.key,
+          timersDisplayFromSwitch(pills),
+        );
+      }
+      await _prefs.remove(pillsKey);
+      log.info(
+        name,
+        'migrated $timersRetiredPillsKey -> ${timersDisplay.key} ($pills)',
+      );
+    }
+
+    // Consolidate Ground Control Vision Match and Voice Match people pickers
+    // into Users & Roles: Kiosk Mode PIN skip and Lockdown Mode face unlock
+    // become booleans, Screensaver Detect faces and Voice Match Answer migrate
+    // 'people'/'recognized' to 'allowed', and retired per-feature people lists
+    // are dropped.
+    for (final def in [kioskFaceSkipPin, lockdownFaceDisable]) {
+      final raw = _prefs.get(_prefix + def.key);
+      if (raw is String) {
+        final on = raw == 'people';
+        await _prefs.setBool(_prefix + def.key, on);
+        log.info(name, 'migrated ${def.key} ($raw -> $on)');
+      }
+    }
+    for (final def in [screensaverFaceWho, voiceMatchPolicy]) {
+      final raw = _prefs.get(_prefix + def.key);
+      if (raw == 'people' || raw == 'recognized') {
+        await _prefs.setString(_prefix + def.key, 'allowed');
+        log.info(name, 'migrated ${def.key} ($raw -> allowed)');
+      }
+    }
+    for (final retired in const [
+      'gestures.face_who',
+      'gestures.face_people',
+      'screensaver.glance_face_who',
+      'screensaver.glance_face_people',
+      'kiosk.face_people',
+      'lockdown.face_people',
+      'screensaver.face_people',
+      'voice_match.people',
+    ]) {
+      if (_prefs.get(_prefix + retired) != null) {
+        await _prefs.remove(_prefix + retired);
+        log.info(name, 'removed retired setting $retired');
+      }
+    }
   }
+
+  /// Voice Satellite is on and this kiosk runs it: the microphone, the
+  /// wake word and the Assist satellite in Home Assistant. Off for a
+  /// companion screen, which only shows another kiosk's voice sessions.
+  bool get voiceSatelliteOn => get(voiceEnabled) && !companionScreen;
+
+  /// Voice Satellite is on as a companion screen ([voiceCompanionMode]).
+  /// Never on a device without a screen: it only invites companion
+  /// screens.
+  bool get companionScreen =>
+      !Headless.active && get(voiceEnabled) && get(voiceCompanionMode);
+
+  /// Something can start the wake word engine: the native satellite while
+  /// it is on. With Voice Satellite off or on a companion screen nothing
+  /// listens.
+  bool get wakeWordInUse => get(wakeWordEnabled) && voiceSatelliteOn;
 
   T get<T>(SettingDef<T> def) {
     final raw = _prefs.get(_prefix + def.key);
@@ -839,7 +1036,14 @@ class SettingsManager extends Manager {
       'set ${def.key}${def.secret ? '' : ' = $value'}'
       '${source == null ? '' : ' [$source]'}',
     );
-    bus.publish(SettingChanged(key: def.key, value: value, previous: previous));
+    bus.publish(
+      SettingChanged(
+        key: def.key,
+        value: value,
+        previous: previous,
+        source: source,
+      ),
+    );
   }
 
   /// Internal string value with no settings row (state, not preference).
@@ -908,6 +1112,42 @@ class SettingsManager extends Manager {
       key = sendspinFullscreenLayout.key;
       value = sendspinLayoutFromSwitch(value);
     }
+    // A backup, a fleet leader or an API caller from before Show timers as
+    // replaced Show timers as pills still sends the switch. A batch that
+    // carries the pick itself already says it all.
+    if (key == timersRetiredPillsKey && value is bool) {
+      if (batch[timersDisplay.key] is String) return true;
+      key = timersDisplay.key;
+      value = timersDisplayFromSwitch(value);
+    }
+    // A backup, a fleet leader or an API caller from before Prefer MSE over
+    // WebRTC merged into Prefer HLS over WebRTC still sends it. On, it puts
+    // HLS first, as the stored setting's migration does. Off says nothing
+    // about Home Assistant cameras, and it wins over an off Prefer HLS in
+    // the same batch whatever the order.
+    if (key == 'camera.prefer_mse' && value is bool) {
+      if (!value) return true;
+      key = cameraPreferHls.key;
+    }
+    if (key == cameraPreferHls.key &&
+        value == false &&
+        batch['camera.prefer_mse'] == true) {
+      return true;
+    }
+    // A backup, a fleet leader or an API caller from before Show TV and
+    // line-in became one setting still sends the Sonos page's switch and
+    // the Music Assistant page's. The one of the source this device
+    // follows sets it, as the stored setting's migration does.
+    if (sendspinRetiredInputs.containsValue(key) && value is bool) {
+      final following = batch[sendspinPlayerSource.key];
+      final shown = sendspinInputsFromRetired(
+        following is String ? following : get(sendspinPlayerSource),
+        {key: value},
+      );
+      if (shown == null) return true;
+      key = sendspinShowInputs.key;
+      value = shown;
+    }
     // A backup, a fleet leader or an API caller from before Full screen
     // became a switch per bar still sends it; it sets both.
     if (key == 'screen.full_screen' && value is bool) {
@@ -939,6 +1179,12 @@ class SettingsManager extends Manager {
     if (def.key == screensaverScreenOffWakeToScreensaver.key && value is bool) {
       value = wakeToScreensaverFromSwitch(value);
     }
+    // A backup or a fleet leader from before the snooze slider still sends
+    // the pick as a string.
+    if (def.key == alarmsSnoozeMinutes.key && value is String) {
+      value = snoozeMinutesFrom(value);
+      if (value == null) return false;
+    }
     if (validate(def, value, batch: batch) != null) return false;
     switch (def.type) {
       case SettingType.boolean when value is bool:
@@ -952,9 +1198,13 @@ class SettingsManager extends Manager {
               (optionsFor(def).contains(value) ||
                   (def.key == cameraRtspResolution.key &&
                       isCameraStreamResolution(value)) ||
+                  // A display by name, connected right now or not.
+                  def.key == launcherDisplay.key ||
                   (def.key == screensaverMode.key &&
                       isPluginScreensaver(value)) ||
                   (isVoiceSkinSetting(def.key) && isPluginVoiceSkin(value)) ||
+                  (def.key == nativeDashboardsTheme.key &&
+                      isPluginDashboardSkin(value)) ||
                   (def.key == librarySource.key &&
                       PluginPlayers.isPick(value))):
         await set(def, value, source: source);
@@ -1022,13 +1272,19 @@ class SettingsManager extends Manager {
         if (def.hidden || deviceHiddenKeys.contains(def.key)) 'hidden': true,
         if (def.multiline) 'multiline': true,
         if (def.linksTo != null) 'linksTo': def.linksTo,
+        if (def.groundControl != null) 'groundControl': def.groundControl,
         if (def.placeholder != null) 'placeholder': def.placeholder,
         if (def.options != null) 'options': optionsFor(def),
         if (def.key == cameraRtspResolution.key)
           'notice': cameraResolutionNotice,
+        if (def.key == launcherDisplay.key && launcherDisplayMissing)
+          'notice': launcherDisplayMissingNotice,
         if (def.optionLabels != null)
           'optionLabels': {
             ...?def.optionLabels,
+            if (def.key == launcherDisplay.key)
+              for (final option in optionsFor(def))
+                option: optionLabel(def, option)!,
             if (def.key == cameraRtspResolution.key)
               for (final size in optionsFor(def))
                 size: cameraResolutionLabel(size),
@@ -1041,6 +1297,7 @@ class SettingsManager extends Manager {
                 !pluginScreensavers().containsKey(get(def)))
               get(def) as String: 'Unavailable plugin screensaver',
             if (isVoiceSkinSetting(def.key)) ...pluginVoiceSkins(),
+            if (def.key == nativeDashboardsTheme.key) ...pluginDashboardSkins(),
             if (def.key == librarySource.key) ...pluginLibraries(),
             if (def.key == voiceAmazonLocale.key)
               for (final locale in PryonCatalog.locales)
@@ -1048,6 +1305,10 @@ class SettingsManager extends Manager {
             if (isVoiceSkinSetting(def.key) &&
                 isPluginVoiceSkin(get(def)) &&
                 !pluginVoiceSkins().containsKey(get(def)))
+              get(def) as String: 'Unavailable plugin skin',
+            if (def.key == nativeDashboardsTheme.key &&
+                isPluginDashboardSkin(get(def)) &&
+                !pluginDashboardSkins().containsKey(get(def)))
               get(def) as String: 'Unavailable plugin skin',
           },
         // Number ranges: with min+max present the remote renders a
@@ -1097,6 +1358,10 @@ class SettingsManager extends Manager {
     // follows the original's leader.
     final importedFleetId = map[fleetId.key];
     map.removeWhere((k, _) => k.startsWith('fleet.'));
+    // So are companion screens, the mode included: the other kiosks know
+    // the original by its id, and which screen shows which kiosk is a
+    // choice for each device.
+    map.removeWhere((k, _) => companionSettings.contains(k));
     if (importedFleetId is String &&
         importedFleetId.isNotEmpty &&
         get(fleetId) == importedFleetId) {
@@ -1105,6 +1370,8 @@ class SettingsManager extends Manager {
     }
     final importedName = map.remove(deviceName.key);
     final importedPlayer = map.remove(sendspinClientId.key);
+    final importedSendspinIdentity = map.remove(sendspinIdentityState.key);
+    map.remove(sendspinRequirePairing.key);
     final importedNode = map.remove(esphomeNodeName.key);
     final importedHost = map.remove(deviceHostname.key);
     if (importedName is String &&
@@ -1112,10 +1379,17 @@ class SettingsManager extends Manager {
         get(deviceName) == importedName) {
       await set(deviceName, '');
     }
-    if (importedPlayer is String &&
-        importedPlayer.isNotEmpty &&
-        get(sendspinClientId) == importedPlayer) {
+    final inheritedSendspin =
+        (importedPlayer is String &&
+            importedPlayer.isNotEmpty &&
+            get(sendspinClientId) == importedPlayer) ||
+        (importedSendspinIdentity is String &&
+            importedSendspinIdentity.isNotEmpty &&
+            get(sendspinIdentityState) == importedSendspinIdentity);
+    if (inheritedSendspin) {
       await set(sendspinClientId, '');
+      await set(sendspinIdentityState, '');
+      await set(sendspinRequirePairing, false);
     }
     if (importedNode is String &&
         importedNode.isNotEmpty &&
@@ -1129,8 +1403,165 @@ class SettingsManager extends Manager {
     }
   }
 
-  /// [source] names who the batch came from on the log lines: a backup
-  /// import by default, the fleet leader for a push.
+  static const _retiredClassicAndKioskKeys = [
+    'nav.style',
+    'browser.pull_to_refresh',
+    'browser.pull_to_refresh_clear_cache',
+    'kiosk.disable_pull_to_refresh',
+  ];
+
+  static const _legacyGuestKioskKeys = [
+    'kiosk.disable_gestures',
+    'kiosk.disable_glance_actions',
+    'kiosk.allow_dashboard',
+    'kiosk.allow_ha_kiosk',
+    'kiosk.allow_camera',
+    'kiosk.allow_intercom',
+    'kiosk.allow_alarms',
+    'kiosk.allow_timers',
+    'kiosk.allow_calendar',
+    'kiosk.allow_todo',
+    'kiosk.allow_music_library',
+    'kiosk.allow_music',
+    'kiosk.allow_sendspin_player',
+    'kiosk.allow_screensaver',
+    'kiosk.allow_hold',
+    'kiosk.allow_lockdown',
+    'kiosk.allow_battery_saver',
+    'kiosk.allow_theme',
+    'kiosk.allow_apps',
+    'kiosk.allowed_apps',
+  ];
+
+  RolePermissions _guestPermsFromLegacyMap(
+    Object? Function(String key) read, {
+    required String rawLauncherApps,
+  }) {
+    bool flag(String k, bool def) => (read(k) as bool?) ?? def;
+    final disableGestures = flag('kiosk.disable_gestures', false);
+    final disableGlance = flag('kiosk.disable_glance_actions', false);
+    final allowHaKiosk = flag('kiosk.allow_ha_kiosk', true);
+    final allowCamera = flag('kiosk.allow_camera', true);
+    final allowIntercom = flag('kiosk.allow_intercom', true);
+    final allowAlarms = flag('kiosk.allow_alarms', true);
+    final allowTimers = flag('kiosk.allow_timers', true);
+    final allowCalendar = flag('kiosk.allow_calendar', true);
+    final allowTodo = flag('kiosk.allow_todo', true);
+    final allowMusicLibrary = flag('kiosk.allow_music_library', true);
+    final allowMusic = flag('kiosk.allow_music', true);
+    final allowPlayer = flag('kiosk.allow_sendspin_player', true);
+    final allowScreensaver = flag('kiosk.allow_screensaver', true);
+    final allowHold = flag('kiosk.allow_hold', true);
+    final allowLockdown = flag('kiosk.allow_lockdown', true);
+    final allowBatterySaver = flag('kiosk.allow_battery_saver', true);
+    final allowTheme = flag('kiosk.allow_theme', true);
+    final allowApps = flag('kiosk.allow_apps', true);
+
+    List<String>? allowedApps;
+    final rawAllowed = read('kiosk.allowed_apps');
+    if (rawAllowed is String) {
+      try {
+        final parsedAllowed = [
+          for (final item in (jsonDecode(rawAllowed) as List))
+            if (item is String && item.trim().isNotEmpty) item.trim(),
+        ];
+        final launcherPkgs = <String>{};
+        final rawApps = jsonDecode(rawLauncherApps);
+        if (rawApps is List) {
+          for (final app in rawApps) {
+            if (app is Map && app['package'] is String) {
+              final pkg = (app['package'] as String).trim();
+              if (pkg.isNotEmpty) launcherPkgs.add(pkg);
+            }
+          }
+        }
+        if (launcherPkgs.isNotEmpty &&
+            !launcherPkgs.every(parsedAllowed.toSet().contains)) {
+          allowedApps = parsedAllowed;
+        }
+      } catch (_) {}
+    }
+
+    return RolePermissions.guestDefault.copyWith(
+      haKioskMode: allowHaKiosk
+          ? RoleHaKioskMode.inherit
+          : RoleHaKioskMode.enabled,
+      media: allowMusicLibrary || allowMusic || allowPlayer,
+      musicLibrary: allowMusicLibrary,
+      musicAssistantWeb: allowMusic,
+      alarmsTimers: allowAlarms || allowTimers,
+      alarmsManage: allowAlarms,
+      calendarTodo: allowCalendar || allowTodo,
+      cameras: allowCamera,
+      intercom: allowIntercom,
+      apps: allowApps,
+      allowedApps: allowedApps,
+      controls:
+          allowScreensaver ||
+          allowHold ||
+          allowLockdown ||
+          allowBatterySaver ||
+          allowTheme,
+      gestures: !disableGestures,
+      glanceActions: !disableGlance,
+    );
+  }
+
+  Future<void> _migrateLegacyKioskToGuestRole() async {
+    final hasLegacyKiosk =
+        _prefs.get('${_prefix}kiosk.enabled') == true ||
+        _legacyGuestKioskKeys.any((k) => _prefs.get('$_prefix$k') != null);
+    if (hasLegacyKiosk && _prefs.get(_prefix + usersRoles.key) == null) {
+      final guestPerms = _guestPermsFromLegacyMap(
+        (k) => _prefs.get('$_prefix$k'),
+        rawLauncherApps: get(launcherApps),
+      );
+      final roles = [
+        for (final r in KioskRole.defaultRoles)
+          if (r.isGuestRole) r.copyWith(permissions: guestPerms) else r,
+      ];
+      await _prefs.setString(_prefix + usersRoles.key, encodeRoles(roles));
+      log.info(name, 'migrated legacy Kiosk Mode permissions into Guest role');
+    }
+    for (final k in [..._legacyGuestKioskKeys, ..._retiredClassicAndKioskKeys]) {
+      await _prefs.remove('$_prefix$k');
+    }
+  }
+
+  Future<void> _seedDefaultAdminUser() async {
+    const seededKey = 'users.default_admin.seeded';
+    if (internal(seededKey).isNotEmpty) return;
+    final existingUsers = decodeUsers(get(usersDirectory));
+    if (existingUsers.isEmpty) {
+      await _prefs.setString(
+        _prefix + usersDirectory.key,
+        encodeUsers(const [KioskUser.defaultAdmin]),
+      );
+      if (_prefs.get(_prefix + usersDefaultProfile.key) == null) {
+        await _prefs.setString(
+          _prefix + usersDefaultProfile.key,
+          defaultAdminUserId,
+        );
+      }
+      log.info(name, 'seeded default Admin user');
+    } else if (_prefs.get(_prefix + usersDefaultProfile.key) == null) {
+      final roles = decodeRoles(get(usersRoles));
+      bool isAdminRole(String roleId) =>
+          roles.where((r) => r.id == roleId).firstOrNull?.permissions.admin ??
+          (roleId == adminRoleId);
+      final firstAdmin = existingUsers
+          .where((u) => isAdminRole(u.roleId))
+          .firstOrNull;
+      if (firstAdmin != null) {
+        await _prefs.setString(
+          _prefix + usersDefaultProfile.key,
+          firstAdmin.id,
+        );
+      }
+    }
+    await setInternal(seededKey, '1');
+  }
+
   Future<int> import(
     Map<String, Object?> config, {
     String source = 'import',
@@ -1148,12 +1579,24 @@ class SettingsManager extends Manager {
           applied++;
         }
       }
+      if (!config.containsKey(usersRoles.key) &&
+          _legacyGuestKioskKeys.any(config.containsKey)) {
+        final guestPerms = _guestPermsFromLegacyMap(
+          (k) => config[k],
+          rawLauncherApps: config[launcherApps.key] is String
+              ? config[launcherApps.key] as String
+              : get(launcherApps),
+        );
+        final currentRoles = decodeRoles(get(usersRoles));
+        final updatedRoles = [
+          for (final r in currentRoles)
+            if (r.isGuestRole) r.copyWith(permissions: guestPerms) else r,
+        ];
+        await set(usersRoles, encodeRoles(updatedRoles), source: source);
+        applied++;
+      }
       return applied;
     } finally {
-      // The bus delivers SettingChanged asynchronously, so listeners for
-      // this batch can still be running when the loop ends; hold the flag
-      // through a generous settle window rather than dropping it on a
-      // microtask boundary nobody can reason about.
       unawaited(
         Future<void>.delayed(
           const Duration(seconds: 1),

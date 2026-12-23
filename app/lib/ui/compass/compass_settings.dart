@@ -10,270 +10,8 @@ import '../dashboard_view_picker.dart';
 import '../kit.dart';
 import 'compass_controller.dart';
 
-/// Settings > Navigation's rows that no plain setting row can draw: the
-/// two style cards and the layout editor. The remote admin draws the same
-/// in compass.js.
-
-/// Classic or Compass, as two cards with a picture of each.
-class CompassStyleRow extends StatelessWidget {
-  const CompassStyleRow({
-    super.key,
-    required this.container,
-    required this.onChanged,
-  });
-
-  final AppContainer container;
-  final VoidCallback onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final strings = l10n(context);
-    final value = container.settings.get(defs.navStyle);
-    Future<void> pick(String v) async {
-      if (v == value) return;
-      await container.settings.setFromJson(defs.navStyle.key, v);
-      onChanged();
-    }
-
-    final classic = _StyleChoice(
-      title: strings.navigationClassic,
-      hint: strings.compassClassicViewHint,
-      picture: const _ClassicPicture(),
-      selected: value == 'classic',
-      onTap: () => pick('classic'),
-    );
-    final compass = _StyleChoice(
-      title: strings.navigationCompass,
-      hint: strings.compassCompassHint,
-      picture: const _CompassPicture(),
-      selected: value == 'compass',
-      onTap: () => pick('compass'),
-    );
-    return LayoutBuilder(
-      builder: (context, box) {
-        final wide = box.maxWidth >= 560;
-        final cards = wide
-            ? IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: 14,
-                  children: [
-                    Expanded(child: classic),
-                    Expanded(child: compass),
-                  ],
-                ),
-              )
-            : Column(spacing: 10, children: [classic, compass]);
-        final theme = Theme.of(context);
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              cards,
-              // What Compass switches off. The rows themselves stay,
-              // greyed out (SettingDef.offWhen).
-              if (value == 'compass') ...[
-                const SizedBox(height: 12),
-                Text(
-                  strings.compassOffNote,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _StyleChoice extends StatelessWidget {
-  const _StyleChoice({
-    required this.title,
-    required this.hint,
-    required this.picture,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String title;
-  final String hint;
-  final Widget picture;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Semantics(
-      selected: selected,
-      button: true,
-      child: Material(
-        color: selected
-            ? scheme.primaryContainer.withValues(alpha: 0.45)
-            : scheme.surfaceContainerLow,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-          side: BorderSide(
-            color: selected ? scheme.primary : scheme.outlineVariant,
-            width: selected ? 2 : 1,
-          ),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              spacing: 14,
-              children: [
-                SizedBox(width: 92, height: 60, child: picture),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        title,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        hint,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Icon(
-                  selected
-                      ? Icons.radio_button_checked
-                      : Icons.radio_button_unchecked,
-                  color: selected ? scheme.secondary : scheme.outline,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// A screen with the drawer pulled out over the dashboard.
-class _ClassicPicture extends StatelessWidget {
-  const _ClassicPicture();
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    Widget bar(double w, Color c) => Container(
-      height: 4,
-      width: w,
-      decoration: BoxDecoration(
-        color: c,
-        borderRadius: BorderRadius.circular(2),
-      ),
-    );
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 30,
-            decoration: BoxDecoration(
-              color: scheme.surfaceContainerHigh,
-              borderRadius: const BorderRadius.horizontal(
-                left: Radius.circular(8),
-              ),
-            ),
-            padding: const EdgeInsets.all(6),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: 5,
-              children: [
-                bar(16, scheme.outline),
-                bar(12, scheme.outlineVariant),
-                bar(14, scheme.outlineVariant),
-              ],
-            ),
-          ),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.all(6),
-              child: GridView.count(
-                crossAxisCount: 2,
-                mainAxisSpacing: 4,
-                crossAxisSpacing: 4,
-                childAspectRatio: 1.4,
-                physics: const NeverScrollableScrollPhysics(),
-                children: [
-                  for (var i = 0; i < 4; i++)
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: scheme.surfaceContainerHigh,
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Five views in a cross, the center one lit.
-class _CompassPicture extends StatelessWidget {
-  const _CompassPicture();
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    Widget cell(bool lit) => Container(
-      width: 18,
-      height: 12,
-      decoration: BoxDecoration(
-        color: lit ? scheme.primary : scheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(3),
-      ),
-    );
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          spacing: 3,
-          children: [
-            cell(false),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              spacing: 3,
-              children: [cell(false), cell(true), cell(false)],
-            ),
-            cell(false),
-          ],
-        ),
-      ),
-    );
-  }
-}
+/// Settings > Navigation's Compass layout editor. The remote admin draws the
+/// same in compass.js.
 
 // ── The layout editor ────────────────────────────────────────────────
 
@@ -839,8 +577,81 @@ class _CompassViewDialogState extends State<_CompassViewDialog> {
             compassCameraViews(c).firstOrNull?.id ??
             '');
 
+  /// The native dashboards, by name, for the native dashboard row.
+  List<({String path, String title})> get _natives => [
+    for (final d in c.nativeDashboards.dashboards.value.values)
+      (path: d.path, title: d.title),
+  ]..sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
+
+  /// The native dashboard picked: the one being replaced while the kiosk
+  /// still has it. Otherwise the first the layout does not hold yet. One
+  /// that is gone is not in the list to pick, so it would be saved again
+  /// unseen (issue #1785).
+  late String _native = _startNative();
+
+  String _startNative() {
+    final natives = _natives;
+    final replacing = widget.replacing;
+    if (replacing != null &&
+        replacing.isNative &&
+        natives.any((d) => d.path == replacing.path)) {
+      return replacing.path;
+    }
+    return natives
+            .where(
+              (d) => !widget.layout.holds(
+                CompassView('native_dashboard', path: d.path),
+              ),
+            )
+            .firstOrNull
+            ?.path ??
+        natives.firstOrNull?.path ??
+        '';
+  }
+
+  /// Whether the native dashboard picked is in the layout already, in
+  /// another place than the one being replaced.
+  bool get _nativeTaken {
+    final picked = CompassView('native_dashboard', path: _native);
+    return picked != widget.replacing && widget.layout.holds(picked);
+  }
+
+  List<({String id, String label})> get _pluginViews => [
+    for (final v in c.pluginViews.enabledViews)
+      (id: v.id, label: c.pluginViews.pickerLabel(v)),
+  ]..sort((a, b) => a.label.toLowerCase().compareTo(b.label.toLowerCase()));
+
+  late String _pluginView = _startPluginView();
+
+  String _startPluginView() {
+    final views = _pluginViews;
+    final replacing = widget.replacing;
+    if (replacing != null &&
+        replacing.isPluginView &&
+        views.any((v) => v.id == replacing.id)) {
+      return replacing.id;
+    }
+    return views
+            .where(
+              (v) => !widget.layout.holds(
+                CompassView('plugin_view', id: v.id),
+              ),
+            )
+            .firstOrNull
+            ?.id ??
+        views.firstOrNull?.id ??
+        '';
+  }
+
+  bool get _pluginViewTaken {
+    final picked = CompassView('plugin_view', id: _pluginView);
+    return picked != widget.replacing && widget.layout.holds(picked);
+  }
+
   bool _taken(String kind) =>
       kind != 'dashboard' &&
+      kind != 'native_dashboard' &&
+      kind != 'plugin_view' &&
       kind != widget.replacing?.kind &&
       widget.layout.holds(CompassView(kind));
 
@@ -848,7 +659,7 @@ class _CompassViewDialogState extends State<_CompassViewDialog> {
   /// stands for.
   String get _home =>
       dashboardPathOfUrl(
-        c.browser.startUrl,
+        c.browser.pageStartUrl,
         c.homeAssistant.baseUrl,
         pages: c.homeAssistant.customPages,
       ) ??
@@ -876,6 +687,8 @@ class _CompassViewDialogState extends State<_CompassViewDialog> {
     final strings = l10n(context);
     return switch (kind) {
       'dashboard' => strings.compassKindDashboard,
+      'native_dashboard' => strings.compassKindNativeDashboard,
+      'plugin_view' => strings.compassKindPluginView,
       'camera' => strings.drawerCameraView,
       _ => compassViewLabel(context, c, CompassView(kind, id: 'x')),
     };
@@ -885,12 +698,20 @@ class _CompassViewDialogState extends State<_CompassViewDialog> {
     null => null,
     'dashboard' => _pathTaken ? null : CompassView('dashboard', path: _path),
     'camera' => _camera.isEmpty ? null : CompassView('camera', id: _camera),
+    'native_dashboard' =>
+      _native.isEmpty || _nativeTaken
+          ? null
+          : CompassView('native_dashboard', path: _native),
+    'plugin_view' =>
+      _pluginView.isEmpty || _pluginViewTaken
+          ? null
+          : CompassView('plugin_view', id: _pluginView),
     final kind => CompassView(kind),
   };
 
   Future<void> _pickDashboard() async {
     final controllerHome = dashboardPathOfUrl(
-      c.browser.startUrl,
+      c.browser.pageStartUrl,
       c.homeAssistant.baseUrl,
       pages: c.homeAssistant.customPages,
     );
@@ -909,7 +730,7 @@ class _CompassViewDialogState extends State<_CompassViewDialog> {
     final strings = l10n(context);
     final theme = Theme.of(context);
     final home = dashboardPathOfUrl(
-      c.browser.startUrl,
+      c.browser.pageStartUrl,
       c.homeAssistant.baseUrl,
       pages: c.homeAssistant.customPages,
     );
@@ -934,6 +755,18 @@ class _CompassViewDialogState extends State<_CompassViewDialog> {
                       ? strings.compassKindTaken
                       : strings.compassKindDashboardHint,
                 )
+              : kind == 'native_dashboard'
+              ? Text(
+                  _kind == 'native_dashboard' && _nativeTaken
+                      ? strings.compassKindTaken
+                      : strings.compassKindNativeDashboardHint,
+                )
+              : kind == 'plugin_view'
+              ? Text(
+                  _kind == 'plugin_view' && _pluginViewTaken
+                      ? strings.compassKindTaken
+                      : strings.compassKindPluginViewHint,
+                )
               : null,
           // The dialog's own margin on the left. The icons sit further in,
           // clear of the edge and in line with the dashboard field's chevron.
@@ -952,6 +785,24 @@ class _CompassViewDialogState extends State<_CompassViewDialog> {
           ),
         );
       }
+      // Which native dashboard, of the kiosk's.
+      if (kind == 'native_dashboard' && _kind == 'native_dashboard') {
+        final natives = _natives;
+        rows.add(
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+            child: KsDropdown<String>(
+              expand: true,
+              value: natives.any((d) => d.path == _native) ? _native : null,
+              items: [
+                for (final d in natives)
+                  DropdownMenuItem(value: d.path, child: Text(d.title)),
+              ],
+              onChanged: (v) => setState(() => _native = v ?? _native),
+            ),
+          ),
+        );
+      }
       final views = compassCameraViews(c);
       if (kind == 'camera' && _kind == 'camera' && views.length > 1) {
         rows.add(
@@ -965,6 +816,25 @@ class _CompassViewDialogState extends State<_CompassViewDialog> {
                   DropdownMenuItem(value: v.id, child: Text(v.name)),
               ],
               onChanged: (v) => setState(() => _camera = v ?? _camera),
+            ),
+          ),
+        );
+      }
+      if (kind == 'plugin_view' && _kind == 'plugin_view') {
+        final pluginViews = _pluginViews;
+        rows.add(
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+            child: KsDropdown<String>(
+              expand: true,
+              value: pluginViews.any((v) => v.id == _pluginView)
+                  ? _pluginView
+                  : null,
+              items: [
+                for (final v in pluginViews)
+                  DropdownMenuItem(value: v.id, child: Text(v.label)),
+              ],
+              onChanged: (v) => setState(() => _pluginView = v ?? _pluginView),
             ),
           ),
         );

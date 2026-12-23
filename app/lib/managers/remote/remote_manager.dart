@@ -18,6 +18,7 @@ import '../../core/headless.dart';
 import '../../core/command_registry.dart';
 import '../../core/events.dart';
 import '../../core/manager.dart';
+import '../../l10n/generated/ui_strings.dart';
 import '../intercom/intercom_routes.dart';
 import '../settings/definitions.dart' as defs;
 import '../settings/settings_manager.dart';
@@ -111,6 +112,7 @@ class RemoteManager extends Manager {
   final _subscribedClients = <WebSocketChannel>{};
   final _pendingSettings = <String>{};
   final _pendingTopics = <String>{};
+  final _pendingTopicResults = <String, Map<String, Object?>>{};
   Timer? _updatesTimer;
   bool _statsReading = false;
   Set<String> _observedTopics = {};
@@ -125,6 +127,9 @@ class RemoteManager extends Manager {
   String? _indexHtml;
   Uint8List? _indexGzip;
   Future<void>? _adminBundle;
+  Timer? _bundleIdleTimer;
+
+  static const _bundleIdleDuration = Duration(minutes: 5);
 
   /// The SPA's stylesheet and ES modules, keyed by file name under
   /// `assets/remote-ui/static/`, discovered from the asset manifest so a
@@ -185,6 +190,30 @@ class RemoteManager extends Manager {
           }
           return CommandResult.ok(
             _auth.issueToken(ttl: AuthStore.maxTtl, claims: {'fleet': leader}),
+          );
+        },
+      ),
+    );
+
+    // Minted by a leader for each follower its fleet shares native
+    // dashboards with: it opens only the leader's dashboard endpoints, for
+    // that follower's changes, and only while the follower is in the fleet
+    // with a profile that shares them (the fleet sync manager checks).
+    commands.register(
+      Command(
+        name: 'issueFleetMemberToken',
+        description:
+            "A bearer token good only for this leader's native dashboard "
+            'endpoints, naming the follower it was minted for (the fleet '
+            'sync manager sends it with each push that carries dashboards).',
+        params: const {'member': "The follower's kiosk id"},
+        handler: (p) async {
+          final member = '${p['member'] ?? ''}';
+          if (member.isEmpty) {
+            return const CommandResult.fail('member required');
+          }
+          return CommandResult.ok(
+            _auth.issueToken(ttl: AuthStore.maxTtl, claims: {'member': member}),
           );
         },
       ),
@@ -503,6 +532,9 @@ class RemoteManager extends Manager {
     _syncObservers();
     _updatesTimer?.cancel();
     _updatesTimer = null;
+    _bundleIdleTimer?.cancel();
+    _bundleIdleTimer = null;
+    _evictAdminBundle();
     _pendingSettings.clear();
     _pendingTopics.clear();
     // Released before the close, and forced: turning remote management off
@@ -681,6 +713,8 @@ class RemoteManager extends Manager {
 
     if (path.startsWith('api/intercom/')) return _intercomRoutes(request);
 
+    if (path.startsWith('api/companion/')) return _companionRoute(request);
+
     // Shared timers between kiosks, before the password like the intercom's
     // knock: a kiosk has no session on the kiosks it shares with. The
     // receiving kiosk's Show shared timers switch is the gate.
@@ -722,6 +756,18 @@ class RemoteManager extends Manager {
         return _json(403, {'error': 'fleet token'});
       }
     }
+    // A member token is a follower's, for this leader's native dashboard
+    // endpoints alone.
+    final member = _auth.claimsOf(token)?['member'];
+    if (member != null && !path.startsWith('api/fleet/dashboards')) {
+      return _json(403, {'error': 'fleet member token'});
+    }
+    if (path.startsWith('api/fleet/dashboards')) {
+      if (member is! String || member.isEmpty) {
+        return _json(403, {'error': 'a fleet member token only'});
+      }
+      return _memberDashboards(request, member);
+    }
 
     switch ((request.method, path)) {
       case ('GET', 'api/info'):
@@ -737,7 +783,11 @@ class RemoteManager extends Manager {
       // The full backup: settings with secrets plus the page's
       // localStorage — strictly bearer-gated like everything else here.
       case ('GET', 'api/config/export'):
-        final exported = await commands.execute('exportConfig', const {});
+        // The fleet export asks for its followers without their native
+        // dashboards (dashboards=0).
+        final exported = await commands.execute('exportConfig', {
+          'dashboards': request.url.queryParameters['dashboards'] != '0',
+        });
         return exported.ok
             ? _json(200, (exported.data as Map).cast<String, Object?>())
             : _json(500, {'error': exported.error});
@@ -761,6 +811,9 @@ class RemoteManager extends Manager {
           'config': body,
           'adoptIdentity': flag('adoptIdentity'),
           'importLocalStorage': flag('importLocalStorage'),
+          // Off unless asked for: on a fleet member it reaches the leader.
+          'importDashboards':
+              request.url.queryParameters['importDashboards'] == '1',
         });
         return _json(imported.ok ? 200 : 400, imported.toJson());
       case ('GET', 'api/commands'):
@@ -821,6 +874,14 @@ class RemoteManager extends Manager {
       // uploaded can be checked before anything happens on the device.
       case ('POST', 'api/update/upload'):
         final r = await commands.execute('receiveUploadedUpdate', {
+          'stream': request.read(),
+          'length': request.contentLength,
+        });
+        return _json(r.ok ? 200 : 400, r.toJson());
+      // An image for the native dashboards' background, the raw body.
+      case ('POST', 'api/dashboards/background'):
+        final r = await commands.execute('dashboardBackgroundUpload', {
+          'name': request.url.queryParameters['name'] ?? '',
           'stream': request.read(),
           'length': request.contentLength,
         });
@@ -1068,11 +1129,6 @@ class RemoteManager extends Manager {
     final adopt = request.url.queryParameters['adoptIdentity'];
     if (adopt == '0' || adopt == 'false') {
       await _settings.shedImportedIdentity(body);
-      // A settings dump carries no localStorage, so this seed setting is
-      // the only carrier of the Voice Satellite selection here, and two
-      // devices answering as one assist_satellite displace each other
-      // mid-turn.
-      body.remove(defs.haSatelliteEntity.key);
     }
     final applied = await _settings.import(body);
     return _json(200, {'applied': applied});
@@ -1122,6 +1178,34 @@ class RemoteManager extends Manager {
     'api/commands/installUploadedApk',
   };
 
+  /// A fleet member's native dashboard calls: a look to see that this
+  /// leader answers (GET), a change (POST) and a delete (POST .../delete).
+  Future<Response> _memberDashboards(Request request, String member) async {
+    final path = request.url.path;
+    final CommandResult r;
+    switch ((request.method, path)) {
+      case ('GET', 'api/fleet/dashboards'):
+        r = await commands.execute('fleetDashboardPing', {'member': member});
+      case ('POST', 'api/fleet/dashboards'):
+        final body = await _body(request);
+        if (body == null) return _json(400, {'error': 'invalid JSON'});
+        r = await commands.execute('fleetDashboardSave', {
+          ...body,
+          'member': member,
+        });
+      case ('POST', 'api/fleet/dashboards/delete'):
+        final body = await _body(request);
+        if (body == null) return _json(400, {'error': 'invalid JSON'});
+        r = await commands.execute('fleetDashboardDelete', {
+          ...body,
+          'member': member,
+        });
+      default:
+        return Response.notFound('not found');
+    }
+    return _json(r.ok ? 200 : 409, r.toJson());
+  }
+
   /// One invitation per client every few seconds: the endpoint is public.
   final _inviteAt = <String, DateTime>{};
 
@@ -1136,6 +1220,70 @@ class RemoteManager extends Manager {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Companion screens, before the password like Fleet's invitation: the
+  /// kiosks have no session on each other. An invitation waits on the
+  /// screen and decides nothing by itself, and the stream opens only for
+  /// the nonce of an invitation this kiosk sent.
+  Future<Response> _companionRoute(Request request) async {
+    final path = request.url.path;
+    final ip = _clientIp(request);
+    if (path == 'api/companion/identity' && request.method == 'GET') {
+      final r = await commands.execute('companionIdentity', const {});
+      return r.ok
+          ? _json(200, (r.data as Map).cast<String, Object?>())
+          : _json(503, {'error': r.error});
+    }
+    if (path == 'api/companion/invite' && request.method == 'POST') {
+      final last = _inviteAt[ip];
+      final now = DateTime.now();
+      if (last != null && now.difference(last) < const Duration(seconds: 3)) {
+        return _json(429, {'error': 'too many invitations'});
+      }
+      _inviteAt[ip] = now;
+      final body = await _body(request);
+      if (body == null) return _json(400, {'error': 'invalid JSON'});
+      final r = await commands.execute('companionInviteReceived', {
+        ...body,
+        // Where it really came from, whatever the body says.
+        'address': ip,
+      });
+      return _json(r.ok ? 200 : 400, r.toJson());
+    }
+    if (path.startsWith('api/companion/invite/') && request.method == 'GET') {
+      final r = await commands.execute('companionInvitePoll', {
+        'nonce': path.substring('api/companion/invite/'.length),
+      });
+      return _json(200, (r.data as Map?)?.cast<String, Object?>() ?? {});
+    }
+    if ((path == 'api/companion/leave' || path == 'api/companion/left') &&
+        request.method == 'POST') {
+      final body = await _body(request);
+      if (body == null) return _json(400, {'error': 'invalid JSON'});
+      final r = await commands.execute(
+        path.endsWith('left') ? 'companionLeft' : 'companionLeave',
+        body,
+      );
+      return _json(r.ok ? 200 : 404, r.toJson());
+    }
+    if (path == 'api/companion/stream') {
+      final id = request.url.queryParameters['id'] ?? '';
+      final verified = await commands.execute('companionStreamVerify', {
+        'id': id,
+        'nonce': request.url.queryParameters['nonce'] ?? '',
+        'address': ip,
+      });
+      if (!verified.ok) return _json(403, {'error': 'refused'});
+      return webSocketHandler(pingInterval: const Duration(seconds: 15), (
+        WebSocketChannel channel,
+        String? protocol,
+      ) {
+        // In-process: the channel rides the command's parameters.
+        commands.execute('companionAttach', {'id': id, 'channel': channel});
+      })(request);
+    }
+    return Response.notFound('not found');
   }
 
   static String _clientIp(Request request) =>
@@ -1266,6 +1414,7 @@ class RemoteManager extends Manager {
         _wsTopics.remove(channel);
         _subscribedClients.remove(channel);
         _syncObservers();
+        if (_wsClients.isEmpty && _adminBundle != null) _armBundleIdleTimer();
       }
 
       channel.stream.listen(
@@ -1428,8 +1577,7 @@ class RemoteManager extends Manager {
         if (key.startsWith('ha.') ||
             key.startsWith('wake_word.') ||
             key.startsWith('audio.') ||
-            key.startsWith('web.') ||
-            key.startsWith('vs.'))
+            key.startsWith('web.'))
           'voice',
         // haStatus reports whether a URL and token are configured.
         if (key == 'ha.url' || key == 'ha.token') 'ha',
@@ -1472,6 +1620,11 @@ class RemoteManager extends Manager {
       _ => const <String>{},
     };
     _pendingTopics.addAll(topics.where(_hasTopic));
+    if (event is RemoteStatusChanged &&
+        event.results != null &&
+        _hasTopic(event.topic)) {
+      _pendingTopicResults[event.topic] = event.results!;
+    }
     if (event is SettingChanged && _hasTopic('settings')) {
       _pendingSettings.add(event.key);
     }
@@ -1495,7 +1648,12 @@ class RemoteManager extends Manager {
         if (RemoteObservations.covers(topic)) {
           _observations.poke(topic);
         } else {
-          _broadcast({'type': 'update', 'topic': topic}, topic: topic);
+          final results = _pendingTopicResults.remove(topic);
+          _broadcast({
+            'type': 'update',
+            'topic': topic,
+            'results': ?results,
+          }, topic: topic);
         }
       }
       _pendingTopics.clear();
@@ -1506,7 +1664,26 @@ class RemoteManager extends Manager {
 
   /// API traffic never loads the admin assets. Overlapping page and static
   /// requests share one load, including the existing missing-asset fallback.
-  Future<void> _ensureAdminBundle() => _adminBundle ??= _loadAdminBundle();
+  Future<void> _ensureAdminBundle() {
+    _armBundleIdleTimer();
+    return _adminBundle ??= _loadAdminBundle();
+  }
+
+  void _armBundleIdleTimer() {
+    _bundleIdleTimer?.cancel();
+    _bundleIdleTimer = Timer(_bundleIdleDuration, () {
+      _bundleIdleTimer = null;
+      if (_wsClients.isEmpty) _evictAdminBundle();
+    });
+  }
+
+  void _evictAdminBundle() {
+    _adminBundle = null;
+    _indexHtml = null;
+    _indexGzip = null;
+    _staticFiles.clear();
+    _staticGzip.clear();
+  }
 
   Future<void> _loadAdminBundle() async {
     // The admin SPA: index.html plus the ES modules and stylesheet under
@@ -1530,6 +1707,13 @@ class RemoteManager extends Manager {
         files[key.substring(prefix.length)] = bytes;
         hashed.add(bytes);
       }
+      final compressedCatalogs = await UiStrings.loadCompressedCatalogs(
+        _assetBundle,
+      );
+      for (final entry in compressedCatalogs.entries) {
+        hashed.add(utf8.encode(entry.key));
+        hashed.add(entry.value);
+      }
       final version = md5
           .convert(hashed.takeBytes())
           .toString()
@@ -1552,11 +1736,14 @@ class RemoteManager extends Manager {
         );
       }
       final page = index.replaceAll('__KSV__', version);
-      // Off the UI isolate: deflating the bundle takes a noticeable slice
-      // of a low-end panel's core, and the kiosk keeps drawing meanwhile.
-      final gzipped = await Isolate.run(
-        () => _gzipAll({...files, _indexKey: utf8.encode(page)}),
-      );
+      // Off the UI isolate, inflate the catalogs and deflate the static bundle
+      // so the kiosk keeps drawing without dropping frames on low-end panels.
+      final (catalogsJs, gzipped) = await Isolate.run(() {
+        final js = UiStrings.encodeCatalogsJsFromCompressed(compressedCatalogs);
+        final all = {...files, 'catalogs.js': js, _indexKey: utf8.encode(page)};
+        return (js, _gzipAll(all));
+      });
+      files['catalogs.js'] = catalogsJs;
       // Publish only the complete bundle so a failed load exposes no partial files.
       _staticFiles.addAll(files);
       _indexHtml = page;
@@ -1717,6 +1904,7 @@ class RemoteManager extends Manager {
   Future<void> dispose() async {
     _tlsRestart?.cancel();
     _certificateCheck?.cancel();
+    _bundleIdleTimer?.cancel();
     await _syncQueue;
     _statsTimer?.cancel();
     _observations.dispose();

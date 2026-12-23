@@ -28,7 +28,7 @@ The only update-related permission that requires manual user intervention is **I
 | Camera | Powers camera motion detection, image snapshots, and dashboard pages requesting camera access. |
 | Notifications | Displays the ongoing status notification for the Kiosk Satellite Service. This is a runtime prompt on Android 13 and newer; older versions allow it automatically. The background service functions fine without it, but its status notification will remain hidden. |
 | Unrestricted battery | Essential for every installation (voice enabled or not). It prevents Android from killing Home Assistant and ESPHome background connections when the screen is off. |
-| Display over other apps | Allows the app to pull itself back to the foreground following a crash, an update, or a wake word trigger while another app is open. It also powers the full screen Lockdown shield, allows the App Launcher's **Return automatically** feature to monitor touches in secondary apps, and serves as a fallback for **Screen on** if the hardware ignores standard wake locks. |
+| Display over other apps | Allows the app to pull itself back to the foreground following a crash, an update, or a wake word trigger while another app is open. It also powers the full screen Lockdown shield, allows the App Launcher's **Return automatically** feature to monitor touches in secondary apps, shows the App Launcher's return button over them, and serves as a fallback for **Screen on** if the hardware ignores standard wake locks. |
 | Modify system settings | Allows the app to adjust the panel's actual hardware brightness rather than simply dimming the application window. |
 | All files access | Grants access to the root directory in the built-in File Manager. Without it, the File Manager is restricted to the app's own internal storage folder. This applies to Android 11 and newer; older versions rely on standard storage permissions. |
 | Usage access | Enables the ESPHome **Foreground app** sensor to identify whichever application is currently visible on screen. Without it, the sensor will only report Kiosk Satellite while it is in front. |
@@ -112,7 +112,7 @@ The service holds two system locks while the screen is off:
 1. A high-performance Wi-Fi lock to maintain network connectivity (see the Android 14 note below).
 2. A CPU wake lock while the display is dark, ensuring keepalive timers fire on schedule rather than waiting for OS interrupts.
 
-The CPU wake lock is managed by a single setting: **Keep the CPU awake while the screen is off** (enabled by default). You should only disable this option on devices running strictly on battery power.
+The CPU wake lock is managed by **Keep the CPU awake while the screen is off** (enabled by default). If your device runs on battery power, use [Battery Saver Mode](battery-saver.md) under **Settings > Device > Battery Saver Mode** to release multicast, Wi-Fi, CPU and audio locks and pause background features when idle.
 
 Navigating to **Settings > Device > Kiosk Satellite Service** displays live service diagnostics both on the device and in the remote admin. This page indicates whether the service is running, details its foreground exemption status, lists its active foreground service types, tracks both system locks, and displays which permissions are currently required:
 * **Unrestricted battery** (always required)

@@ -238,6 +238,11 @@ void main() {
       await settle();
       expect(configurations.last['dateTimeBackground'], true);
       expect(identical(stream, activeStream), true);
+      final clock = settings.get(defs.cameraRtspDateTime24h);
+      await settings.set(defs.cameraRtspDateTime24h, !clock);
+      await settle();
+      expect(configurations.last['dateTime24h'], !clock);
+      expect(identical(stream, activeStream), true);
       await settings.set(defs.cameraRtspDateTime, false);
       await settle();
       expect(configurations.last['dateTime'], false);
@@ -403,14 +408,19 @@ void main() {
       await settle();
       expect(stream?['faces'], true);
       expect(stream?['fingers'], true);
+      // Lockdown Mode holds the hand looks live: the session keeps its
+      // setup, RTSP and detectors included, with no restart.
+      final before = stream;
       await settings.set(defs.lockdownEnabled, true);
       await settle();
+      expect(identical(stream, before), isTrue);
       expect(stream?['rtsp'], true);
       expect(stream?['motion'], true);
       expect(stream?['faces'], true);
-      expect(stream?['fingers'], false);
+      expect(stream?['fingers'], true);
       await settings.set(defs.lockdownEnabled, false);
       await settle();
+      expect(identical(stream, before), isTrue);
       expect(stream?['fingers'], true);
     },
   );

@@ -121,6 +121,9 @@ void main() {
         'ks.render.boot_pending_since': 1761400000000,
         'ks.render.webview_probe': 1,
         'ks.render.disable_impeller': false,
+        'ks.render.legacy_webview': true,
+        'ks.render.disabled_by': 'rom',
+        'ks.render.rom_legacy_applied': true,
         'ks.crash.was_foreground': true,
         'ks.home.attempts': 1,
       });
@@ -133,7 +136,6 @@ void main() {
     test('an upgrade with both settings off keeps them off', () async {
       await boot({
         'ks.ha.url': 'http://homeassistant.local:8123',
-        'ks.voice.runtime': 'native',
       });
       expect(settings.firstRun, isFalse);
       await apply('echo');
