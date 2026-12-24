@@ -119,6 +119,7 @@ void main() {
           required log,
           String label = 'remote player',
           bool showInputs = false,
+          bool showBluetooth = true,
         }) => create(playerId, onSnapshot);
     manager.haRemoteFactory =
         ({
@@ -127,6 +128,8 @@ void main() {
           required entityId,
           required onSnapshot,
           required log,
+          bool showInputs = false,
+          bool showBluetooth = true,
         }) => create(entityId, onSnapshot);
     manager.sonosRemoteFactory =
         ({
@@ -136,6 +139,7 @@ void main() {
           required log,
           bool groupVolume = true,
           bool showInputs = false,
+          bool showBluetooth = true,
         }) => create(uuid, onSnapshot);
     await manager.init();
     await pumpEventQueue();
@@ -173,6 +177,65 @@ void main() {
     );
   }
 
+  for (final source in ['ma', 'ha', 'sonos']) {
+    test('$source names the speaker a voice turn lowers', () async {
+      await boot(source);
+      expect(manager.duckTargets, ['$source:p1']);
+      // A player that takes no volume is not lowered.
+      remotes.single.emit(supported: false);
+      await pumpEventQueue();
+      expect(manager.duckTargets, isEmpty);
+    });
+
+    test('a companion screen leaves the $source speaker the kiosk it shows '
+        'lowers (issue #1835)', () async {
+      await boot(source);
+      final remote = remotes.single;
+      manager.companionDucks = () => {'$source:p1'};
+      await voice(true, VoiceInteractionChanged.companionReason);
+      // Later snapshots do not lower it either.
+      remote.emit(volume: 4);
+      await pumpEventQueue();
+      await voice(false, VoiceInteractionChanged.companionReason);
+      expect(remote.writes, isEmpty);
+      // A turn of its own lowers the speaker as before.
+      remote.emit();
+      await voice(true);
+      await voice(false);
+      expect(remote.writes, [4, 40]);
+    });
+  }
+
+  test('this device\'s own players are no speaker of another kiosk', () async {
+    await boot('');
+    expect(manager.duckTargets, isEmpty);
+  });
+
+  test('a companion screen lowers a speaker of its own', () async {
+    await boot('ma');
+    final remote = remotes.single;
+    manager.companionDucks = () => {'ma:kitchen', 'sonos:p1'};
+    await voice(true, VoiceInteractionChanged.companionReason);
+    expect(remote.writes, [4]);
+    await voice(false, VoiceInteractionChanged.companionReason);
+    expect(remote.writes, [4, 40]);
+  });
+
+  test('a timer ringing on the companion screen lowers the speaker left to '
+      'the kiosk', () async {
+    await boot('ma');
+    final remote = remotes.single;
+    manager.companionDucks = () => {'ma:p1'};
+    await voice(true, VoiceInteractionChanged.companionReason);
+    expect(remote.writes, isEmpty);
+    await voice(true, 'timer');
+    expect(remote.writes, [4]);
+    await voice(false, VoiceInteractionChanged.companionReason);
+    expect(remote.writes, [4]);
+    await voice(false, 'timer');
+    expect(remote.writes, [4, 40]);
+  });
+
   test('the music an alarm rings with is not ducked under it', () async {
     await boot('');
     double factor() =>
@@ -198,6 +261,30 @@ void main() {
     await pumpEventQueue();
     expect(factor(), .1);
     await voice(false, 'alarm');
+    expect(factor(), 1.0);
+  });
+
+  test('keeping alarm music playing after Stop never ducks it', () async {
+    await boot('');
+    double factor() =>
+        (native.lastWhere((c) => c.method == 'duck').arguments as Map)['factor']
+            as double;
+    await voice(true, 'alarm');
+    await manager.commands.execute('mediaBorrow', {
+      'owner': 'alarm',
+      'player': '',
+      'name': 'Tablet',
+    });
+    await pumpEventQueue();
+    expect(factor(), 1.0);
+    final beforeCount = native.where((c) => c.method == 'duck').length;
+    await voice(false, 'alarm');
+    await manager.commands.execute('mediaReturn', {
+      'owner': 'alarm',
+      'keep': true,
+    });
+    await pumpEventQueue();
+    expect(native.where((c) => c.method == 'duck').length, beforeCount);
     expect(factor(), 1.0);
   });
 
@@ -239,6 +326,42 @@ void main() {
       expect(remote.writes, [4, 2, 3, 60]);
     },
   );
+
+  for (final source in ['ma', 'ha']) {
+    test(
+      'a $source volume set by someone else during the turn stays (#1768)',
+      () async {
+        await boot(source);
+        final remote = remotes.single;
+        await voice(true);
+        expect(remote.writes, [4]);
+        expect(manager.nowPlaying.value?['volume'], 40);
+        // A voice command for the speaker's volume.
+        remote.emit(volume: 20);
+        await pumpEventQueue();
+        expect(manager.nowPlaying.value?['volume'], 20);
+        await voice(false);
+        expect(remote.writes, [4]);
+        remote.emit(volume: 20);
+        await pumpEventQueue();
+        expect(manager.nowPlaying.value?['volume'], 20);
+        await voice(true);
+        await voice(false);
+        expect(remote.writes, [4, 2, 20]);
+      },
+    );
+  }
+
+  test('an announcement on the speaker during the turn is not one', () async {
+    await boot('ma');
+    final remote = remotes.single;
+    await voice(true);
+    remote.emit(volume: 75);
+    remote.emit(volume: 4);
+    await pumpEventQueue();
+    await voice(false);
+    expect(remote.writes, [4, 40]);
+  });
 
   test(
     'a source replacement waits for restoration and ignores old snapshots',

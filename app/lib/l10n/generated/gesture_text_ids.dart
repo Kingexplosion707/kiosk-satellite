@@ -136,6 +136,7 @@ const gestureTextMessageIds = <String, String>{
   "Start the screensaver": "gestureScreensaver",
   "Stop the screensaver": "gestureScreensaverStop",
   "Toggle hold mode": "gestureHoldMode",
+  "Toggle": "gestureToggleEntity",
   "Play or pause media": "gestureMediaPlayPause",
   "Toggle HA kiosk mode": "gestureHaKiosk",
   "Run a plugin action": "gesturePluginRun",
@@ -211,5 +212,15 @@ const gestureTextMessageIds = <String, String>{
   "Open Music Library": "gestureOpenMusicLibrary",
   "Open the alarm list": "gestureOpenAlarmList",
   "Open the timers": "gestureOpenTimers",
-  "Open the next alarm": "gestureOpenNextAlarm"
+  "Open the next alarm": "gestureOpenNextAlarm",
+  "Ground Control Vision Match": "gestureGroundControlVisionMatch",
+  "Open the to-do lists": "gestureOpenTodo",
+  "Switch user": "usersSwitchUser",
+  "Open a plugin view": "gesturePluginViewOpen",
+  "Plugin view": "gesturePluginView",
+  "Plugin views": "gesturePluginViews",
+  "Enable a plugin with views in Plugin Manager first.": "gesturePluginViewHelp",
+  "Could not load plugin views.": "gesturePluginViewFailed",
+  "Close the plugin view": "gesturePluginViewClose",
+  "Toggle the plugin view": "gesturePluginViewToggle"
 };

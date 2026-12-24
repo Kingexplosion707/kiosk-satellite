@@ -12,8 +12,9 @@ import { adbHint, permissionSpecs } from './permissions.js';
 import { loadPlugins, reviewPluginUpdate } from './plugins.js';
 import { showTab } from './tabs.js';
 import { attachSlider, showToast } from './widgets.js';
-import { openVsMigrationWizard } from './vs_native.js';
+import { companionScreenOn, linkText } from './companion.js';
 import { ALARM_ICON, alarmClockText } from './alarms.js';
+import { initOverviewActiveUser, paintOverviewActiveUser, refreshOverviewActiveUser } from './users.js';
 
 /* ---- Overview ----
    The first page, and for most visits the only one: what the kiosk needs
@@ -71,7 +72,9 @@ function buildTiles() {
       + '<span class="s-name"></span><span class="s-sub"></span></span>';
     overviewLabel(b.querySelector('.s-name'), name);
     overviewLabel(b.querySelector('.s-sub'), 'Checking…');
-    b.addEventListener('click', () => showTab(tab));
+    // Home Assistant opens Native Dashboards when a native dashboard is
+    // on screen in place of the dashboard page, the page that sets it up.
+    b.addEventListener('click', () => showTab(id === 'ha' && health.native?.home?.path ? 'nativedashboards' : tab));
     grid.insertBefore(b, grid.querySelector('.status.plugin'));
   }
 }
@@ -373,16 +376,22 @@ function openButton(btn, label, tab) {
    results) that one source, and the tiles and the attention list are
    painted whole from the cache. A settings change repaints from the
    cache without a single command. */
-const health = { ha: null, wake: null, voice: null, esp: null, media: null, svc: null,
+const health = { ha: null, wake: null, voice: null, companion: null, esp: null, media: null, svc: null,
   upd: null, sys: null, perms: null, guard: null, buttons: null, fleet: null, tiles: null, plugins: null };
 const SOURCES = {
-  ha: { topics: ['ha'], read: async () => { health.ha = await ask('haStatus'); } },
+  ha: { topics: ['ha'], read: async () => {
+    // A native start dashboard says how it connects, in place of the
+    // dashboard WebView's update filter it does not have.
+    [health.ha, health.native] = await Promise.all([ask('haStatus'), ask('nativeDashboardStatus')]);
+  } },
   // Wake word pushes arrive as their own message (ks-wakeword below).
   wake: { topics: [], read: async () => { health.wake = await ask('getWakeWordState'); } },
   // The native satellite: added to Home Assistant, listening or mid-turn.
   // The same source and topic as the Voice Satellite page's Status row.
-  voice: { topics: ['voice-status'], read: async () => {
-    health.voice = settingVal('voice.runtime') === 'dashboard' ? null : await ask('voiceStatus');
+  // A companion screen says whether it shows the kiosk it is paired with.
+  voice: { topics: ['voice-status', 'companion'], read: async () => {
+    health.voice = await ask('voiceStatus');
+    health.companion = companionScreenOn() ? await ask('companionStatus') : null;
   } },
   // Sampled on the device, pushed only when something other than the
   // beacon counters moved, with the sample attached.
@@ -444,6 +453,7 @@ document.addEventListener('ks-settings', (e) => {
   if (!onOverview()) return;
   paintHealth({ filter: (e.detail || []).includes('browser.ws_filter') });
   paintSnapshotTile();
+  paintBatterySaverTile();
 });
 
 let haStatusRevision = 0;
@@ -451,6 +461,8 @@ let cachedFilterStatus;
 async function paintHaStatus(ha, { filter = true } = {}) {
   const revision = filter ? ++haStatusRevision : haStatusRevision;
   const filtering = settingOn('browser.ws_filter');
+  const chip = document.querySelector('[data-status="ha"]');
+  if (chip) chip.title = '';
   if (!filtering || !ha?.configured || !ha?.connected) cachedFilterStatus = undefined;
   if (!ha) paintTile('ha', '', overviewText('Status unavailable'));
   else if (!ha.configured) paintTile('ha', 'warn', overviewText('Not set up'));
@@ -461,6 +473,19 @@ async function paintHaStatus(ha, { filter = true } = {}) {
   // does not have.
   else if (isHeadless()) {
     paintTile('ha', 'on', overviewText('Headless mode'));
+    return;
+  } else if (health.native?.home) {
+    // No dashboard page: native dashboards are what watch Home Assistant,
+    // the start dashboard or Compass views. With none on screen there is
+    // nothing to watch and the validation stands.
+    const home = health.native.home;
+    if (!home.path && !home.entities) paintTile('ha', 'on', overviewText('Validated'));
+    else paintTile('ha', home.connected ? 'on' : 'warn', !home.connected
+      ? t('overviewConnecting')
+      : home.entities === 1 ? overviewText('Watching 1 entity')
+      : overviewStatus(`Watching ${home.entities} entities`));
+    // Why the native dashboards cannot connect, as the error said it.
+    if (chip) chip.title = !home.connected && home.error ? home.error : '';
     return;
   }
   else paintTile('ha', filtering && cachedFilterStatus?.unfiltered ? 'warn' : 'on', filtering
@@ -485,7 +510,14 @@ async function paintHaStatus(ha, { filter = true } = {}) {
 function paintNativeVoice(wake, voice) {
   const words = (wake?.models || []).map((m) => m.wakeWord).filter(Boolean).join(', ');
   if (!settingOn('voice.enabled')) paintTile('voice', '', overviewText('Off'));
-  else if (!settingOn('esphome.enabled') || voice?.subscribed !== true) paintTile('voice', 'warn', voiceText('Not added'));
+  else if (companionScreenOn()) {
+    // A companion screen runs no satellite, so a link that is up reads as
+    // what the device is, not as a satellite that is connected. A link
+    // that is not up says why.
+    const of = health.companion?.of;
+    if (of?.state === 'connected') paintTile('voice', 'on', voiceText('Companion screen'));
+    else paintTile('voice', 'warn', of ? linkText(of.state) : voiceText('Not paired'));
+  } else if (!settingOn('esphome.enabled') || voice?.subscribed !== true) paintTile('voice', 'warn', voiceText('Not added'));
   else if (settingOn('voice.mute')) paintTile('voice', '', voiceText('Muted'));
   else if (wake?.released && !['muted', 'native-off'].includes(wake.releaseReason)) {
     paintTile('voice', 'warn', overviewStatus(wake.statusLabel || 'Not listening'));
@@ -498,14 +530,7 @@ function paintHealth({ filter = true } = {}) {
   const { ha, wake, esp, media, svc, upd, perms, guard, fleet, tiles } = health;
   void paintHaStatus(ha, { filter });
 
-  if (settingVal('voice.runtime') !== 'dashboard') paintNativeVoice(wake, health.voice);
-  else if (!settingOn('wake_word.enabled')) paintTile('voice', '', overviewText('Wake word detection off'));
-  else if (!wake) paintTile('voice', '', overviewText('Status unavailable'));
-  else if (wake.released) paintTile('voice', 'warn', overviewStatus(wake.releaseReason || 'Stopped'));
-  else if (wake.listening) {
-    const words = (wake.models || []).map((m) => m.wakeWord).filter(Boolean).join(', ');
-    paintTile('voice', 'on', words ? t('overviewListeningFor', {words}) : overviewText('Listening'));
-  } else paintTile('voice', 'warn', overviewStatus(wake.statusLabel || 'Not listening'));
+  paintNativeVoice(wake, health.voice);
 
   // Connected means a Home Assistant session subscribed to entity states
   // (clients), or the proxy relaying: advertisements subscribed or a
@@ -646,7 +671,8 @@ function paintHealth({ filter = true } = {}) {
       action: (btn) => openButton(btn, 'Open setup', 'homeassistant'),
     });
   }
-  if (settingOn('wake_word.enabled') && wake?.released) {
+  // A companion screen releases the wake word on purpose.
+  if (settingOn('wake_word.enabled') && wake?.released && !companionScreenOn()) {
     items.push({
       key: 'wake',
       name: overviewText('Wake word detection stopped'),
@@ -659,19 +685,6 @@ function paintHealth({ filter = true } = {}) {
           await cmd('retryWakeWord').catch(() => null);
           setTimeout(refreshWake, 1500);
         };
-      },
-    });
-  }
-  // Still on the Voice Satellite integration's engine: the Voice Satellite
-  // page's notice, with the same way out.
-  if (settingVal('voice.runtime') === 'dashboard' && ha?.connected) {
-    items.push({
-      key: 'vs-migrate',
-      name: 'Voice Satellite',
-      desc: voiceText('Voice Satellite is currently installed as an integration in Home Assistant. Migrate to a native experience inside Kiosk Satellite.'),
-      action: (btn) => {
-        btn.textContent = voiceText('Migrate');
-        btn.onclick = () => openVsMigrationWizard();
       },
     });
   }
@@ -982,6 +995,56 @@ document.addEventListener('ks-event', (e) => {
   if (e.detail.data && typeof e.detail.data === 'object') paintDndTile(e.detail.data);
 });
 
+function paintBatterySaverTile() {
+  const tile = $('#tileBatterySaver');
+  if (!tile) return;
+  if (isHeadless()) { tile.classList.add('hidden'); return; }
+  const on = settingOn('battery_saver.enabled');
+  tile.classList.toggle('active', on);
+  overviewLabel(tile.querySelector('.disc + span'), on ? 'Battery Saver on' : 'Battery Saver');
+}
+$('#tileBatterySaver')?.addEventListener('click', async () => {
+  const tile = $('#tileBatterySaver');
+  const on = settingOn('battery_saver.enabled');
+  if (!on) {
+    const wifi = settingVal('battery_saver.wifi_lock') !== false;
+    const cpu = settingVal('battery_saver.cpu_lock') !== false;
+    if (wifi || cpu) {
+      const message = wifi && cpu
+        ? 'Wi-Fi lock and CPU wake lock are enabled in Battery Saver Mode. Remote Administration may become unavailable while the screen is off because Wi-Fi can disconnect or the processor can enter deep sleep.'
+        : wifi
+          ? 'Wi-Fi lock is enabled in Battery Saver Mode. Remote Administration may become unavailable while the screen is off because Wi-Fi can enter power saving or disconnect.'
+          : 'CPU wake lock is enabled in Battery Saver Mode. Remote Administration may become unavailable while the screen is off because the processor can enter deep sleep.';
+      const choice = await messageBox({
+        title: 'Enable Battery Saver Mode',
+        message,
+        buttons: ['Cancel', 'Enable'],
+      });
+      if (choice !== 'Enable') return;
+    }
+  }
+  tile.disabled = true;
+  try {
+    const next = !on;
+    const res = await api('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ 'battery_saver.enabled': next }),
+    }).catch(() => null);
+    const result = res ? await res.json().catch(() => ({})) : null;
+    if (!res || !res.ok || result?.ok === false || result?.rejected?.includes('battery_saver.enabled')) {
+      showToast({
+        title: overviewText('Battery Saver'),
+        message: (result && result.error) || overviewText('The device did not answer.'),
+        kind: 'error',
+      });
+      return;
+    }
+    const cached = (state.settings || []).find((s) => s.key === 'battery_saver.enabled');
+    if (cached) cached.value = next;
+    paintBatterySaverTile();
+  } finally { tile.disabled = false; }
+});
+
 /* ---- Alarm banner ----
    While an alarm rings, is snoozed or runs its sunrise, a banner over
    everything else on the page with Snooze (while ringing) and Stop.
@@ -1111,9 +1174,11 @@ export function overviewShown() {
   refreshVolume();
   paintShotBadge();
   paintSnapshotTile();
+  paintBatterySaverTile();
   paintRestartDeviceTile();
   refreshDndTile();
   refreshAlarmBanner();
+  refreshOverviewActiveUser();
   paintTaken();
   if (live && (!state.screenshotAt || Date.now() - state.screenshotAt > TICK_MS)) loadScreenshot();
 }
@@ -1127,13 +1192,16 @@ export async function initOverview() {
   paintShotMode();
   paintShotBadge();
   paintSnapshotTile();
-  await Promise.all([refreshHealth(), refreshVolume(), paintRestartDeviceTile(), refreshDndTile(), refreshAlarmBanner(), readMetricHistory()]);
+  paintBatterySaverTile();
+  await Promise.all([refreshHealth(), refreshVolume(), paintRestartDeviceTile(), refreshDndTile(), refreshAlarmBanner(), readMetricHistory(), initOverviewActiveUser()]);
 }
 
 document.addEventListener('ks-settings-cached', () => {
   paintHealth({filter: false});
   // A language change: the banner's words, from the status already held.
   paintAlarmBanner(alarmState);
+  paintOverviewActiveUser();
   paintShotMode();
+  paintBatterySaverTile();
   renderQuickControls();
 });

@@ -15,7 +15,7 @@ Home Assistant's own pages, such as Energy, Activity, History, Media and To-do l
 
 Tap a page in the list to rename it or change its path. Its delete button removes it. Removing a page from the list does not touch the file.
 
-The page then appears under **Custom Pages** in the dashboard picker. Pick it as the **Default dashboard** to have the kiosk start on it.
+The page then appears under **Custom Pages** in the dashboard picker. Pick it as the **Default dashboard** under **Settings > Navigation** to have the kiosk start on it.
 
 ## Talk to Home Assistant
 
@@ -140,6 +140,6 @@ window.addEventListener('hashchange', () => showLayout(location.hash.slice(1)));
 ## How custom pages differ from dashboards
 
 - **Moving between a page and a dashboard reloads.** Dashboard views switch inside Home Assistant's app without a reload. A custom page is its own document, so moving from a dashboard to a page, from a page to a dashboard or between two different pages loads the new one in full. On a slow device, a rotation that mixes dashboard views and custom pages spends a moment loading at each switch.
-- **Dashboard features do not apply.** HA kiosk mode, the dashboard carousel and the update filter only act on Home Assistant's dashboards. The theme reaches a custom page through `prefers-color-scheme` instead (see above). On a custom page, **Filter dashboard updates** says **Not used on custom pages** in [Optimizations](optimizations.md) and the remote admin Overview's Home Assistant chip reads **Showing custom pages**.
-- **Edits show on the next load.** Home Assistant tells browsers to keep files from `/local/` for a month. Its service worker keeps copies of its own too. Kiosk Satellite skips both for custom pages, so a page and the files beside it load fresh every time the kiosk opens or reloads it. Pull down to refresh after you change a page. Dashboards keep their caches as usual. A page on another server also skips the browser cache, but a service worker of its own is up to that page.
+- **Dashboard features do not apply.** HA kiosk mode and the update filter only act on Home Assistant's dashboards. The theme reaches a custom page through `prefers-color-scheme` instead (see above). On a custom page, **Filter dashboard updates** says **Not used on custom pages** in [Optimizations](optimizations.md) and the remote admin Overview's Home Assistant chip reads **Showing custom pages**.
+- **Edits show on the next load.** Home Assistant tells browsers to keep files from `/local/` for a month. Its service worker keeps copies of its own too. Kiosk Satellite skips both for custom pages, so a page and the files beside it load fresh every time the kiosk opens or reloads it. Reload the page from Remote Admin or a refresh gesture after you change it. Dashboards keep their caches as usual. A page on another server also skips the browser cache, but a service worker of its own is up to that page.
 - **A server you add is trusted like Home Assistant.** Links between pages on that server stay in the kiosk instead of opening over it, and every page there gets the theme, the plugin insets and, when it is on, the shared Home Assistant connection.

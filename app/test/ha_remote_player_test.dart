@@ -134,7 +134,7 @@ void main() {
       );
     });
 
-    test('no title is nothing to show', () {
+    test('no title is nothing to show unless an active app is named', () {
       expect(
         HaRemotePlayer.snapshotFrom(
           state: 'playing',
@@ -142,6 +142,141 @@ void main() {
           baseUrl: base,
         ),
         isNull,
+      );
+      for (final (state, isPlaying) in [
+        ('playing', true),
+        ('buffering', true),
+        ('paused', false),
+      ]) {
+        final snap = HaRemotePlayer.snapshotFrom(
+          state: state,
+          attributes: {'app_name': 'Netflix', 'supported_features': 1},
+          baseUrl: base,
+        );
+        expect(snap, isNotNull, reason: state);
+        expect(snap!['title'], 'Netflix');
+        expect(snap['playing'], isPlaying);
+      }
+      // Once the TV stops back to idle or on without a track title,
+      // the app name alone clears so the player pane goes away.
+      for (final state in ['idle', 'on', 'standby', 'off']) {
+        expect(
+          HaRemotePlayer.snapshotFrom(
+            state: state,
+            attributes: {'app_name': 'Netflix', 'supported_features': 1},
+            baseUrl: base,
+            sawPlayback: true,
+          ),
+          isNull,
+          reason: state,
+        );
+      }
+    });
+
+    // A Sonos entity passes the speaker's resource URI on as its
+    // media_content_id, with no title while a TV or line-in input plays.
+    test('a Sonos input is idle unless asked for, then named', () {
+      for (final (uri, name) in [
+        ('x-sonos-htastream:RINCON_1:spdif', 'TV'),
+        ('x-rincon-stream:RINCON_1', 'Line-in'),
+      ]) {
+        final attributes = {
+          'media_content_id': uri,
+          'source': name,
+          'volume_level': 0.2,
+          'is_volume_muted': false,
+          // play, pause, stop, next, previous, volume set.
+          'supported_features': 1 | 4 | 16 | 32 | 4096 | 16384,
+        };
+        expect(
+          HaRemotePlayer.snapshotFrom(
+            state: 'playing',
+            attributes: attributes,
+            baseUrl: base,
+          ),
+          isNull,
+          reason: name,
+        );
+        // A title, if the integration ever sends one, changes nothing.
+        expect(
+          HaRemotePlayer.snapshotFrom(
+            state: 'playing',
+            attributes: {...attributes, 'media_title': 'RINCON_1'},
+            baseUrl: base,
+          ),
+          isNull,
+          reason: name,
+        );
+        final shown = HaRemotePlayer.snapshotFrom(
+          state: 'playing',
+          attributes: attributes,
+          baseUrl: base,
+          showInputs: true,
+        )!;
+        expect(shown['title'], name);
+        expect(shown['playing'], isTrue);
+        expect(shown['stream'], isTrue);
+        expect(shown['volume'], 20);
+        expect(shown['supportedCommands'], ['play', 'pause', 'stop', 'volume']);
+        expect(
+          HaRemotePlayer.snapshotFrom(
+            state: 'idle',
+            attributes: attributes,
+            baseUrl: base,
+            sawPlayback: true,
+            showInputs: true,
+          ),
+          isNull,
+          reason: name,
+        );
+      }
+    });
+
+    // Issue #1807: a Sonos on Bluetooth, as Home Assistant reports it.
+    test('Bluetooth shows by default and reads as idle when off', () {
+      final sonos = {
+        'media_title': 'Not Provided',
+        'media_content_id': 'x-sonos-vli:RINCON_1:3,bluetooth:1a2b',
+      };
+      final receiver = {'media_title': 'Phone', 'source': 'Bluetooth'};
+      for (final attributes in [sonos, receiver]) {
+        expect(HaRemotePlayer.bluetoothOf(attributes), isTrue);
+        for (final state in ['playing', 'paused']) {
+          expect(
+            HaRemotePlayer.snapshotFrom(
+              state: state,
+              attributes: attributes,
+              baseUrl: base,
+            )!['title'],
+            attributes['media_title'],
+          );
+          expect(
+            HaRemotePlayer.snapshotFrom(
+              state: state,
+              attributes: attributes,
+              baseUrl: base,
+              sawPlayback: true,
+              showBluetooth: false,
+            ),
+            isNull,
+          );
+        }
+      }
+      // Music and an app's session are not Bluetooth.
+      final spotify = {
+        'media_title': 'drop dead',
+        'media_content_id': 'x-sonos-vli:RINCON_1:2,spotify:7e14',
+        'source': 'Spotify Connect',
+      };
+      expect(HaRemotePlayer.bluetoothOf(spotify), isFalse);
+      expect(
+        HaRemotePlayer.snapshotFrom(
+          state: 'playing',
+          attributes: spotify,
+          baseUrl: base,
+          showBluetooth: false,
+        )!['title'],
+        'drop dead',
       );
     });
 

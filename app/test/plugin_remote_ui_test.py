@@ -54,6 +54,10 @@ update_available = False
 held = []
 delay_preview = False
 delay_zip = False
+# The preview declares device.owner, so the review shows its notice.
+owner_preview = False
+# What the host reports for the plugin's storage. None until the plugin asks for it.
+storage = {'exists': False, 'bytes': 0, 'files': 0}
 preview = {
     'previewId': 'reviewed-token', 'repository': 'https://github.com/example/hello',
     'manifest': plugin, 'compatible': True,
@@ -79,6 +83,8 @@ def api(route):
         result = {'enabled': plugins_enabled, 'plugins': installed}
     elif name == 'previewPluginRepository':
         result = {**preview, 'compatible': compatible, 'compatibilityError': 'Unsupported SDK' if not compatible else ''}
+        if owner_preview:
+            result['manifest'] = {**plugin, 'capabilities': [*plugin.get('capabilities', []), 'device.owner']}
         if delay_preview:
             held.append((route, result))
             return
@@ -89,6 +95,13 @@ def api(route):
         if delay_zip:
             held.append((route, result))
             return
+    elif name == 'getPluginStorage':
+        assert params == {'id': 'hello-world'}
+        result = storage
+    elif name == 'clearPluginStorage':
+        assert params == {'id': 'hello-world'}
+        storage.update(bytes=0, files=0)
+        result = storage
     elif name == 'getPluginCharts':
         result = charts
     elif name == 'getPluginStatusTiles':
@@ -265,6 +278,22 @@ try:
         # The open page checks in so the plugin knows, and leaving it says so.
         page_checks = lambda: [r[1] for r in requests if r[0] == 'setPluginPageOpen']
         assert page_checks() and page_checks()[-1]['id'] == 'hello-world' and 'open' not in page_checks()[-1], page_checks()
+        # Storage shows while the plugin keeps files, read while the page is open.
+        storage_card = root.locator('.subpage[data-subpage="hello-world"] .card:has([data-search-id="plugin:hello-world:storage"])')
+        expect(storage_card).to_be_hidden()
+        storage.update(exists=True, bytes=3 * 1024 * 1024, files=4)
+        expect(storage_card).to_contain_text('3.0 MB', timeout=10000)
+        expect(root.get_by_text('Files the plugin downloaded or saved on this kiosk.', exact=False)).to_be_visible()
+        clear = storage_card.get_by_role('button', name='Clear', exact=True)
+        clear.click()
+        page.locator('.modal-card').get_by_role('button', name='Cancel', exact=True).click()
+        assert not [r for r in requests if r[0] == 'clearPluginStorage']
+        clear.click()
+        expect(page.locator('.modal-card')).to_contain_text('Clear plugin files?')
+        page.locator('.modal-card').get_by_role('button', name='Clear', exact=True).click()
+        # With nothing left to clear the card goes away.
+        expect(storage_card).to_be_hidden()
+        assert [r for r in requests if r[0] == 'clearPluginStorage'] == [('clearPluginStorage', {'id': 'hello-world'})]
         page.locator('#pageTitle').get_by_role('button', name='Back').click()
         expect(row).to_be_visible()
         for _ in range(20):
@@ -328,6 +357,14 @@ try:
         expect(modal.get_by_role('link', name='Guide')).to_have_attribute('href', 'https://github.com/example/hello/blob/' + 'a' * 40 + '/docs/guide.md')
         modal.get_by_role('button', name='Cancel').click()
         assert not any(name == 'installPluginRepository' for name, _ in requests)
+        owner_notice = "This plugin can change Android settings through Kiosk Satellite's device owner access."
+        expect(modal.get_by_text(owner_notice, exact=True)).to_have_count(0)
+        owner_preview = True
+        open_preview()
+        expect(modal.get_by_text(owner_notice, exact=True)).to_be_visible()
+        expect(modal.locator('.plugin-review-notice.device-owner + .plugin-review-notice')).to_contain_text('expose private information')
+        modal.get_by_role('button', name='Cancel').click()
+        owner_preview = False
         compatible = False
         open_preview()
         expect(modal.get_by_role('button', name='Trust and install')).to_be_disabled()
@@ -393,7 +430,7 @@ try:
         assert not errors, errors
         page.screenshot(path='/tmp/kiosk-plugins-empty.png', full_page=True)
         browser.close()
-        print('PASS: repository review, cancel, compatibility, trust, sanitized README, entry controls, subpages and mobile layout.')
+        print('PASS: repository review, cancel, compatibility, trust, sanitized README, entry controls, subpages, storage and mobile layout.')
 finally:
     server.shutdown()
     server.server_close()

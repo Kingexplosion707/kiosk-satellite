@@ -13,6 +13,7 @@ class CalendarSource {
     required this.color,
     this.person = '',
     this.on = true,
+    this.readOnly = false,
   });
 
   final String entity;
@@ -22,6 +23,11 @@ class CalendarSource {
 
   /// Off keeps the calendar in the list without showing it anywhere.
   final bool on;
+
+  /// Its events are shown and nothing else: no new events, changes or
+  /// deletes from this kiosk, by touch or by voice, whatever its
+  /// integration takes.
+  final bool readOnly;
 
   /// The first letter of the name, for the avatar disc.
   String get initial {
@@ -35,12 +41,14 @@ class CalendarSource {
     String? color,
     String? person,
     bool? on,
+    bool? readOnly,
   }) => CalendarSource(
     entity: entity,
     name: name ?? this.name,
     color: color ?? this.color,
     person: person ?? this.person,
     on: on ?? this.on,
+    readOnly: readOnly ?? this.readOnly,
   );
 
   Map<String, Object?> toJson() => {
@@ -49,6 +57,7 @@ class CalendarSource {
     'color': color,
     if (person.isNotEmpty) 'person': person,
     'on': on,
+    if (readOnly) 'read_only': true,
   };
 
   static CalendarSource? fromJson(Object? raw) {
@@ -62,6 +71,7 @@ class CalendarSource {
       color: parseRgb(color) == null ? calendarPalette.first.rgb : color,
       person: '${raw['person'] ?? ''}'.trim(),
       on: raw['on'] != false,
+      readOnly: raw['read_only'] == true,
     );
   }
 
@@ -72,10 +82,11 @@ class CalendarSource {
       other.name == name &&
       other.color == color &&
       other.person == person &&
-      other.on == on;
+      other.on == on &&
+      other.readOnly == readOnly;
 
   @override
-  int get hashCode => Object.hash(entity, name, color, person, on);
+  int get hashCode => Object.hash(entity, name, color, person, on, readOnly);
 }
 
 /// The colors a new calendar is given in turn, the canvas's palette. Any
@@ -109,6 +120,33 @@ String nextCalendarColor(List<CalendarSource> calendars) {
   }
   return (parts[0]!, parts[1]!, parts[2]!);
 }
+
+/// "r,g,b" as #rrggbb, or null when it is not one.
+String? rgbToHex(String raw) {
+  final rgb = parseRgb(raw);
+  if (rgb == null) return null;
+  String hex(int v) => v.toRadixString(16).padLeft(2, '0');
+  return '#${hex(rgb.$1)}${hex(rgb.$2)}${hex(rgb.$3)}';
+}
+
+/// What plugins see of the calendars (issue #1899): each one that is on,
+/// in the order of Settings > Calendar, with the name its chip wears, its
+/// color as #rrggbb, its person and whether its chip hides it on this
+/// kiosk. The events come from Home Assistant.
+List<Map<String, Object?>> pluginCalendars(
+  List<CalendarSource> calendars,
+  Set<String> hidden,
+) => [
+  for (final c in calendars)
+    if (c.on)
+      {
+        'entity': c.entity,
+        'name': c.name,
+        'color': rgbToHex(c.color),
+        'person': c.person.isEmpty ? null : c.person,
+        'hidden': hidden.contains(c.entity),
+      },
+];
 
 List<CalendarSource> decodeCalendars(String json) {
   try {

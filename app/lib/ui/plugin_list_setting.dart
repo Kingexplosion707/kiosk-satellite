@@ -17,6 +17,18 @@ import 'mdi_icon.dart';
 import 'plugin_setup.dart';
 import 'theme.dart';
 
+/// The entity domains a plugin's `entity` setting or list field offers:
+/// its `domains`, or the `domain` older manifests name, one or a list.
+/// Empty for every domain.
+List<String> pluginEntityDomains(Map field) {
+  final domains = field['domains'] ?? field['domain'];
+  return [
+    if (domains is String) domains,
+    if (domains is List)
+      for (final d in domains) '$d',
+  ];
+}
+
 /// What plugin setting controls reach for: the commands behind the entity
 /// picker, the container for dashboards and camera views, and the plugin
 /// whose choices row fields pick from. Without a container those two
@@ -309,28 +321,48 @@ String? _rowSubtitle(
   return state.isEmpty ? item.id : '$state · ${item.id}';
 }
 
-/// Material Design Icons by name for icon settings, as a grid of tiles
-/// like the remote admin's. Names also read as words, so "garage open"
-/// finds mdi:garage-open. Like the remote, at most 120 show at a time:
-/// drawing all of them stalled even a fast tablet.
+/// Icons by name for icon settings, as a grid of tiles like the remote
+/// admin's: Material Design Icons and the sets Home Assistant loads
+/// beside them, with a chip for each set once there is more than one.
+/// Names also read as words, so "garage open" finds mdi:garage-open. Like
+/// the remote, at most 120 show at a time: drawing all of them stalled
+/// even a fast tablet. Only the names of another set are listed here, and
+/// the tiles on show ask for their paths.
 PickSpec pluginIconSpec(BuildContext context) => PickSpec(
-  key: 'mdiIcons',
-  loader: () async => PickList([
+  key: _iconCatalog,
+  loader: _loadIcons,
+  searchHint: pluginText(context, 'Search icons'),
+  noGroup: '',
+  headings: false,
+  byGroupName: false,
+  grid: true,
+  limit: 120,
+);
+
+const _iconCatalog = 'mdiIcons';
+
+Future<PickList> _loadIcons() async {
+  final other = await MdiIcons.sets?.names() ?? const <String, List<String>>{};
+  return PickList([
     for (final name in await MdiIcons.names())
       PickItem(
         id: 'mdi:$name',
         name: name.replaceAll('-', ' '),
         sub: name,
         icon: 'mdi:$name',
+        chip: 'mdi',
       ),
-  ]),
-  searchHint: pluginText(context, 'Search icons'),
-  noGroup: '',
-  chips: false,
-  headings: false,
-  grid: true,
-  limit: 120,
-);
+    for (final set in other.keys.toList()..sort())
+      for (final name in other[set]!)
+        PickItem(
+          id: '$set:$name',
+          name: name.replaceAll(RegExp('[-_]'), ' '),
+          sub: name,
+          icon: '$set:$name',
+          chip: set,
+        ),
+  ]);
+}
 
 /// The kiosk's camera views for camera view settings.
 PickSpec pluginCameraViewSpec(
@@ -367,6 +399,16 @@ Future<String?> pickPluginIcon(
   required String value,
 }) async {
   unawaited(MdiIcons.hold());
+  // The sets Home Assistant loads are listed again behind the picker,
+  // which opens on the ones listed before and takes up a new set or a
+  // set's new icons when the answer is in.
+  unawaited(() async {
+    try {
+      if (await MdiIcons.sets?.refresh() ?? false) {
+        await PickCatalog.load(_iconCatalog, _loadIcons);
+      }
+    } catch (_) {}
+  }());
   try {
     final outcome = await showItemPicker(
       context,
@@ -393,6 +435,7 @@ class PluginActionField extends StatelessWidget {
     required this.onPick,
     this.required = false,
     this.enabled = true,
+    this.toggle = false,
   });
 
   final AppContainer? container;
@@ -400,6 +443,9 @@ class PluginActionField extends StatelessWidget {
   final Object? value;
   final bool required;
   final bool enabled;
+
+  /// Offer Toggle in the chooser, for an At a Glance entity.
+  final bool toggle;
   final ValueChanged<Map<String, Object?>> onPick;
 
   @override
@@ -421,6 +467,7 @@ class PluginActionField extends StatelessWidget {
                     final picked = await GestureActionPicker(
                       context,
                       container,
+                      toggle: toggle,
                     ).pick(action.isEmpty ? null : action);
                     if (picked != null) onPick(picked);
                   },
@@ -1155,15 +1202,10 @@ class _PluginRowEditorState extends State<_PluginRowEditor> {
           ),
         );
       case 'entity':
-        final domain = field['domain'];
         final spec = entitySpec(
           context,
           services.commands,
-          domains: [
-            if (domain is String) domain,
-            if (domain is List)
-              for (final d in domain) '$d',
-          ],
+          domains: pluginEntityDomains(field),
           includeHidden: field['includeHidden'] == true,
         );
         return labeled(

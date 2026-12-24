@@ -880,7 +880,6 @@ void main() {
           'btproxy.key',
           'sendspin.client_id',
           'sendspin.player',
-          'ha.satellite_entity',
           'camera.device',
           'motion.camera',
           'audio.mic_device',
@@ -923,7 +922,6 @@ void main() {
         expect(pushed.keys, contains('kiosk.enabled'));
         expect(pushed.keys, contains('ha.url'));
         expect(pushed.keys, isNot(contains('ha.token')));
-        expect(pushed.keys, isNot(contains('ha.satellite_entity')));
         expect(pushed.keys, isNot(contains('browser.start_url')));
         expect(pushed.keys, isNot(contains('screensaver.mode')));
         expect(pushed.keys, isNot(contains('device.name')));
@@ -971,7 +969,7 @@ void main() {
             'categories': [],
             'credentials': ['ha.token', 'bogus'],
           })!.describe(),
-          'Categories: 0 of 21. Credentials: 1 of 9. Excluded: 48.',
+          'Categories: 0 of 25. Credentials: 1 of 12. Excluded: 54.',
         );
         expect(
           withCreds['browser.start_url'],
@@ -1325,6 +1323,142 @@ void main() {
         );
       },
     );
+
+    group('Keep followers on this version (#2094)', () {
+      late DateTime clock;
+      late Map<String, Object?> update;
+      late Map<String, Object?> found;
+
+      int asked(String command) =>
+          sent.where((q) => q.url.path == '/api/commands/$command').length;
+      Future<void> poll() => commands.execute('fleetSyncNow', const {});
+
+      Future<void> lead() async {
+        peers.single['version'] = '2026.9.18';
+        await build(
+          prefs: {
+            'ks.fleet.leader': true,
+            'ks.fleet.auto_update': true,
+            'ks.fleet.followers': jsonEncode([
+              {
+                'id': 'bed',
+                'name': 'Bedroom',
+                'address': '192.168.1.71',
+                'port': 2324,
+                'token': 't',
+              },
+            ]),
+          },
+        );
+        clock = DateTime(2026, 9, 20, 12);
+        fleet.now = () => clock;
+        update = {'availableVersion': null, 'progress': null};
+        found = {'reachable': true, 'availableVersion': '2026.9.19'};
+        answers['GET /api/fleet/status'] = (_) => {
+          'id': 'bed',
+          'version': '2026.9.18',
+          'leaderId': 'me',
+          'update': update,
+        };
+        answers['POST /api/commands/checkUpdateNow'] = (_) => {
+          'ok': true,
+          'data': found,
+        };
+        answers['POST /api/commands/installUpdate'] = (_) => {
+          'ok': true,
+          'data': true,
+        };
+      }
+
+      test('a follower that has not found the release checks, then installs '
+          'it', () async {
+        await lead();
+        await poll();
+        expect(asked('checkUpdateNow'), 1);
+        expect(asked('installUpdate'), 1);
+      });
+
+      test('a check that found nothing is tried again, less often each '
+          'time', () async {
+        await lead();
+        found = {'reachable': false, 'availableVersion': null};
+        await poll();
+        await poll();
+        expect(asked('checkUpdateNow'), 1);
+        clock = clock.add(const Duration(minutes: 15));
+        await poll();
+        expect(asked('checkUpdateNow'), 2);
+        clock = clock.add(const Duration(minutes: 15));
+        await poll();
+        expect(asked('checkUpdateNow'), 2);
+        expect(asked('installUpdate'), 0);
+        clock = clock.add(const Duration(minutes: 15));
+        found = {'reachable': true, 'availableVersion': '2026.9.19'};
+        await poll();
+        expect(asked('checkUpdateNow'), 3);
+        expect(asked('installUpdate'), 1);
+      });
+
+      test('a failed install is tried again', () async {
+        await lead();
+        await poll();
+        update = {'availableVersion': '2026.9.19', 'lastOutcome': 'failed'};
+        await poll();
+        expect(asked('installUpdate'), 1);
+        clock = clock.add(const Duration(minutes: 15));
+        await poll();
+        expect(asked('installUpdate'), 2);
+      });
+
+      test('an install that never got an answer is tried again, whatever '
+          'came of an earlier one', () async {
+        await lead();
+        answers.remove('POST /api/commands/installUpdate');
+        update = {'availableVersion': '2026.9.19', 'lastOutcome': 'cancelled'};
+        await poll();
+        clock = clock.add(const Duration(minutes: 15));
+        await poll();
+        expect(asked('installUpdate'), 2);
+      });
+
+      for (final outcome in ['confirm', 'cancelled']) {
+        test('an install that ended in $outcome is left alone', () async {
+          await lead();
+          await poll();
+          update = {'availableVersion': '2026.9.19', 'lastOutcome': outcome};
+          await poll();
+          // The follower restarts and forgets the outcome.
+          update = {'availableVersion': '2026.9.19', 'lastOutcome': null};
+          clock = clock.add(const Duration(days: 2));
+          await poll();
+          expect(asked('installUpdate'), 1);
+        });
+      }
+
+      test('a running download is not interrupted', () async {
+        await lead();
+        update = {'availableVersion': '2026.9.19', 'progress': 0.4};
+        await poll();
+        expect(asked('checkUpdateNow'), 0);
+        expect(asked('installUpdate'), 0);
+      });
+
+      test('a release newer than the leader is not installed', () async {
+        await lead();
+        update = {'availableVersion': '2026.9.20', 'progress': null};
+        await poll();
+        expect(asked('checkUpdateNow'), 0);
+        expect(asked('installUpdate'), 0);
+      });
+
+      test('nothing is asked with the setting off', () async {
+        await lead();
+        await settings.set(defs.fleetAutoUpdate, false);
+        await poll();
+        expect(asked('checkUpdateNow'), 0);
+        expect(asked('installUpdate'), 0);
+      });
+    });
 
     test('a follower that stopped honoring the token reads as left', () async {
       await build(
@@ -2399,6 +2533,41 @@ void main() {
     }
   });
 
+  test('Voice Match and Vision Match travel with Ground Control', () {
+    const gcOnly = SyncProfile(categories: {'Ground Control'});
+    expect(FleetSyncManager.syncs(defs.groundControlEnabled, gcOnly), isTrue);
+    expect(FleetSyncManager.syncs(defs.groundControlAddress, gcOnly), isTrue);
+    expect(FleetSyncManager.syncs(defs.voiceMatchEnabled, gcOnly), isTrue);
+    expect(FleetSyncManager.syncs(defs.voiceMatchPolicy, gcOnly), isTrue);
+    expect(FleetSyncManager.syncs(defs.visionMatchEnabled, gcOnly), isTrue);
+    const voiceOnly = SyncProfile(categories: {'Voice Satellite'});
+    expect(FleetSyncManager.syncs(defs.voiceMatchEnabled, voiceOnly), isFalse);
+    expect(
+      FleetSyncManager.syncs(defs.groundControlEnabled, voiceOnly),
+      isFalse,
+    );
+    // Voice Match needs Ground Control, so a new profile syncs both.
+    expect(
+      defs.fleetDefaultCategories,
+      containsAll(['Ground Control', 'Voice Satellite']),
+    );
+  });
+
+  test('every settings category is a fleet category or stays local', () {
+    // Fleet describes this kiosk's place in the fleet. LED Control is not
+    // offered yet.
+    const local = {'Fleet', 'LED Control'};
+    final offered = {for (final c in defs.fleetSyncCategories) c.$1};
+    for (final def in defs.allSettings) {
+      final category = defs.fleetCategoryOf(def);
+      expect(
+        offered.contains(category) || local.contains(category),
+        isTrue,
+        reason: '${def.key} is in $category',
+      );
+    }
+  });
+
   test('the recorded former default exclusions lead to the current one', () {
     // Each former list is a real past default: a strict subset of the
     // current one, never equal to it (or every fresh profile would be
@@ -2416,10 +2585,33 @@ void main() {
     // lacks the
     // intercom's ring volume and the one before that the per-chime
     // volumes too (issue #998).
-    final formers = defs.fleetFormerDefaultExcluded;
+    // The native dashboards' sizing joined after it, the render scale
+    // after that (issue #1846), then the announcement volume (issue
+    // #1882), the App Launcher's display (issue #1942) and the word that
+    // hangs up an intercom call last (issue #1976).
+    final every = defs.fleetFormerDefaultExcluded;
     expect(
-      formers.last,
-      defs.fleetDefaultExcluded.difference({
+      every.last,
+      defs.fleetDefaultExcluded.difference({'intercom.hangup_voice'}),
+    );
+    final all = every.sublist(0, every.length - 1);
+    expect(all.last, every.last.difference({'launcher.display'}));
+    final formers = all.sublist(0, all.length - 1);
+    expect(formers.last, all.last.difference({'voice.tts_output_volume'}));
+    expect(
+      formers[formers.length - 2],
+      formers.last.difference({'browser.render_scale'}),
+    );
+    expect(
+      formers[formers.length - 3],
+      formers[formers.length - 2].difference({
+        'dashboards.ui_scale',
+        'dashboards.text_scale',
+      }),
+    );
+    expect(
+      formers[formers.length - 4],
+      formers[formers.length - 3].difference({
         'audio.adaptive_volume_assistant',
         'audio.adaptive_volume_media',
         'audio.adaptive_volume_intercom',
@@ -2427,12 +2619,12 @@ void main() {
       }),
     );
     expect(
-      formers[formers.length - 2],
-      formers.last.difference({'intercom.ring_volume'}),
+      formers[formers.length - 5],
+      formers[formers.length - 4].difference({'intercom.ring_volume'}),
     );
     expect(
-      formers[formers.length - 3],
-      formers[formers.length - 2].difference({
+      formers[formers.length - 6],
+      formers[formers.length - 5].difference({
         'voice_chimes.wake_volume',
         'voice_chimes.done_volume',
         'voice_chimes.error_volume',

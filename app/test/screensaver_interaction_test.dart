@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kiosk_satellite/core/command_registry.dart';
@@ -18,6 +20,7 @@ void main() {
   late SettingsManager settings;
   late ScreensaverManager saver;
   late JsApiManager api;
+  late Logger logger;
 
   Future<void> build({int timeout = 60, bool nowPlaying = false}) async {
     SharedPreferences.setMockInitialValues({
@@ -28,7 +31,7 @@ void main() {
       'ks.sendspin.fullscreen_on_play': false,
     });
     bus = EventBus();
-    final log = Logger();
+    final log = logger = Logger();
     commands = CommandRegistry(log);
     settings = SettingsManager(bus, commands, log);
     await settings.init();
@@ -44,6 +47,8 @@ void main() {
       await bus.dispose();
     });
   }
+
+  Iterable<String> lines() => logger.recent.map((e) => e.message);
 
   Future<void> page(bool active, [String reason = 'media']) async {
     await api.handleCall([
@@ -189,6 +194,48 @@ void main() {
     expect(saver.idleDue, isNotNull);
   });
 
+  test(
+    'a session launched by playback stays up as the screensaver once idle time passes',
+    () async {
+      await build(timeout: 1, nowPlaying: true);
+      await settings.set(defs.sendspinFullscreenOnPlay, true);
+      bus.publish(const SendspinNowPlayingChanged(active: true, playing: true));
+      await pumpEventQueue();
+      expect(saver.isActive, isTrue);
+      expect(saver.nowPlayingShown, isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      bus.publish(const SendspinNowPlayingChanged(active: false));
+      await pumpEventQueue();
+      expect(saver.isActive, isTrue);
+      expect(saver.nowPlayingShown, isFalse);
+    },
+  );
+
+  test(
+    'opening Now Playing over a running screensaver leaves the screensaver up when playback stops',
+    () async {
+      await build(nowPlaying: false);
+      await saver.start();
+      expect(saver.isActive, isTrue);
+      expect(saver.nowPlayingShown, isFalse);
+      bus.publish(const SendspinNowPlayingChanged(active: true, playing: true));
+      await pumpEventQueue();
+      expect(saver.nowPlayingShown, isFalse);
+      await commands.execute('startScreensaver', const {'nowPlaying': true});
+      await pumpEventQueue();
+      expect(saver.isActive, isTrue);
+      expect(saver.nowPlayingShown, isTrue);
+      bus.publish(const SendspinNowPlayingChanged(active: false));
+      await pumpEventQueue();
+      expect(saver.isActive, isTrue);
+      expect(saver.nowPlayingShown, isFalse);
+      // Future playback stays off the screensaver while the setting is off.
+      bus.publish(const SendspinNowPlayingChanged(active: true, playing: true));
+      await pumpEventQueue();
+      expect(saver.nowPlayingShown, isFalse);
+    },
+  );
+
   test('a session opened for Now Playing ends with it', () async {
     await build(nowPlaying: true);
     bus.publish(const SendspinNowPlayingChanged(active: true));
@@ -319,6 +366,115 @@ void main() {
       expect(saver.isActive, isFalse);
     });
   }
+
+  // Native Voice Satellite with Keep the answer on screen: the turn ends
+  // (wake word resumed, the native hold released) while the answer stays
+  // on screen, so the overlay outlasts the turn (discussion #1566).
+  Future<void> nativeTurn(bool active) async {
+    if (active) {
+      bus.publish(const WakeWordDetected(model: 'test', phrase: 'test'));
+      bus.publish(const AssistOverlayVisibility(true, covers: false));
+    }
+    bus.publish(
+      VoiceInteractionChanged(
+        active: active,
+        reason: 'voice',
+        source: InteractionSource.native,
+      ),
+    );
+    if (!active) {
+      bus.publish(const WakeWordStateChanged(active: true, listening: true));
+    }
+    await pumpEventQueue();
+  }
+
+  Future<void> answerGone() async {
+    bus.publish(const AssistOverlayVisibility(false));
+    await pumpEventQueue();
+  }
+
+  Future<void> playMusic() async {
+    bus.publish(const SendspinNowPlayingChanged(active: true, playing: true));
+    await pumpEventQueue();
+  }
+
+  Future<void> buildLaunchOnPlay() async {
+    await build(nowPlaying: true);
+    await settings.set(defs.sendspinFullscreenOnPlay, true);
+  }
+
+  test('music asked for by voice launches once the answer goes', () async {
+    await buildLaunchOnPlay();
+    await nativeTurn(true);
+    await playMusic();
+    await nativeTurn(false);
+    expect(saver.isActive, isFalse);
+    await answerGone();
+    expect(saver.isActive, isTrue);
+    expect(saver.activeView.value, isNotNull);
+  });
+
+  test('music started under a kept answer launches once it goes', () async {
+    await buildLaunchOnPlay();
+    await nativeTurn(true);
+    await nativeTurn(false);
+    await playMusic();
+    expect(saver.isActive, isFalse);
+    await answerGone();
+    expect(saver.isActive, isTrue);
+  });
+
+  test('without a kept answer the launch still follows the turn', () async {
+    await buildLaunchOnPlay();
+    await nativeTurn(true);
+    await playMusic();
+    await answerGone();
+    expect(saver.isActive, isFalse);
+    await nativeTurn(false);
+    expect(saver.isActive, isTrue);
+  });
+
+  test('a kept answer gone mid turn still waits for the turn', () async {
+    await buildLaunchOnPlay();
+    await nativeTurn(true);
+    await playMusic();
+    await nativeTurn(false);
+    // Asked again while the answer still shows.
+    await nativeTurn(true);
+    await answerGone();
+    expect(saver.isActive, isFalse);
+    await nativeTurn(false);
+    expect(saver.isActive, isTrue);
+  });
+
+  for (final change in ['music stopped', 'launch disabled', 'dismissed']) {
+    test('a launch held for a kept answer is dropped after $change', () async {
+      await buildLaunchOnPlay();
+      await nativeTurn(true);
+      await playMusic();
+      await nativeTurn(false);
+      switch (change) {
+        case 'music stopped':
+          bus.publish(const SendspinNowPlayingChanged(active: false));
+          await pumpEventQueue();
+        case 'launch disabled':
+          await settings.set(defs.sendspinFullscreenOnPlay, false);
+        case 'dismissed':
+          await commands.execute('stopScreensaver', const {});
+      }
+      await answerGone();
+      expect(saver.isActive, isFalse);
+    });
+  }
+
+  test('a kept answer gone with nothing to launch starts nothing', () async {
+    await buildLaunchOnPlay();
+    await nativeTurn(true);
+    await nativeTurn(false);
+    await answerGone();
+    expect(saver.isActive, isFalse);
+    expect(saver.idleDue, isNotNull);
+  });
 
   test(
     'voice completion leaves a previously dismissed player closed',
@@ -591,5 +747,70 @@ void main() {
     await settings.set(defs.haHoldMode, true);
     await pumpEventQueue();
     expect(saver.isActive, isTrue);
+  });
+
+  Future<CommandResult> command([Map<String, Object?> params = const {}]) =>
+      commands.execute('startScreensaver', params);
+
+  test('a refused start fails with the reason and logs it', () async {
+    await build();
+    await settings.set(defs.haHoldMode, true);
+    await pumpEventQueue();
+    var result = await command();
+    expect(result.ok, isFalse);
+    expect(result.error, startsWith('Hold mode is on.'));
+    expect(lines(), contains('start refused: Hold mode is on'));
+    await settings.set(defs.haHoldMode, false);
+
+    await settings.set(defs.lockdownEnabled, true);
+    await pumpEventQueue();
+    result = await command();
+    expect(result.ok, isFalse);
+    expect(result.error, startsWith('Lockdown Mode is on'));
+    expect(lines(), contains('start refused: Lockdown Mode is on'));
+    await settings.set(defs.lockdownEnabled, false);
+
+    await page(true, 'voice');
+    result = await command();
+    expect(result.ok, isFalse);
+    expect(result.error, startsWith('The screensaver cannot start during'));
+    await page(false, 'voice');
+
+    expect(saver.isActive, isFalse);
+    expect((await command()).ok, isTrue);
+    expect(saver.isActive, isTrue);
+  });
+
+  test('a start is not refused with the screensaver already up', () async {
+    await build();
+    await saver.start();
+    expect((await command()).ok, isTrue);
+  });
+
+  test('Hold Mode does not refuse Now Playing opened by hand', () async {
+    await build(nowPlaying: true);
+    await playing();
+    await settings.set(defs.haHoldMode, true);
+    await pumpEventQueue();
+    expect((await command({'nowPlaying': true})).ok, isTrue);
+  });
+
+  test('the remote admin translates every reason a start is refused', () {
+    final source = File(
+      'lib/managers/screensaver/screensaver_manager.dart',
+    ).readAsStringSync().replaceAll(RegExp(r"'\s*\n\s*'"), '');
+    final body = source.substring(
+      source.indexOf('Future<String?> start({'),
+      source.indexOf('bool get _nowPlayingSession'),
+    );
+    final reasons = RegExp(
+      r"return '([^']+)';",
+    ).allMatches(body).map((m) => m[1]!).toList();
+    expect(reasons, hasLength(4));
+    final ids =
+        jsonDecode(File('l10n/device_text.json').readAsStringSync()) as Map;
+    for (final reason in reasons) {
+      expect(ids, contains(reason));
+    }
   });
 }

@@ -9,6 +9,8 @@ import { fleetShown } from './fleetsync.js';
 import { intercomShown } from './intercom.js';
 import { alarmsShown } from './alarms.js';
 import { calendarShown } from './calendar.js';
+import { refreshTodoPage } from './todo.js';
+import { refreshUsersPage } from './users.js';
 import { timersShown } from './timers.js';
 import { loadGestures } from './gestures.js';
 import { subpageIcon } from './icons.js';
@@ -19,15 +21,17 @@ import {
   updateAmbientDisplayNotice,
   updateBrightnessGrantNotices,
 } from './panels.js';
-import { clearSearchReturnTab, searchReturnTab } from './search.js';
+import {
+  SEARCH_CATEGORY_TABS, clearSearchReturnTab, searchReturnTab, subpageHint,
+} from './search.js';
 
 /* ---- Tabs ---- */
 // Addressable, because this is a page in a browser and behaves like one: the
 // tab lives in the URL, so a reload keeps you where you were, Back goes back,
 // and #settings can be bookmarked or handed to someone. Everything is served
 // from one root, so without this a reload always dumped you on the dashboard.
-export const TABS = ['dashboard', 'navigation', 'groundcontrol', 'homeassistant', 'esphome', 'voicesatellite', 'browser', 'kiosk', 'lockdown', 'home', 'launcher', 'screenaudio', 'screensaver',
-  'camera', 'sendspin', 'cameras', 'dlna', 'intercom', 'alarms', 'calendar', 'timers', 'files', 'gestures', 'leds', 'device', 'fleet', 'plugins', 'about', 'logs'];
+export const TABS = ['dashboard', 'nativedashboards', 'navigation', 'groundcontrol', 'users', 'homeassistant', 'esphome', 'voicesatellite', 'browser', 'kiosk', 'lockdown', 'home', 'launcher', 'screenaudio', 'screensaver',
+  'camera', 'sendspin', 'cameras', 'dlna', 'intercom', 'alarms', 'calendar', 'todo', 'timers', 'files', 'gestures', 'leds', 'device', 'fleet', 'plugins', 'about', 'logs'];
 // A page's title, by what is left on it on a device without a screen.
 export function tabTitle(tab) {
   return isHeadless() && tab === 'screenaudio' ? 'Audio' : TAB_TITLES[tab];
@@ -36,14 +40,14 @@ export function tabTitle(tab) {
 // somewhere sensible.
 export const LEGACY_TABS = { screen: 'screenaudio', audio: 'screenaudio', remote: 'device', console: 'logs', btproxy: 'esphome', mqtt: 'esphome' };
 export const TAB_TITLES = {
-  dashboard: 'Overview', navigation: 'Navigation', groundcontrol: 'Ground Control', browser: 'Web Browsing',
+  dashboard: 'Overview', nativedashboards: 'Native Dashboards', navigation: 'Navigation', groundcontrol: 'Ground Control', users: 'Users & Roles', browser: 'Web Browsing',
   kiosk: 'Kiosk Mode', lockdown: 'Lockdown Mode', launcher: 'App Launcher', home: 'Home Launcher', screenaudio: 'Screen & Audio', screensaver: 'Screensaver',
   camera: 'Camera',
   homeassistant: 'Home Assistant',
   voicesatellite: 'Voice Satellite',
   cameras: 'Camera Streams',
   sendspin: 'Media Player',
-  dlna: 'DLNA Renderer', intercom: 'Intercom', alarms: 'Alarms', calendar: 'Calendar', timers: 'Timers', esphome: 'ESPHome',
+  dlna: 'DLNA Renderer', intercom: 'Intercom', alarms: 'Alarms', calendar: 'Calendar', todo: 'To-do', timers: 'Timers', esphome: 'ESPHome',
   files: 'File Manager', gestures: 'Gestures', leds: 'LED Control',
   device: 'Device', fleet: 'Fleet Management', plugins: 'Plugin Manager', about: 'About', logs: 'Logs',
 };
@@ -67,7 +71,9 @@ export function subpageEntry(tab, sub, { iconName = sub } = {}) {
   name.textContent = settingsPageText(tab, sub);
   const desc = document.createElement('div');
   desc.className = 'desc';
-  desc.textContent = settingsPageText(tab, (state.subpageHints || {})[sub] || '');
+  const category = Object.keys(SEARCH_CATEGORY_TABS)
+    .find((c) => SEARCH_CATEGORY_TABS[c] === tab);
+  desc.textContent = settingsPageText(tab, subpageHint(category, sub));
   info.append(name, desc);
   const chev = document.createElement('span');
   chev.className = 'chev';
@@ -174,7 +180,7 @@ export function showTab(name, { push = true, refresh = true } = {}) {
   if (sub) {
     // Second level: the page wears the entry row's title behind a back
     // arrow, the shape the device's app bar takes.
-    titleEl.textContent = ['plugins', 'fleet'].includes(tab) ? [...document.querySelectorAll(`#tab-${tab} > .subpage`)].find(p => p.dataset.subpage === sub)?.dataset.title || sub : settingsPageText(tab, sub);
+    titleEl.textContent = ['plugins', 'fleet', 'users'].includes(tab) ? [...document.querySelectorAll(`#tab-${tab} > .subpage`)].find(p => p.dataset.subpage === sub)?.dataset.title || sub : settingsPageText(tab, sub);
     const back = document.createElement('button');
     back.type = 'button';
     back.className = 'title-back';
@@ -216,6 +222,9 @@ export function showTab(name, { push = true, refresh = true } = {}) {
   // The alarms move on the kiosk too (a ring, a snooze): re-read on a visit.
   if (tab === 'alarms') alarmsShown();
   if (tab === 'calendar') calendarShown();
+  // The lists are Home Assistant's: read again on a visit.
+  if (tab === 'todo') refreshTodoPage();
+  if (tab === 'users' && (!sameTab || !sub)) refreshUsersPage();
   if (tab === 'timers') timersShown();
   if (tab === 'plugins' && refresh && !sameTab) loadPlugins();
 
@@ -247,9 +256,16 @@ export function refreshNavigationText() {
   if (!title) return;
   if (searchReturnTab) {
     title.textContent = t('settingsSearchResults');
-  } else if ((currentPath.startsWith('esphome/') || currentPath.startsWith('device/') || currentPath.startsWith('homeassistant/') || currentPath.startsWith('screenaudio/') || currentPath.startsWith('screensaver/') || currentPath.startsWith('fleet/') || currentPath.startsWith('about/'))) {
+  } else if ((currentPath.startsWith('esphome/') || currentPath.startsWith('device/') || currentPath.startsWith('homeassistant/') || currentPath.startsWith('screenaudio/') || currentPath.startsWith('screensaver/') || currentPath.startsWith('fleet/') || currentPath.startsWith('users/') || currentPath.startsWith('about/'))) {
     for (const node of title.childNodes) {
-      if (node.nodeType === Node.TEXT_NODE) node.textContent = currentPath.startsWith('fleet/') ? [...document.querySelectorAll('#tab-fleet > .subpage')].find(p => p.dataset.subpage === currentPath.slice(6))?.dataset.title || currentPath.slice(6) : settingsPageText(currentPath.split('/')[0], currentPath.slice(currentPath.indexOf('/') + 1));
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (currentPath.startsWith('fleet/') || currentPath.startsWith('users/')) {
+          const [subTab, subKey] = [currentPath.split('/')[0], currentPath.slice(currentPath.indexOf('/') + 1)];
+          node.textContent = [...document.querySelectorAll(`#tab-${subTab} > .subpage`)].find(p => p.dataset.subpage === subKey)?.dataset.title || subKey;
+        } else {
+          node.textContent = settingsPageText(currentPath.split('/')[0], currentPath.slice(currentPath.indexOf('/') + 1));
+        }
+      }
     }
   } else if (!currentPath.includes('/')) {
     // Preserve the icon already attached by showTab.

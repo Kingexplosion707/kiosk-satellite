@@ -43,17 +43,23 @@ class JsApiManager extends Manager {
 
   PageHaSockets? _haSockets;
   final _browserMicrophones = <String>{};
+  String? _lastActiveUserPayload;
+
+  /// The origins that may learn who Face Recognition sees at the kiosk
+  /// (BrowserManager.faceRecognitionOrigins). Set by the composition root.
+  /// Without it no page does.
+  Set<String> Function()? faceRecognitionOrigins;
 
   /// Methods pages may call, mapped to registry command names. Anything not
   /// listed here is not reachable from page JS regardless of registry
   /// contents (pages are less trusted than the authenticated remote API).
   static const _exposedMethods = <String, String>{
-    'setVoiceTimers': 'setVoiceTimers',
     'getVoiceChimeDurations': 'getVoiceChimeDurations',
-    'setVoiceTimerAlert': 'setVoiceTimerAlert',
-    'voiceTimerActionFailed': 'voiceTimerActionFailed',
     'getVoiceTimers': 'voiceTimers',
     'controlVoiceTimer': 'voiceTimerControl',
+    'getTimers': 'timersStatus',
+    'controlTimer': 'timerControl',
+    'startTimer': 'timerStart',
     'getDeviceInfo': 'getDeviceInfo',
     'getTheme': 'getTheme',
     'getKioskState': 'getKioskState',
@@ -77,16 +83,6 @@ class JsApiManager extends Manager {
     'getWakeWordState': 'getWakeWordState',
     'startAudioStream': 'startAudioStream',
     'stopAudioStream': 'stopAudioStream',
-    'pipelineRun': 'pipelineRun',
-    'pipelineStop': 'pipelineStop',
-    'pipelineOpenMic': 'pipelineOpenMic',
-    'pipelineCloseMic': 'pipelineCloseMic',
-    'pipelineSetMuted': 'pipelineSetMuted',
-    'pipelineStartBuffering': 'pipelineStartBuffering',
-    'pipelineStopBuffering': 'pipelineStopBuffering',
-    'pipelineClearBuffer': 'pipelineClearBuffer',
-    'pipelineStartSending': 'pipelineStartSending',
-    'pipelineStopSending': 'pipelineStopSending',
     'playSound': 'playSound',
     'prefetchSound': 'prefetchSound',
     'stopSound': 'stopSound',
@@ -131,19 +127,52 @@ class JsApiManager extends Manager {
     // Mic audio for the page. AudioChunk has no wireName (it must not reach
     // the remote admin feed), so it is dispatched here explicitly.
     bus.on<AudioChunk>().listen((e) => _dispatchToPage('audio', e.toJson()));
-    // Native pipeline transport events, explicit for the same reason:
-    // streaming intent-progress deltas and ~15/s mic levels have no
-    // business on the remote admin WebSocket.
-    bus.on<PipelineEvent>().listen(
-      (e) => _dispatchToPage('pipeline', e.toJson()),
+    // Who is at the kiosk, explicit like audio: only Home Assistant and custom
+    // pages hear it, and never the remote admin feed through a wireName.
+    bus.on<FaceRecognitionChanged>().listen(
+      (e) =>
+          _dispatchToPage('face-recognition', e.state, origins: _faceOrigins()),
     );
-    bus.on<PipelineClosed>().listen(
-      (e) => _dispatchToPage('pipeline-closed', e.toJson()),
+    // Where the face in view is, for pages that follow the person. The
+    // same pages as Face Recognition, on or off: a position says someone
+    // is there and where, which no other site loaded in the kiosk gets.
+    bus.on<FacePositionChanged>().listen(
+      (e) =>
+          _dispatchToPage('face-position', e.toJson(), origins: _faceOrigins()),
     );
-    bus.on<PipelineMicLevel>().listen(
-      (e) => _dispatchToPage('pipeline-level', e.toJson()),
+    bus.on<FaceArrivalReported>().listen((e) {
+      final origins = _faceOrigins();
+      _dispatchToPage('face-arrival', e.toJson(), origins: origins);
+      _dispatchToPage('vision-arrival', {
+        'event': e.type,
+        'who': e.who,
+      }, origins: origins);
+    });
+    // Vision Match and Voice Match with each person's Home Assistant
+    // person and user and the match scores, to the same pages.
+    bus.on<VisionMatchChanged>().listen(
+      (e) => _dispatchToPage('vision-match', e.state, origins: _faceOrigins()),
+    );
+    bus.on<VoiceMatchChanged>().listen(
+      (e) => _dispatchToPage('voice-match', e.state, origins: _faceOrigins()),
+    );
+    Future<void> dispatchActiveUser() async {
+      final res = await commands.execute('getActiveUser', const {});
+      if (!res.ok || res.data is! Map) return;
+      final payload = (res.data as Map).cast<String, Object?>();
+      final encoded = jsonEncode(payload);
+      if (encoded == _lastActiveUserPayload) return;
+      _lastActiveUserPayload = encoded;
+      _dispatchToPage('active-user', payload, origins: _faceOrigins());
+    }
+    bus.on<ActiveUserChanged>().listen((_) => unawaited(dispatchActiveUser()));
+    bus.on<UsersDirectoryChanged>().listen(
+      (_) => unawaited(dispatchActiveUser()),
     );
   }
+
+  /// The origins allowed to hear Face Recognition, empty without a source.
+  Set<String> _faceOrigins() => faceRecognitionOrigins?.call() ?? const {};
 
   /// The script the UI layer injects at document start.
   UserScript buildUserScript(String os) => UserScript(
@@ -158,8 +187,12 @@ class JsApiManager extends Manager {
     _haSockets?.run = _runInPage;
     controller.addJavaScriptHandler(
       handlerName: 'ksApi',
-      callback: (args) => identical(_controller?.platform, controller.platform)
-          ? _onCall(args)
+      callback: (JavaScriptHandlerFunctionData data) =>
+          identical(_controller?.platform, controller.platform)
+          ? _onCall(
+              data.args,
+              origin: data.isMainFrame ? data.origin.toString() : null,
+            )
           : null,
     );
     // The managed Home Assistant connection, on a handler of its own: its
@@ -278,9 +311,24 @@ class JsApiManager extends Manager {
   /// The ksApi handler body, reachable for tests (attach needs a live
   /// WebView controller).
   @visibleForTesting
-  Future<Object?> handleCall(List<dynamic> args) => _onCall(args);
+  Future<Object?> handleCall(List<dynamic> args, {String? origin}) =>
+      _onCall(args, origin: origin);
 
-  Future<Object?> _onCall(List<dynamic> args) async {
+  /// Whether the top document on [origin] may learn who is at the kiosk.
+  bool _mayKnowFaces(String? origin) {
+    if (origin == null) return false;
+    final uri = Uri.tryParse(origin);
+    if (uri == null ||
+        !(uri.isScheme('http') || uri.isScheme('https')) ||
+        uri.host.isEmpty) {
+      return false;
+    }
+    return _faceOrigins().contains(uri.origin);
+  }
+
+  /// [origin] is the calling document's when it is the top one, null for
+  /// a frame inside it.
+  Future<Object?> _onCall(List<dynamic> args, {String? origin}) async {
     if (args.isEmpty || args.first is! String) return null;
     final method = args.first as String;
     final params = args.length > 1 && args[1] is Map
@@ -290,6 +338,21 @@ class JsApiManager extends Manager {
     if (method == 'remoteSettingsChanged') {
       bus.publish(const RemoteStatusChanged('voice'));
       return true;
+    }
+
+    // Who is at the kiosk, for Home Assistant and custom pages only. Any
+    // other page, and any frame inside one, reads null.
+    const recognition = {
+      'getFaceRecognition': 'faceRecognitionState',
+      'getVisionMatch': 'visionMatchState',
+      'getVoiceMatch': 'voiceMatchState',
+      'getActiveUser': 'getActiveUser',
+    };
+    final state = recognition[method];
+    if (state != null) {
+      if (!_mayKnowFaces(origin)) return null;
+      final result = await commands.execute(state, const {});
+      return result.ok ? result.data : null;
     }
 
     if (method == 'browserMicrophone') {
@@ -335,13 +398,25 @@ class JsApiManager extends Manager {
     return result.data ?? true;
   }
 
-  void _dispatchToPage(String wireName, Map<String, Object?> detail) {
+  /// With [origins], the event reaches the page only while the document
+  /// that runs it is on one of them, checked in the page itself, so a
+  /// navigation between the check and the delivery cannot leak it.
+  void _dispatchToPage(
+    String wireName,
+    Map<String, Object?> detail, {
+    Set<String>? origins,
+  }) {
     final controller = _controller;
     if (controller == null) return;
-    final js =
+    if (origins != null && origins.isEmpty) return;
+    final dispatch =
         'window.dispatchEvent(new CustomEvent('
         '${jsonEncode('kiosksatellite:$wireName')}, '
         '{detail: ${jsonEncode(detail)}}));';
+    final js = origins == null
+        ? dispatch
+        : 'if (${jsonEncode(origins.toList())}.indexOf(location.origin) >= 0) '
+              '{ $dispatch }';
     controller.evaluateJavascript(source: js).catchError((Object e) {
       log.debug(name, 'event dispatch failed: $e');
       return null;

@@ -211,12 +211,25 @@ void main() {
         defs.sendspinFullscreenSplit,
         defs.sendspinFullscreenPhotoFill,
         defs.sendspinFullscreenOverrideBrightness,
+        defs.sendspinFullscreenSplitHideArt,
+        defs.sendspinFullscreenSplitHideLyrics,
       ]);
       expect(defs.sendspinFullscreenSplit.defaultValue, isFalse);
+      // Issue #1662: both off by default, under Show alongside screensaver.
+      for (final def in [
+        defs.sendspinFullscreenSplitHideArt,
+        defs.sendspinFullscreenSplitHideLyrics,
+      ]) {
+        expect(def.defaultValue, isFalse);
+        expect(def.dependsOn, defs.sendspinFullscreenSplit.key);
+      }
       expect(defs.sendspinFullscreenLayout.defaultValue, 'vertical');
+      // The view opens from Compass, the drawer and the commands with only
+      // the player on, so its rows follow the player. Only the launch on
+      // play belongs to "Now Playing" instead of the screensaver.
       expect(
         defs.sendspinFullscreenSplit.dependsOn,
-        defs.sendspinFullscreen.key,
+        defs.sendspinPlayerActive.key,
       );
       expect(defs.sendspinFullscreenOverrideBrightness.defaultValue, isFalse);
       expect(
@@ -237,7 +250,7 @@ void main() {
       expect(defs.sendspinQueueArt.defaultValue, isTrue);
       expect(defs.sendspinQueueArt.subpage, 'Now Playing');
       expect(defs.sendspinSpeakerPill.subpage, 'Now Playing');
-      expect(defs.sendspinSpeakerPill.dependsOn, 'sendspin.fullscreen');
+      expect(defs.sendspinSpeakerPill.dependsOn, 'sendspin.player_active');
       for (final def in [
         defs.sendspinLyricsEnabled,
         defs.sendspinLyricsSource,
@@ -268,14 +281,28 @@ void main() {
       expect(defs.sendspinLyrics.hidden, isTrue);
       expect(defs.sendspinFullscreenQueue.defaultValue, isFalse);
       expect(defs.sendspinFullscreenShortcut.defaultValue, isFalse);
-      expect(defs.sendspinFullscreenShortcut.dependsOn, 'sendspin.fullscreen');
+      expect(
+        defs.sendspinFullscreenShortcut.dependsOn,
+        'sendspin.player_active',
+      );
     });
 
-    test('controls and launch on play default on, both behind the view', () {
+    test('controls and launch on play default on', () {
       expect(defs.sendspinFullscreenControls.defaultValue, isTrue);
       expect(defs.sendspinFullscreenOnPlay.defaultValue, isTrue);
-      expect(defs.sendspinFullscreenControls.dependsOn, 'sendspin.fullscreen');
+      expect(
+        defs.sendspinFullscreenControls.dependsOn,
+        'sendspin.player_active',
+      );
       expect(defs.sendspinFullscreenOnPlay.dependsOn, 'sendspin.fullscreen');
+    });
+
+    test('no Now Playing row hangs off the screensaver takeover but one', () {
+      final behind = [
+        for (final def in defs.allSettings)
+          if (def.dependsOn == defs.sendspinFullscreen.key) def.key,
+      ];
+      expect(behind, [defs.sendspinFullscreenOnPlay.key]);
     });
   });
 
@@ -305,6 +332,37 @@ void main() {
       await pumpEventQueue();
       expect(saver.isActive, isTrue);
     }
+
+    test(
+      'a session opened for Now Playing shows it with the takeover off',
+      () async {
+        // The view opens from Compass, the drawer and the commands without
+        // "Now Playing" instead of the screensaver, which only decides what
+        // an idle screensaver shows.
+        await build({'ks.sendspin.fullscreen': false});
+        final shown = <bool>[];
+        bus.on<FullscreenViewChanged>().listen((e) {
+          if (e.view == 'nowPlaying') shown.add(e.shown);
+        });
+        bus.publish(
+          const SendspinNowPlayingChanged(active: true, playing: true),
+        );
+        await pumpEventQueue();
+        await saver.start();
+        await pumpEventQueue();
+        expect(saver.isActive, isTrue);
+        expect(saver.nowPlayingShown, isFalse);
+        await saver.stop();
+        await pumpEventQueue();
+        await saver.start(forNowPlaying: true, byHand: true);
+        await pumpEventQueue();
+        expect(saver.nowPlayingShown, isTrue);
+        expect(shown, [true]);
+        await saver.stop();
+        await pumpEventQueue();
+        expect(shown, [true, false]);
+      },
+    );
 
     test('with controls up a touch does not dismiss', () async {
       await build({});
@@ -627,6 +685,7 @@ void main() {
             required log,
             String label = 'remote player',
             bool showInputs = false,
+            bool showBluetooth = true,
           }) => fake = _FakeRemote(
             baseUrl: baseUrl,
             token: token,
@@ -666,6 +725,44 @@ void main() {
       expect(calls, isNot(contains('stop')));
       expect(calls, isNot(contains('start')));
     });
+
+    test(
+      'lending this device to an alarm keeps the player connected',
+      () async {
+        // Issue #1580: the lend is kept in sendspin.handoff, and saving it
+        // restarted the client, so Music Assistant dropped the alarm's play
+        // while the player reconnected.
+        await build(
+          extra: {
+            'ks.sendspin.player': '',
+            'ks.sendspin.player_source': '',
+            'ks.sendspin.enabled': true,
+            'ks.sendspin.client_id': 'abc123',
+          },
+        );
+        final calls = <String>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (call) async {
+              calls.add(call.method);
+              return null;
+            });
+        final lent = await commands.execute('mediaBorrow', const {
+          'owner': 'alarm',
+          'player': '',
+          'name': 'Mi Clock',
+        });
+        expect(lent.ok, isTrue);
+        expect(settings.get(defs.sendspinHandoff), isNotEmpty);
+        await Future<void>.delayed(const Duration(milliseconds: 1300));
+        expect(calls, isNot(contains('stop')));
+        expect(calls, isNot(contains('start')));
+        await commands.execute('mediaReturn', const {'owner': 'alarm'});
+        expect(settings.get(defs.sendspinHandoff), isEmpty);
+        await Future<void>.delayed(const Duration(milliseconds: 1300));
+        expect(calls, isNot(contains('stop')));
+        expect(calls, isNot(contains('start')));
+      },
+    );
 
     test(
       'the local player watches its queue for shuffle set elsewhere',
@@ -1637,9 +1734,11 @@ void main() {
       });
     });
 
-    /// The view on screen: a screensaver session up with a playing track.
+    /// The view on screen: a screensaver session up with a playing track,
+    /// reported by the screensaver as Now Playing on screen.
     Future<void> showView() async {
       bus.publish(const ScreensaverStateChanged(active: true));
+      bus.publish(const FullscreenViewChanged(view: 'nowPlaying', shown: true));
       await pumpEventQueue();
       fake!.onSnapshot({'title': 'Song', 'playing': true});
       expect(sendspin.fullscreenActive.value, isTrue);
@@ -1657,6 +1756,16 @@ void main() {
       fake!.onSnapshot(null);
       await pumpEventQueue();
       expect(sendspin.fullscreenActive.value, isFalse);
+    });
+
+    test('a pause holds a view opened with the takeover off', () async {
+      // Opened from Compass or the drawer: pausing on its own controls
+      // must not close it.
+      await build(extra: {'ks.sendspin.fullscreen': false});
+      await showView();
+      fake!.onSnapshot({'title': 'Song', 'playing': false});
+      await pumpEventQueue();
+      expect(sendspin.fullscreenActive.value, isTrue);
     });
 
     test(
@@ -1832,6 +1941,9 @@ void main() {
         build(extra: {'ks.sendspin.paused_hide_minutes': 1});
         async.flushMicrotasks();
         bus.publish(const ScreensaverStateChanged(active: true));
+        bus.publish(
+          const FullscreenViewChanged(view: 'nowPlaying', shown: true),
+        );
         async.flushMicrotasks();
         fake!.onSnapshot({'title': 'Song', 'playing': true});
         fake!.onSnapshot({'title': 'Song', 'playing': false});
@@ -1904,7 +2016,7 @@ void main() {
         home: Scaffold(
           body: SendspinFullscreenView(
             container: container,
-            alongsideScreensaver: alongsideScreensaver,
+            sharedSide: alongsideScreensaver ? 'right' : null,
           ),
         ),
       );
@@ -1975,6 +2087,28 @@ void main() {
       ]);
     });
 
+    testWidgets('a source that skips one way shows the other disabled', (
+      tester,
+    ) async {
+      // A Sonos station that takes next but not previous (#1745).
+      await pump(tester, supported: ['play', 'pause', 'next', 'seek']);
+      IconButton button(IconData icon) => tester.widget<IconButton>(
+        find.ancestor(of: find.byIcon(icon), matching: find.byType(IconButton)),
+      );
+      expect(button(Icons.skip_previous_rounded).onPressed, isNull);
+      expect(button(Icons.skip_next_rounded).onPressed, isNotNull);
+      await tester.tap(find.byIcon(Icons.skip_previous_rounded));
+      await tester.pump();
+      expect(calls.where((c) => c.arguments['command'] == 'previous'), isEmpty);
+    });
+
+    testWidgets('a source with no skips shows play alone', (tester) async {
+      await pump(tester, supported: ['play', 'pause', 'seek']);
+      expect(find.byIcon(Icons.skip_previous_rounded), findsNothing);
+      expect(find.byIcon(Icons.skip_next_rounded), findsNothing);
+      expect(find.byIcon(Icons.pause_circle_filled_rounded), findsOneWidget);
+    });
+
     testWidgets('dragging the bar seeks with the position in ms', (
       tester,
     ) async {
@@ -2014,7 +2148,7 @@ void main() {
             ),
           )
           .color;
-      expect(shuffleColor(), Colors.white70);
+      expect(shuffleColor(), Colors.white38);
       await tester.tap(find.byIcon(Icons.shuffle_rounded));
       await tester.pump();
       expect(calls.last.arguments['command'], 'shuffle');
@@ -2567,7 +2701,7 @@ void main() {
             home: Scaffold(
               body: SendspinFullscreenView(
                 container: container,
-                alongsideScreensaver: true,
+                sharedSide: 'right',
               ),
             ),
           ),
@@ -2742,7 +2876,7 @@ void main() {
             ),
           )
           .color;
-      expect(heartColor(Icons.favorite_border_rounded), Colors.white70);
+      expect(heartColor(Icons.favorite_border_rounded), Colors.white38);
       await tester.tap(find.byIcon(Icons.favorite_border_rounded));
       await settle(tester);
       expect(_FakeApi.calls, contains('music/favorites/add_item'));
@@ -2764,7 +2898,7 @@ void main() {
             ),
           )
           .color;
-      expect(repeatColor(Icons.repeat_rounded), Colors.white70);
+      expect(repeatColor(Icons.repeat_rounded), Colors.white38);
       await tester.tap(find.byIcon(Icons.repeat_rounded));
       await tester.pump();
       expect(repeatColor(Icons.repeat_rounded), Colors.white);
@@ -2773,8 +2907,86 @@ void main() {
       expect(find.byIcon(Icons.repeat_one_rounded), findsOneWidget);
       await tester.tap(find.byIcon(Icons.repeat_one_rounded));
       await tester.pump();
-      expect(repeatColor(Icons.repeat_rounded), Colors.white70);
+      expect(repeatColor(Icons.repeat_rounded), Colors.white38);
       await settle(tester);
+    });
+
+    // Plugins read how the view is drawn through navigation.view (issue
+    // #1893): the layout, what fills the panel and the transport.
+    testWidgets('reports how it is drawn', (tester) async {
+      await pump(tester, settings: ma);
+      await settle(tester);
+      NowPlayingLayout? drawn() => container.sendspin.fullscreenLayout.value;
+      expect(
+        drawn(),
+        const NowPlayingLayout(layout: 'vertical', controls: true),
+      );
+      const words = [
+        LyricLine(Duration.zero, 'First lyric'),
+        LyricLine(Duration(seconds: 60), 'Second lyric'),
+      ];
+      // The words go in once the lookup that Show lyrics starts is done.
+      await container.settings.set(defs.sendspinLyrics, true);
+      await settle(tester);
+      container.sendspin.lyrics.value = words;
+      await settle(tester);
+      expect(drawn()?.panel, 'lyrics');
+      // The queue takes the lyrics' place while it is open.
+      await tester.tap(find.byIcon(Icons.queue_music_rounded));
+      await settle(tester);
+      expect(drawn()?.panel, 'queue');
+      // The queue turned Show lyrics off, so closing it leaves no panel.
+      await tester.tap(find.byIcon(Icons.queue_music_rounded));
+      await settle(tester);
+      expect(drawn()?.panel, isNull);
+      // Show lyrics on, but a track without any leaves no panel.
+      await container.settings.set(defs.sendspinLyrics, true);
+      await settle(tester);
+      container.sendspin.lyrics.value = const [];
+      await settle(tester);
+      expect(drawn()?.panel, isNull);
+
+      await container.settings.set(defs.sendspinFullscreenLayout, 'horizontal');
+      await settle(tester);
+      expect(drawn()?.layout, 'horizontal');
+      await container.settings.set(defs.sendspinFullscreenLayout, 'art_only');
+      await settle(tester);
+      expect(drawn()?.layout, 'art_only');
+      // A panel moves Art only to the vertical layout.
+      container.sendspin.lyrics.value = words;
+      await settle(tester);
+      expect(
+        drawn(),
+        const NowPlayingLayout(
+          layout: 'vertical',
+          panel: 'lyrics',
+          controls: true,
+        ),
+      );
+      // The report goes with the view.
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      expect(drawn(), isNull);
+    });
+
+    testWidgets('a shared player reports its side and the vertical layout', (
+      tester,
+    ) async {
+      await pump(
+        tester,
+        settings: {...ma, 'ks.sendspin.fullscreen_layout': 'horizontal'},
+        size: const Size(280, 480),
+        alongsideScreensaver: true,
+      );
+      await settle(tester);
+      expect(
+        container.sendspin.fullscreenLayout.value,
+        const NowPlayingLayout(
+          layout: 'vertical',
+          side: 'right',
+          controls: true,
+        ),
+      );
     });
 
     testWidgets('a narrow shared panel keeps transport and queue usable', (

@@ -5,6 +5,7 @@ import { applyManagedBanners } from './fleetsync.js';
 import { settingRow } from './rows.js';
 import { copyBox, messageBox, localizedMessageBox, modalShell } from './widgets.js';
 import { cachedList, choiceBox, entitySpec, pickEntityValue, pickField, pickItem } from './entity_picker.js';
+import { actionField } from './plugin_lists.js';
 
 export function cameraField(label, value = '', type = 'text') {
   const wrap = document.createElement('label');
@@ -111,6 +112,7 @@ export const CAMERA_ICONS = {
   pauseCircle: '<circle cx="12" cy="12" r="9"/>'
     + '<path d="M10 9v6M14 9v6"/>',
   playPause: '<path d="m3 6 8 6-8 6z"/><path d="M15 6v12M20 6v12"/>',
+  toggle: '<rect x="2" y="7" width="20" height="10" rx="5"/><circle cx="16" cy="12" r="2.5"/>',
   // A circular arrow: the refresh action.
   refresh: '<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v5h-5"/>',
   // A handset laid on its side: the hang up action.
@@ -132,6 +134,8 @@ export const CAMERA_ICONS = {
   snooze: '<circle cx="12" cy="13" r="8"/><path d="M5 3 2 6M19 3l3 3M9.5 10h5l-5 6h5"/>',
   // A stopwatch: Open the timers.
   timer: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9.5 2h5M12 2v3"/>',
+  // A list of ticked lines: Open the to-do lists.
+  checklist: '<path d="M3 6.5l1.5 1.5L7.5 5M3 12.5l1.5 1.5 3-3M3 18.5l1.5 1.5 3-3M11 7h10M11 13h10M11 19h10"/>',
   // A page of a calendar: Open the calendar.
   calendar: '<rect x="3" y="4" width="18" height="17" rx="2"/><path d="M3 10h18M8 2v4M16 2v4"/>',
   // A list with a note: Open Music Library.
@@ -142,6 +146,7 @@ export const CAMERA_ICONS = {
   // A hardware button, pressed from above.
   button: '<rect x="4" y="13" width="16" height="7" rx="2"/><path d="M9 13V9a3 3 0 0 1 6 0v4"/>',
   fullscreen: '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 20c1.8-3.8 5-6 8-6s6.2 2.2 8 6"/>',
   announce: '<path d="M4 9v6h4l5 4V5L8 9z"/>'
     + '<path d="M16.5 8.5a5 5 0 0 1 0 7"/>',
 };
@@ -356,6 +361,15 @@ export const MIC_GROUP_NOTE =
    its current reading, so the choice is made by looking at real values
    (the entity widget's editor, same shape). Applies the edit to `entity`
    and resolves to true when saved. */
+// The domains a Toggle tap action works on. The device's glanceToggleDomains.
+const GLANCE_TOGGLE_DOMAINS = new Set(['light', 'switch', 'fan', 'input_boolean', 'cover',
+  'valve', 'humidifier', 'siren', 'lock', 'media_player']);
+
+// The tap actions that confirm themselves with a message, the only ones
+// offering Show confirmation. The device's glanceActionConfirms.
+const GLANCE_CONFIRMING_ACTIONS = new Set(['toggle', 'ha_service', 'ha_script', 'ha_automation',
+  'ha_event', 'plugin_action']);
+
 export async function glanceEntityEditor(entity) {
   const body = document.createElement('div');
   body.className = 'modal-form';
@@ -379,7 +393,26 @@ export async function glanceEntityEditor(entity) {
   valueTitle.className = 'desc';
   valueTitle.textContent = screensaverText('Displayed value');
   valueWrap.append(valueTitle, value.el);
-  body.append(field.wrap, note, valueWrap);
+  // What a tap on the entity runs, from the gestures' action chooser.
+  // Empty for none: the entity only shows its state.
+  let action = entity.action && entity.action.type ? entity.action : {};
+  const actionWrap = document.createElement('div');
+  actionWrap.className = 'form-field';
+  const actionTitle = document.createElement('span');
+  actionTitle.className = 'desc';
+  actionTitle.textContent = screensaverText('Tap action');
+  // Show confirmation, for the actions that confirm themselves. Off by
+  // default and stored only when on.
+  const confirmation = cameraToggle(screensaverText('Show confirmation'), entity.confirmation === true,
+    screensaverText('Show a message when the action runs. Errors always show.'));
+  const paintConfirmation = () => { confirmation.wrap.hidden = !GLANCE_CONFIRMING_ACTIONS.has(action?.type); };
+  actionWrap.append(actionTitle, actionField({
+    value: action,
+    toggle: GLANCE_TOGGLE_DOMAINS.has(entity.entity_id.split('.')[0]),
+    onPick: (picked) => { action = picked; paintConfirmation(); },
+  }).el);
+  paintConfirmation();
+  body.append(field.wrap, note, valueWrap, actionWrap, confirmation.wrap);
   const saved = await cameraEditor({
     title: entity.name || entity.entity_id, body, width: 460,
     save: async () => ({ ok: true }) });
@@ -389,6 +422,10 @@ export async function glanceEntityEditor(entity) {
   else delete entity.custom_name;
   if (attribute) entity.attribute = attribute;
   else delete entity.attribute;
+  if (action && action.type) entity.action = action;
+  else delete entity.action;
+  if (confirmation.input.checked && GLANCE_CONFIRMING_ACTIONS.has(action?.type)) entity.confirmation = true;
+  else delete entity.confirmation;
   return true;
 }
 
@@ -485,6 +522,61 @@ export async function editCameraSource(config, camera) {
     { value: 'hls', label: 'HLS' },
     { value: 'mjpeg', label: 'MJPEG' },
   ], camera?.preferredProtocol || 'auto');
+  // The picture shown until the live stream starts (issue #1663). Its
+  // choices follow the type: a WHEP camera has no picture of its own, so
+  // Auto means none there. Mirrors the device editor (camera_settings.dart).
+  let snapshotValue = camera?.snapshotSource || 'auto';
+  const snapshot = cameraSelectField(cameraStreamsText('Snapshot while connecting'), [], '');
+  const snapshotEntity = (() => {
+    const spec = entitySpec({ domains: ['camera'] });
+    let value = camera?.snapshotEntityId || '';
+    const wrap = document.createElement('div');
+    wrap.className = 'form-field';
+    const title = document.createElement('span');
+    title.className = 'desc';
+    title.textContent = cameraStreamsText('Snapshot camera');
+    const field = pickField({
+      spec, value,
+      onClick: async () => {
+        const out = await pickItem({ title: cameraStreamsText('Snapshot camera'), spec,
+          selected: value || null });
+        if (!out?.id) return;
+        value = out.id;
+        field.setValue(value);
+      },
+    });
+    wrap.append(title, field.el);
+    return { wrap, input: { get value() { return value; } } };
+  })();
+  const snapshotUrl = cameraField(cameraStreamsText('Snapshot URL'), camera?.snapshotUrl || '');
+  const shownSnapshot = () =>
+    kind.select.value === 'whep' && snapshotValue === 'auto' ? 'off' : snapshotValue;
+  const updateSnapshot = () => {
+    const type = kind.select.value;
+    const options = [
+      ...(type === 'whep' ? [] : [{
+        value: 'auto',
+        label: cameraStreamsText(type === 'ha' ? 'From this camera' : 'From Go2RTC'),
+      }]),
+      { value: 'entity', label: cameraStreamsText('From a Home Assistant camera') },
+      { value: 'url', label: cameraStreamsText('From a URL') },
+      { value: 'off', label: cameraStreamsText('Off') },
+    ];
+    snapshot.select.innerHTML = '';
+    for (const item of options) {
+      const option = document.createElement('option');
+      option.value = item.value;
+      option.textContent = item.label;
+      option.selected = item.value === shownSnapshot();
+      snapshot.select.appendChild(option);
+    }
+    snapshotEntity.wrap.style.display = shownSnapshot() === 'entity' ? '' : 'none';
+    snapshotUrl.wrap.style.display = shownSnapshot() === 'url' ? '' : 'none';
+  };
+  snapshot.select.addEventListener('change', () => {
+    snapshotValue = snapshot.select.value;
+    updateSnapshot();
+  });
   body.append(
     name.wrap,
     kind.wrap,
@@ -494,9 +586,13 @@ export async function editCameraSource(config, camera) {
     whep.wrap,
     entity.wrap,
     preferredProtocol.wrap,
+    snapshot.wrap,
+    snapshotEntity.wrap,
+    snapshotUrl.wrap,
   );
   const updateKind = () => {
     const value = kind.select.value;
+    updateSnapshot();
     const go2rtc = value === 'go2rtc';
     server.wrap.style.display = go2rtc ? '' : 'none';
     stream.wrap.style.display = go2rtc ? '' : 'none';
@@ -522,6 +618,9 @@ export async function editCameraSource(config, camera) {
       entityId: entity.input.value,
       ...(kind.select.value === 'ha'
         ? { preferredProtocol: preferredProtocol.select.value } : {}),
+      snapshotSource: shownSnapshot(),
+      snapshotEntityId: snapshotEntity.input.value,
+      snapshotUrl: snapshotUrl.input.value,
     }),
   });
 }
@@ -561,7 +660,7 @@ export async function editCameraView(config, view) {
   // count, chosen in a dropdown like UniFi's and numbered in camera order.
   // GRIDS is [columns, rows] in layout units, SPANS lists
   // [columnSpan, rowSpan] for the leading tiles that cover several units.
-  // Mirrored in assets/camera-view/camera-view.js and ui/camera_settings.dart.
+  // Mirrored in ui/camera_grid_layout.dart.
   const GRIDS = {
     1: [1, 1], 2: [2, 1], 3: [2, 2], 4: [2, 2], 5: [4, 2], 6: [3, 3],
     7: [4, 4], 8: [3, 4], 9: [3, 3], 10: [4, 4], 11: [5, 4], 12: [6, 6],
@@ -947,7 +1046,7 @@ export async function loadCameras() {
   // The stream formats a camera can play with, for its list row.
   // Mirrored from ui/camera_settings.dart (_cameraFormats).
   const cameraFormats = (camera) => {
-    if (camera.kind === 'go2rtc') return 'WebRTC, MSE';
+    if (camera.kind === 'go2rtc') return 'WebRTC, HLS, MJPEG';
     if (camera.kind !== 'ha') return 'WebRTC';
     if (!camera.streamTypes) return 'WebRTC, HLS, MJPEG';
     return [
@@ -1077,9 +1176,9 @@ export async function loadCameras() {
   ));
 
   // Mirrors the device's Playback section (ui/camera_settings.dart).
-  const playbackKeys = ['camera.allow_h265', 'camera.prefer_mse',
-    'camera.prefer_hls', 'camera.single_audio', 'camera.pinch_zoom',
-    'camera.auto_dismiss_seconds'];
+  const playbackKeys = ['camera.allow_h265', 'camera.prefer_hls',
+    'camera.snapshot_while_connecting',
+    'camera.single_audio', 'camera.pinch_zoom', 'camera.auto_dismiss_seconds'];
   const playback = playbackKeys
     .map((key) => settings.find((setting) => setting.key === key))
     .filter(Boolean);

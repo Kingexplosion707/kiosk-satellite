@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:intl/intl.dart';
 
 import '../app_container.dart';
@@ -11,15 +12,19 @@ import '../core/locale_dates.dart';
 import '../l10n/generated/ui_strings.dart';
 import '../l10n/messages.dart';
 import '../managers/calendar/calendar_edits.dart';
+import '../managers/calendar/calendar_face_focus.dart';
 import '../managers/calendar/calendar_manager.dart';
 import '../managers/calendar/calendar_model.dart';
 import '../core/events.dart';
 import '../managers/settings/definitions.dart' as defs;
+import '../managers/todo/todo_model.dart';
 import 'calendar_editor.dart';
 import 'clock_setting.dart';
 import 'compass/compass_center.dart';
+import 'ground_control_tag.dart' show faceRecognitionIconPath;
 import 'kit.dart';
 import 'theme.dart';
+import 'todo_overlay.dart';
 import 'weather_readings.dart' show weatherConditionIcon;
 
 /// The family calendar as a full screen overlay, the Skylight's look over
@@ -382,6 +387,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
   Timer? _idle;
   Timer? _midnight;
   StreamSubscription<SettingChanged>? _settingsSub;
+  StreamSubscription<ActiveUserChanged>? _activeUserSub;
+  StreamSubscription<UsersDirectoryChanged>? _usersDirSub;
   StreamSubscription<FullscreenViewChanged>? _nowPlayingSub;
   NavigatorState? _navigator;
 
@@ -391,6 +398,67 @@ class _CalendarScreenState extends State<CalendarScreen> {
   /// Their touches are being reported ([_hearDialogs]).
   bool _hearing = false;
 
+  /// Focus on who is at the kiosk as this screen shows it. A change waits
+  /// until nobody has touched the screen for [_focusHold], so nothing moves
+  /// under a finger.
+  CalendarFocus _focus = CalendarFocus.none;
+  Timer? _touchHold;
+
+  /// The person whose calendar this screen last put forward, for the
+  /// action card: it shows once per person while the calendar is open.
+  String? _focusedFor;
+  static const _focusHold = Duration(seconds: 5);
+
+  /// Show to-do lists: the lists stand beside a calendar this wide, which
+  /// leaves the views 700 or more, and open from the To-do button on a
+  /// smaller one.
+  static const _todoBeside = 1100.0;
+  static const _todoWidth = 328.0;
+
+  /// The lists are open over a calendar too small to have them beside it.
+  bool _todoOpen = false;
+
+  /// The lists beside a wide calendar are open: the To-do button in the
+  /// header puts them away and brings them back, and the kiosk keeps it.
+  bool get _todoBesideOpen => c.settings.get(defs.calendarTodoOpen);
+
+  /// Keeps the lists' items coming for the count on the To-do button.
+  bool _todoWatched = false;
+  final _todoHolder = Object();
+  static const _todoKey = ValueKey('calendar-todo');
+
+  bool get _showTodo => c.settings.get(defs.calendarShowTodo);
+
+  Set<String> get _todoPick =>
+      decodeTodoPick(c.settings.get(defs.calendarTodoLists));
+
+  /// What is overdue or due today on the lists the calendar shows.
+  int get _todoCount {
+    final lists = todoPanelLists(c.todo.shown, _todoPick);
+    return smartTodoCounts(
+      [for (final l in lists) l.entity],
+      c.todo.items.value,
+      DateTime.now(),
+    ).today;
+  }
+
+  /// The To-do button counts what is due while the calendar shows with
+  /// Show to-do lists on. Offstage, or with it off, the lists are let go.
+  void _syncTodo() {
+    final want = _showTodo && TickerMode.valuesOf(context).enabled;
+    if (want == _todoWatched) return;
+    _todoWatched = want;
+    if (want) {
+      c.todo.watch(_todoHolder);
+    } else {
+      c.todo.unwatch(_todoHolder);
+    }
+  }
+
+  void _closeTodo() {
+    if (_todoOpen) setState(() => _todoOpen = false);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -398,12 +466,37 @@ class _CalendarScreenState extends State<CalendarScreen> {
     _armIdle();
     _armMidnight();
     cal.calendars.addListener(_watch);
+    _focus = cal.focus.value;
+    _announceFocus();
+    cal.focus.addListener(_onFocus);
     _settingsSub = c.bus.on<SettingChanged>().listen((e) {
-      if ((e.key == defs.calendarAllowEdit.key ||
-              e.key == defs.calendarAllowDelete.key) &&
-          mounted) {
+      if (!mounted) return;
+      if (e.key == defs.calendarAllowEdit.key ||
+          e.key == defs.calendarAllowDelete.key) {
         setState(() {});
+      } else if (e.key == defs.calendarShowTodo.key ||
+          e.key == defs.calendarTodoLists.key ||
+          e.key == defs.calendarTodoOpen.key) {
+        setState(() {
+          if (!_showTodo) _todoOpen = false;
+        });
+        _syncTodo();
       }
+    });
+    _activeUserSub = c.bus.on<ActiveUserChanged>().listen((_) {
+      if (!mounted) return;
+      _touchHold?.cancel();
+      _focusedFor = null;
+      _watch();
+      _syncTodo();
+      setState(() => _focus = cal.focus.value);
+      _announceFocus();
+    });
+    _usersDirSub = c.bus.on<UsersDirectoryChanged>().listen((_) {
+      if (!mounted) return;
+      _watch();
+      _syncTodo();
+      setState(() => _focus = cal.focus.value);
     });
     if (widget.screensaver) {
       cal.screensaverShown.value = true;
@@ -419,6 +512,31 @@ class _CalendarScreenState extends State<CalendarScreen> {
 
   void _onCenter() {
     if (mounted) setState(() {});
+  }
+
+  /// Shows the latest focus, once the last touch is [_focusHold] old. The
+  /// hold calls this again when it ends.
+  void _onFocus() {
+    if (_touchHold?.isActive ?? false) return;
+    final next = cal.focus.value;
+    if (next == _focus || !mounted) return;
+    setState(() => _focus = next);
+    _announceFocus();
+  }
+
+  /// Vision Match's action card, the standard sign that a face changed
+  /// something: when the calendar first shows a person's calendar first.
+  void _announceFocus() {
+    final id = _focus.leadId;
+    if (id == null || id == _focusedFor) return;
+    _focusedFor = id;
+    c.bus.publish(FaceCalendarFocused(id: id, name: _focus.leadName));
+  }
+
+  /// Someone touched the calendar or a dialog over it.
+  void _touch() {
+    _touchHold?.cancel();
+    _touchHold = Timer(_focusHold, _onFocus);
   }
 
   /// Start on the view and day [CalendarManager.open] asked for, or the
@@ -439,9 +557,17 @@ class _CalendarScreenState extends State<CalendarScreen> {
   }
 
   void _reopen() {
-    setState(_take);
+    setState(() {
+      _take();
+      _todoOpen = false;
+    });
     _armIdle();
     _watch();
+    // Opened again: the people in front of it show at once, with the card.
+    _touchHold?.cancel();
+    _focusedFor = null;
+    _onFocus();
+    _announceFocus();
   }
 
   @override
@@ -449,13 +575,18 @@ class _CalendarScreenState extends State<CalendarScreen> {
     super.didChangeDependencies();
     _navigator = Navigator.of(context);
     _watch();
+    _syncTodo();
   }
 
   @override
   void dispose() {
     _idle?.cancel();
     _midnight?.cancel();
+    _touchHold?.cancel();
+    cal.focus.removeListener(_onFocus);
     _settingsSub?.cancel();
+    _activeUserSub?.cancel();
+    _usersDirSub?.cancel();
     // Idle or the screensaver closed the calendar under an open event or
     // form: take those down with it.
     final navigator = _navigator;
@@ -474,6 +605,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
       cal.reopened.removeListener(_reopen);
     }
     cal.unwatch(this);
+    if (_todoWatched) c.todo.unwatch(_todoHolder);
     cal.shownView.value = null;
     super.dispose();
   }
@@ -522,8 +654,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
     }
   }
 
-  /// Watch the view's days and one more span each side, so a swipe lands on
-  /// days already loaded.
+  /// Watch the view's days and one more span each side, so stepping to the
+  /// previous or next span lands on days already loaded.
   void _watch() {
     final (from, to) = _range;
     final span = daysBetween(from, to);
@@ -607,6 +739,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
 
   void _reportTouch(PointerEvent event) {
     if (event is PointerDownEvent) {
+      _touch();
       c.bus.publish(const ActivityDetected(source: 'touch'));
     }
   }
@@ -625,8 +758,11 @@ class _CalendarScreenState extends State<CalendarScreen> {
       calendarWritable(cal).isNotEmpty;
 
   /// New event at [start], or at the next hour on today and 9 on another
-  /// day, on [calendar] or the first one that takes events.
+  /// day, on [calendar], the person at the kiosk's or the first one that
+  /// takes events.
   void _newEvent({DateTime? start, String? calendar}) {
+    final lead = _focus.lead;
+    calendar ??= lead != null && !cal.hidden.value.contains(lead) ? lead : null;
     final now = DateTime.now();
     final at =
         start ??
@@ -684,6 +820,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
         // As the screensaver every finger here belongs to the calendar:
         // the kiosk's own report of the touch must not dismiss it.
         if (widget.screensaver) c.screensaver.markControlTouch();
+        _touch();
         _armIdle();
         // A touch means the ring has been seen.
         cal.highlight.value = null;
@@ -705,20 +842,57 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 cal.pictures,
                 cal.features,
                 cal.highlight,
+                c.screensaver.faceLocked,
+                c.users.activeUser,
+                c.users.revision,
               ]),
               builder: (context, _) {
                 final narrow = layout == CalendarLayout.narrow;
                 final short = layout == CalendarLayout.short;
                 final compactTop = narrow || short;
+                final switcherEyebrow =
+                    !widget.screensaver && c.users.showSwitcherInMenus;
+                final size = MediaQuery.sizeOf(context);
+                // The to-do lists stand beside a wide calendar, where the
+                // To-do button puts them away and brings them back. A
+                // smaller one keeps its room and opens them over itself.
+                final todoWide =
+                    _showTodo &&
+                    layout == CalendarLayout.roomy &&
+                    size.width >= _todoBeside;
+                final todoBeside = todoWide && _todoBesideOpen;
+                final todoSheet = _showTodo && !todoWide;
                 return Stack(
                   children: [
-                    Positioned.fill(child: _body(context, layout)),
+                    Positioned.fill(
+                      child: _body(
+                        context,
+                        layout,
+                        todoBeside: todoBeside,
+                        todoButton: _showTodo && !narrow,
+                        todoOpen: todoWide ? todoBeside : _todoOpen,
+                        onTodo: todoWide
+                            ? () => unawaited(
+                                c.settings.set(
+                                  defs.calendarTodoOpen,
+                                  !_todoBesideOpen,
+                                ),
+                              )
+                            : () => setState(() => _todoOpen = !_todoOpen),
+                      ),
+                    ),
                     Positioned(
                       top: compactTop ? 12 : 20,
                       left: compactTop ? 16 : 28,
-                      child: KsEyebrow(
-                        label: s.calendarTitle,
-                        compact: compactTop,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: narrow ? 146 : 182,
+                        ),
+                        child: KsEyebrow(
+                          label: s.calendarTitle,
+                          compact: compactTop,
+                          allowProfileSwitch: !widget.screensaver,
+                        ),
                       ),
                     ),
                     // The chips sit in the top bar, centered between the
@@ -729,12 +903,15 @@ class _CalendarScreenState extends State<CalendarScreen> {
                     if (cal.enabled.isNotEmpty)
                       Positioned(
                         top: compactTop ? 2 : 8,
-                        left: narrow ? 150 : 200,
-                        right: narrow ? 52 : 200,
+                        left: narrow
+                            ? (switcherEyebrow ? 166 : 150)
+                            : (switcherEyebrow ? 214 : 200),
+                        right: narrow ? 52 : (switcherEyebrow ? 214 : 200),
                         height: compactTop ? 44 : 40,
                         child: _TopChips(
                           container: c,
                           named: layout == CalendarLayout.roomy,
+                          focus: _focus,
                         ),
                       ),
                     // A phone's header has no room left: New event waits at
@@ -749,12 +926,48 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           label: Text(s.calendarNewEvent),
                         ),
                       ),
+                    // A phone's To-do button waits across from New event.
+                    if (narrow && todoSheet && !_todoOpen)
+                      Positioned(
+                        left: 16,
+                        bottom: 16,
+                        child: ListenableBuilder(
+                          listenable: Listenable.merge([
+                            c.todo.items,
+                            c.todo.lists,
+                          ]),
+                          builder: (context, _) {
+                            final count = _todoCount;
+                            return FloatingActionButton.extended(
+                              heroTag: null,
+                              backgroundColor:
+                                  theme.colorScheme.surfaceContainerHigh,
+                              foregroundColor: theme.colorScheme.onSurface,
+                              onPressed: () => setState(() => _todoOpen = true),
+                              icon: const Icon(Icons.checklist_rounded),
+                              label: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(s.todoTitle),
+                                  if (count > 0) ...[
+                                    const SizedBox(width: 10),
+                                    _TodoBadge(count: count),
+                                  ],
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ),
                     // The screensaver's calendar is not the layout's:
                     // its button ends the screensaver. Beside Now Playing
                     // as the Compass center that would only open both
                     // again, so it has none there.
+                    // A screensaver only the chosen people dismiss has
+                    // no close button.
                     if (!(widget.screensaver &&
-                        c.screensaver.nowPlayingIsCenter))
+                        (c.screensaver.nowPlayingIsCenter ||
+                            c.screensaver.faceLocked.value)))
                       Positioned(
                         top: narrow ? 0 : 4,
                         right: narrow ? 4 : 8,
@@ -774,6 +987,40 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           ),
                         ),
                       ),
+                    // The lists over a small calendar: a sheet from the
+                    // right, from the bottom on a phone. A tap outside
+                    // closes it.
+                    if (todoSheet && _todoOpen) ...[
+                      Positioned.fill(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: _closeTodo,
+                          child: ColoredBox(
+                            color: Colors.black.withValues(
+                              alpha: theme.brightness == Brightness.dark
+                                  ? .55
+                                  : .42,
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (narrow)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          height: math.min(580, size.height * .72),
+                          child: _todoSheet(context, bottom: true),
+                        )
+                      else
+                        Positioned(
+                          top: 0,
+                          right: 0,
+                          bottom: 0,
+                          width: math.min(344, size.width - 56),
+                          child: _todoSheet(context, bottom: false),
+                        ),
+                    ],
                   ],
                 );
               },
@@ -784,7 +1031,82 @@ class _CalendarScreenState extends State<CalendarScreen> {
     );
   }
 
-  Widget _body(BuildContext context, CalendarLayout layout) {
+  /// The lists beside a wide calendar, on the surface Schedule's Today
+  /// card stands on.
+  Widget _todoPanel(BuildContext context, CalendarPaint paint) => Material(
+    color: paint.raised,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(24),
+      side: paint.raisedBorder?.top ?? BorderSide.none,
+    ),
+    clipBehavior: Clip.antiAlias,
+    child: TodoScreen(
+      key: _todoKey,
+      container: c,
+      panel: TodoPanelSpec(lists: _todoPick, hold: _hold),
+    ),
+  );
+
+  /// The lists over a small calendar, sliding in from the edge they stand
+  /// on.
+  Widget _todoSheet(BuildContext context, {required bool bottom}) {
+    final scheme = Theme.of(context).colorScheme;
+    final sheet = Material(
+      color: scheme.surfaceContainerHigh,
+      elevation: 8,
+      borderRadius: bottom
+          ? const BorderRadius.vertical(top: Radius.circular(28))
+          : const BorderRadius.horizontal(left: Radius.circular(24)),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (bottom)
+            Center(
+              child: Container(
+                width: 32,
+                height: 4,
+                margin: const EdgeInsets.only(top: 10),
+                decoration: BoxDecoration(
+                  color: scheme.outline.withValues(alpha: .6),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+          Expanded(
+            child: TodoScreen(
+              key: _todoKey,
+              container: c,
+              panel: TodoPanelSpec(
+                lists: _todoPick,
+                onClose: _closeTodo,
+                hold: _hold,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 1, end: 0),
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOutCubic,
+      builder: (context, t, child) => FractionalTranslation(
+        translation: bottom ? Offset(0, t) : Offset(t, 0),
+        child: child,
+      ),
+      child: sheet,
+    );
+  }
+
+  Widget _body(
+    BuildContext context,
+    CalendarLayout layout, {
+    bool todoBeside = false,
+    bool todoButton = false,
+    bool todoOpen = false,
+    VoidCallback? onTodo,
+  }) {
     final narrow = layout == CalendarLayout.narrow;
     final short = layout == CalendarLayout.short;
     final padding = switch (layout) {
@@ -799,14 +1121,6 @@ class _CalendarScreenState extends State<CalendarScreen> {
         : _views.contains(_view)
         ? _viewFor(layout, paint, events)
         : const SizedBox.shrink();
-    final swipeable = GestureDetector(
-      onHorizontalDragEnd: (d) {
-        final v = d.primaryVelocity ?? 0;
-        if (v.abs() < 300) return;
-        _go(v < 0 ? 1 : -1);
-      },
-      child: view,
-    );
     final gap = short ? 10.0 : 14.0;
     return Padding(
       padding: padding,
@@ -822,6 +1136,10 @@ class _CalendarScreenState extends State<CalendarScreen> {
             onNext: () => _go(1),
             onToday: _today,
             onNew: _canAdd && !narrow ? _newEvent : null,
+            onTodo: todoButton ? onTodo : null,
+            todoOpen: todoOpen,
+            todoChanges: Listenable.merge([c.todo.items, c.todo.lists]),
+            todoCount: () => _todoCount,
           ),
           if (narrow) ...[
             SizedBox(height: gap),
@@ -830,7 +1148,21 @@ class _CalendarScreenState extends State<CalendarScreen> {
           if (cal.snapshot.value.link == CalendarLink.offline)
             _OfflineLine(at: cal.snapshot.value.updatedAt),
           SizedBox(height: gap),
-          Expanded(child: swipeable),
+          Expanded(
+            child: todoBeside
+                ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(child: view),
+                      const SizedBox(width: 20),
+                      SizedBox(
+                        width: _todoWidth,
+                        child: _todoPanel(context, paint),
+                      ),
+                    ],
+                  )
+                : view,
+          ),
         ],
       ),
     );
@@ -857,6 +1189,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
           ? (start, calendar) => _newEvent(start: start, calendar: calendar)
           : null,
       highlight: c.calendar.highlight.value,
+      focus: _focus,
     );
     if (narrow) {
       return switch (_view) {
@@ -889,10 +1222,14 @@ class _ViewArgs {
     required this.onSelect,
     this.onNew,
     this.highlight,
+    this.focus = CalendarFocus.none,
   });
 
   /// The event a voice request was about, ringed until it fades.
   final CalendarHighlight? highlight;
+
+  /// The calendars of the people Face Recognition names at the kiosk.
+  final CalendarFocus focus;
 
   /// The ringed event's start when it is a timed one on [day], for the
   /// Day timeline to scroll to.
@@ -944,6 +1281,10 @@ class _Header extends StatelessWidget {
     required this.onNext,
     required this.onToday,
     this.onNew,
+    this.onTodo,
+    this.todoOpen = false,
+    this.todoChanges,
+    this.todoCount,
   });
 
   final ({String long, String short}) title;
@@ -957,6 +1298,15 @@ class _Header extends StatelessWidget {
   /// New event after the switcher: a filled pill on a tablet, a filled
   /// disc on a short panel. Null when this kiosk takes no new events.
   final VoidCallback? onNew;
+
+  /// The To-do button, with Show to-do lists on: it opens the lists over
+  /// a small calendar and puts them away or back beside a wide one. It
+  /// reads as picked while they are [todoOpen] and has [todoCount] of what
+  /// is due on it while they are not. Null without one.
+  final VoidCallback? onTodo;
+  final bool todoOpen;
+  final Listenable? todoChanges;
+  final int Function()? todoCount;
 
   @override
   Widget build(BuildContext context) {
@@ -1053,7 +1403,7 @@ class _Header extends StatelessWidget {
                                     theme.textTheme.labelLarge,
                               )
                         : 48);
-          final width = box.maxWidth - add;
+          final width = box.maxWidth - add - (onTodo == null ? 0 : 60);
           final leftMin =
               measure(title.short, titleStyle) + gap + arrows + 48 + 12;
           final switcherMax = math.max(
@@ -1104,6 +1454,29 @@ class _Header extends StatelessWidget {
                   ),
                 ),
               ],
+              if (onTodo != null) ...[
+                const SizedBox(width: 12),
+                ListenableBuilder(
+                  listenable: todoChanges!,
+                  builder: (context, _) {
+                    final count = todoCount!();
+                    return Badge(
+                      // Open, the lists say it themselves.
+                      isLabelVisible: count > 0 && !todoOpen,
+                      label: Text('$count'),
+                      backgroundColor: theme.colorScheme.primary,
+                      textColor: theme.colorScheme.onPrimary,
+                      offset: const Offset(-2, 2),
+                      child: IconButton.filledTonal(
+                        onPressed: onTodo,
+                        isSelected: todoOpen,
+                        tooltip: s.todoTitle,
+                        icon: const Icon(Icons.checklist_rounded),
+                      ),
+                    );
+                  },
+                ),
+              ],
               if (onNew != null) ...[
                 const SizedBox(width: 12),
                 if (roomy)
@@ -1122,6 +1495,37 @@ class _Header extends StatelessWidget {
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+/// How much is due on the lists, on the phone's To-do button.
+class _TodoBadge extends StatelessWidget {
+  const _TodoBadge({required this.count});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      constraints: const BoxConstraints(minWidth: 20),
+      height: 20,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: scheme.primary,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Text(
+        '$count',
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          height: 1,
+          color: scheme.onPrimary,
+        ),
       ),
     );
   }
@@ -1251,10 +1655,17 @@ class _SegmentScrollState extends State<_SegmentScroll> {
 /// phone). A tap hides the calendar on this kiosk and the choice stays.
 /// More than fit scroll under the edge fade.
 class _TopChips extends StatelessWidget {
-  const _TopChips({required this.container, required this.named});
+  const _TopChips({
+    required this.container,
+    required this.named,
+    required this.focus,
+  });
 
   final AppContainer container;
   final bool named;
+
+  /// Its people's chips get a ring in their color.
+  final CalendarFocus focus;
 
   @override
   Widget build(BuildContext context) {
@@ -1264,6 +1675,9 @@ class _TopChips extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     void toggle(String entity) =>
         unawaited(cal.setHidden(entity, !hidden.contains(entity)));
+    Color? ring(String entity) => !hidden.contains(entity) && focus.has(entity)
+        ? paint.base(entity)
+        : null;
     final chips = [
       for (final source in cal.enabled)
         if (named)
@@ -1274,6 +1688,10 @@ class _TopChips extends StatelessWidget {
               on: !hidden.contains(source.entity),
               tint: paint.soft(source.entity),
               border: scheme.outlineVariant,
+              ring: ring(source.entity),
+              trailing: ring(source.entity) == null
+                  ? null
+                  : CalendarFaceIcon(color: scheme.onSurfaceVariant),
               avatar: CalendarAvatar(
                 container: container,
                 entity: source.entity,
@@ -1294,12 +1712,15 @@ class _TopChips extends StatelessWidget {
                 width: 42,
                 height: 44,
                 child: Center(
-                  child: CalendarAvatar(
-                    container: container,
-                    entity: source.entity,
-                    paint: paint,
-                    size: 30,
-                    muted: hidden.contains(source.entity),
+                  child: CalendarRing(
+                    color: ring(source.entity),
+                    child: CalendarAvatar(
+                      container: container,
+                      entity: source.entity,
+                      paint: paint,
+                      size: 30,
+                      muted: hidden.contains(source.entity),
+                    ),
                   ),
                 ),
               ),
@@ -1329,6 +1750,8 @@ class CalendarChip extends StatelessWidget {
     required this.border,
     required this.avatar,
     required this.onTap,
+    this.ring,
+    this.trailing,
   });
 
   final String label;
@@ -1336,7 +1759,15 @@ class CalendarChip extends StatelessWidget {
   final Color tint;
   final Color border;
   final Widget avatar;
-  final VoidCallback onTap;
+
+  /// Null for a chip that shows its calendar and cannot be changed.
+  final VoidCallback? onTap;
+
+  /// Its person is at the kiosk or in view: a ring in their color.
+  final Color? ring;
+
+  /// After the label, such as the face icon of a person in view.
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -1347,14 +1778,18 @@ class CalendarChip extends StatelessWidget {
       child: Material(
         color: on ? tint : Colors.transparent,
         shape: StadiumBorder(
-          side: on ? BorderSide.none : BorderSide(color: border),
+          side: ring != null
+              ? BorderSide(color: ring!, width: 2)
+              : on
+              ? BorderSide.none
+              : BorderSide(color: border),
         ),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: onTap,
           child: Container(
             height: 38,
-            padding: const EdgeInsets.fromLTRB(5, 0, 16, 0),
+            padding: EdgeInsets.fromLTRB(5, 0, trailing == null ? 16 : 12, 0),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -1368,6 +1803,7 @@ class CalendarChip extends StatelessWidget {
                     color: on ? scheme.onSurface : scheme.onSurfaceVariant,
                   ),
                 ),
+                if (trailing != null) ...[const SizedBox(width: 6), trailing!],
               ],
             ),
           ),
@@ -1375,6 +1811,56 @@ class CalendarChip extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A ring in [color] around an avatar, clear of it, for a person Face
+/// Recognition names at the kiosk. Without a color the avatar stays as it
+/// is, or keeps the ring's room with [reserve] so a row of them lines up.
+class CalendarRing extends StatelessWidget {
+  const CalendarRing({
+    super.key,
+    required this.color,
+    required this.child,
+    this.reserve = false,
+  });
+
+  final Color? color;
+  final Widget child;
+  final bool reserve;
+
+  @override
+  Widget build(BuildContext context) {
+    final ring = color;
+    if (ring == null) {
+      return reserve
+          ? Padding(padding: const EdgeInsets.all(4), child: child)
+          : child;
+    }
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: Border.all(color: ring, width: 2),
+      ),
+      child: child,
+    );
+  }
+}
+
+/// Vision Match's face icon, after the name of a person in view.
+class CalendarFaceIcon extends StatelessWidget {
+  const CalendarFaceIcon({super.key, required this.color, this.size = 16});
+
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => SvgPicture.string(
+    '<svg viewBox="0 0 24 24"><path d="$faceRecognitionIconPath"/></svg>',
+    width: size,
+    height: size,
+    colorFilter: ColorFilter.mode(color, BlendMode.srcIn),
+  );
 }
 
 class _OfflineLine extends StatelessWidget {
@@ -2000,9 +2486,18 @@ class _DayLanes extends StatelessWidget {
   Widget build(BuildContext context) {
     final cal = args.cal;
     final hidden = cal.hidden.value;
-    final lanes = [
+    final shown = [
       for (final c in cal.enabled)
         if (!hidden.contains(c.entity)) c,
+    ];
+    // The people at the kiosk get the first lanes, the person at the
+    // kiosk's first, then everyone else in the order of Settings.
+    final focus = args.focus;
+    final lanes = [
+      for (final entity in focus.entities)
+        ...shown.where((c) => c.entity == entity),
+      for (final c in shown)
+        if (!focus.has(c.entity)) c,
     ];
     final day = args.anchor;
     final events = eventsOn(args.events, day);
@@ -2062,11 +2557,18 @@ class _DayLanes extends StatelessWidget {
         lanesRow(
           (lane) => Row(
             children: [
-              CalendarAvatar(
-                container: args.container,
-                entity: lane.entity,
-                paint: args.paint,
-                size: short ? 24 : 30,
+              CalendarRing(
+                color: focus.has(lane.entity)
+                    ? args.paint.base(lane.entity)
+                    : null,
+                // Every lane's name on the same line as the ringed ones.
+                reserve: !focus.isEmpty,
+                child: CalendarAvatar(
+                  container: args.container,
+                  entity: lane.entity,
+                  paint: args.paint,
+                  size: short ? 24 : 30,
+                ),
               ),
               const SizedBox(width: 8),
               Flexible(
@@ -2080,6 +2582,10 @@ class _DayLanes extends StatelessWidget {
                   ),
                 ),
               ),
+              if (focus.has(lane.entity)) ...[
+                const SizedBox(width: 6),
+                CalendarFaceIcon(color: scheme.onSurfaceVariant),
+              ],
             ],
           ),
         ),
@@ -2155,6 +2661,10 @@ class _DayLanes extends StatelessWidget {
             onSlot: args.onNew == null
                 ? null
                 : (lane, start) => args.onNew!(start, lanes[lane].entity),
+            slotLanes: [
+              for (final lane in lanes)
+                cal.calendarAllows(lane.entity, calendarCreates),
+            ],
           ),
         ),
       ],
@@ -2177,6 +2687,7 @@ class _Timeline extends StatefulWidget {
     required this.gap,
     required this.build,
     this.onSlot,
+    this.slotLanes,
   });
 
   final DateTime day;
@@ -2194,6 +2705,10 @@ class _Timeline extends StatefulWidget {
   /// A tap on an empty hour drops a slot there, and a tap on the slot calls
   /// this with its lane and hour. Null when this kiosk takes no new events.
   final void Function(int lane, DateTime start)? onSlot;
+
+  /// Whether each lane takes a slot: not a calendar that takes no new
+  /// events. Every lane does when null.
+  final List<bool>? slotLanes;
 
   @override
   State<_Timeline> createState() => _TimelineState();
@@ -2323,7 +2838,7 @@ class _TimelineState extends State<_Timeline> {
   Widget _lane(int lane) => LayoutBuilder(
     builder: (context, box) {
       final hh = widget.hourHeight;
-      final onSlot = widget.onSlot;
+      final onSlot = (widget.slotLanes?[lane] ?? true) ? widget.onSlot : null;
       final slot = _slot;
       return Stack(
         children: [
@@ -2535,6 +3050,22 @@ class _MonthCell extends StatelessWidget {
                   ? events.length
                   : math.max(0, ((room - moreHeight) / slot).floor());
               final more = events.length - shown;
+              // The room a day leaves under its entries goes to the titles
+              // that need a second line, the earliest first. That room
+              // includes the gap after the last entry, which nothing
+              // follows. A day that already drops entries keeps them on
+              // one line.
+              final wrapped = more > 0 || events.isEmpty
+                  ? const <double>[]
+                  : _monthWraps(
+                      context,
+                      args,
+                      events,
+                      day,
+                      box.maxWidth,
+                      itemHeight,
+                      room - events.length * slot + gap,
+                    );
               // Too small to list what is on (an Echo Show 5's month): a dot
               // per event in its calendar's colors, and how many when they
               // do not all fit.
@@ -2589,14 +3120,16 @@ class _MonthCell extends StatelessWidget {
                     muted: !inMonth,
                   ),
                   SizedBox(height: gap),
-                  for (final e in events.take(shown)) ...[
+                  for (var i = 0; i < shown; i++) ...[
                     _MonthItem(
                       args: args,
-                      event: e,
+                      event: events[i],
                       day: day,
+                      width: box.maxWidth,
                       height: itemHeight,
+                      wrapped: i < wrapped.length ? wrapped[i] : 0,
                     ),
-                    SizedBox(height: gap),
+                    if (i < shown - 1 || more > 0) SizedBox(height: gap),
                   ],
                   if (more > 0)
                     Container(
@@ -2624,38 +3157,139 @@ class _MonthCell extends StatelessWidget {
   }
 }
 
+/// What a Month entry reads in a cell [width] wide and the width its text
+/// has: a timed one starts with its time, after its dot.
+({InlineSpan span, double width, bool timed}) _monthLabel(
+  BuildContext context,
+  _ViewArgs args,
+  CalendarEvent event,
+  DateTime day,
+  double width,
+) {
+  final short = args.short;
+  final size = short ? 11.5 : 12.5;
+  final title = TextSpan(
+    text: event.summary,
+    style: TextStyle(fontSize: size, fontWeight: FontWeight.w500),
+  );
+  if (event.allDay || _coversDay(event, day)) {
+    return (span: title, width: width - (short ? 10 : 16), timed: false);
+  }
+  final inner = width - (short ? 6 : 12);
+  // A narrow cell (a tablet in portrait) keeps the title and leaves the
+  // time to the event's details.
+  if (inner < 110) {
+    return (span: title, width: inner - (short ? 11 : 14), timed: true);
+  }
+  // The space after the time is as wide as the gap after the dot.
+  final time = calendarTime(context, _startOn(event, day), short: true);
+  return (
+    span: TextSpan(
+      children: [
+        TextSpan(
+          text: '$time${short ? '\u2004' : '\u2002'}',
+          style: _mutedStyle(context, size),
+        ),
+        title,
+      ],
+    ),
+    width: inner - (short ? 11 : 14),
+    timed: true,
+  );
+}
+
+/// A Month entry on two lines sets them closer than the theme does, with
+/// this much room above and below.
+const _monthWrapStyle = TextStyle(height: 1.2);
+const _monthWrapPad = 1.0;
+
+/// The height of each of a day's Month entries' text when it takes two
+/// lines, or 0 for an entry that stays on one. [spare] is the room the day
+/// has left with every entry on one line, each [height] tall. It goes to
+/// the entries whose text does not fit, in the order they are listed.
+List<double> _monthWraps(
+  BuildContext context,
+  _ViewArgs args,
+  List<CalendarEvent> events,
+  DateTime day,
+  double width,
+  double height,
+  double spare,
+) {
+  final wrapped = List<double>.filled(events.length, 0);
+  final style = DefaultTextStyle.of(context);
+  final painter = TextPainter(
+    textDirection: Directionality.of(context),
+    textScaler: MediaQuery.textScalerOf(context),
+    locale: Localizations.maybeLocaleOf(context),
+    textHeightBehavior: style.textHeightBehavior,
+    maxLines: 2,
+    ellipsis: '\u2026',
+  );
+  try {
+    for (var i = 0; i < events.length; i++) {
+      final label = _monthLabel(context, args, events[i], day, width);
+      painter
+        ..text = TextSpan(
+          style: style.style.merge(_monthWrapStyle),
+          children: [label.span],
+        )
+        ..layout(maxWidth: math.max(0, label.width));
+      if (painter.computeLineMetrics().length < 2) continue;
+      final cost = painter.height + 2 * _monthWrapPad - height;
+      if (cost > spare) continue;
+      wrapped[i] = painter.height;
+      spare -= math.max(0, cost);
+    }
+  } finally {
+    painter.dispose();
+  }
+  return wrapped;
+}
+
 class _MonthItem extends StatelessWidget {
   const _MonthItem({
     required this.args,
     required this.event,
     required this.day,
+    required this.width,
     required this.height,
+    this.wrapped = 0,
   });
 
   final _ViewArgs args;
   final CalendarEvent event;
   final DateTime day;
+
+  /// The cell's width inside its padding.
+  final double width;
+
+  /// The height of an entry on one line.
   final double height;
+
+  /// The height of its text on two lines, or 0 to stay on one line.
+  final double wrapped;
 
   @override
   Widget build(BuildContext context) {
     final short = args.short;
-    final timed = !event.allDay && !_coversDay(event, day);
-    final size = short ? 11.5 : 12.5;
-    final text = Text(
-      event.summary,
-      maxLines: 1,
+    final label = _monthLabel(context, args, event, day, width);
+    final two = wrapped > 0;
+    final tall = two ? wrapped + 2 * _monthWrapPad : height;
+    final text = Text.rich(
+      label.span,
+      maxLines: two ? 2 : 1,
       overflow: TextOverflow.ellipsis,
-      style: TextStyle(fontSize: size, fontWeight: FontWeight.w500),
+      style: two ? _monthWrapStyle : null,
     );
-    if (!timed) {
+    if (!label.timed) {
       return CustomPaint(
         painter: CalendarBands(
           args.paint.strongs(event.calendars),
           radius: short ? 5 : 7,
         ),
         child: Container(
-          height: height,
+          height: tall,
           padding: EdgeInsets.symmetric(horizontal: short ? 5 : 8),
           alignment: Alignment.centerLeft,
           child: text,
@@ -2663,29 +3297,27 @@ class _MonthItem extends StatelessWidget {
       );
     }
     return SizedBox(
-      height: height,
+      height: tall,
       child: Padding(
         padding: EdgeInsets.symmetric(horizontal: short ? 3 : 6),
-        // A narrow cell (a tablet in portrait) keeps the title and leaves
-        // the time to the event's details.
-        child: LayoutBuilder(
-          builder: (context, box) => Row(
-            children: [
-              _Dot(
-                colors: args.paint.bases(event.calendars),
-                size: short ? 7 : 8,
-              ),
-              SizedBox(width: short ? 4 : 6),
-              if (box.maxWidth >= 110) ...[
-                Text(
-                  calendarTime(context, _startOn(event, day), short: true),
-                  style: _mutedStyle(context, size),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // The dot stays on the first line.
+            SizedBox(
+              height: two ? wrapped / 2 + 2 * _monthWrapPad : height,
+              child: Center(
+                child: _Dot(
+                  colors: args.paint.bases(event.calendars),
+                  size: short ? 7 : 8,
                 ),
-                SizedBox(width: short ? 4 : 6),
-              ],
-              Expanded(child: text),
-            ],
-          ),
+              ),
+            ),
+            SizedBox(width: short ? 4 : 6),
+            Expanded(
+              child: Align(alignment: Alignment.centerLeft, child: text),
+            ),
+          ],
         ),
       ),
     );
@@ -2735,8 +3367,17 @@ class _TodayPanel extends StatelessWidget {
     final now = DateTime.now();
     final today = args.today;
     final coming = upNext(args.events, now);
-    final next = coming.isEmpty ? null : coming.first;
-    final later = coming.skip(1).toList();
+    // The person at the kiosk's next event when they have one left today,
+    // the household's otherwise.
+    final lead = args.focus.lead;
+    final theirs = lead == null || args.focus.leadName.isEmpty
+        ? null
+        : coming.where((e) => e.calendars.contains(lead)).firstOrNull;
+    final next = theirs ?? (coming.isEmpty ? null : coming.first);
+    final later = [
+      for (final e in coming)
+        if (!identical(e, next)) e,
+    ];
     final allDay = [
       for (final e in eventsOn(args.events, today))
         if (e.allDay || _coversDay(e, today)) e,
@@ -2822,12 +3463,19 @@ class _TodayPanel extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    Text(
-                      s.calendarUpNext.toUpperCase(),
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: .6,
+                    Flexible(
+                      child: Text(
+                        (theirs != null
+                                ? s.calendarUpNextFor(args.focus.leadName)
+                                : s.calendarUpNext)
+                            .toUpperCase(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: .6,
+                        ),
                       ),
                     ),
                     const SizedBox(width: 8),

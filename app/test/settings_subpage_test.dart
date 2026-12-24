@@ -23,7 +23,7 @@ void main() {
   }
 
   test(
-    'the Voice Match settings are on the Ground Control Voice Match page, right after Realtime',
+    'the Voice Match settings are on the Voice Match page under Ground Control',
     () {
       final vm = [
         for (final d in defs.allSettings)
@@ -32,64 +32,92 @@ void main() {
       expect(vm.map((d) => d.key), [
         'voice_match.enabled',
         'voice_match.policy',
-        'voice_match.people',
         'voice_match.rejected',
-        'voice_match.end_on_other_voice',
         'voice_match.speaker_sensor',
         'voice_match.show_speaker',
         'voice_match.allow_enroll',
+        'voice_match.end_on_other_voice',
+        'voice_match.wake_word_aligner',
+        'voice_match.isolation',
       ]);
       for (final d in vm) {
-        expect(d.category, 'Voice Satellite', reason: d.key);
-        expect(d.subpage, 'Ground Control Voice Match', reason: d.key);
+        expect(d.category, 'Ground Control', reason: d.key);
+        expect(d.subpage, 'Voice Match', reason: d.key);
       }
+      // Grouped by the Voice Match features, as in Ground Control.
+      expect(
+        {for (final d in vm.skip(1)) d.key: d.section},
+        {
+          'voice_match.policy': 'Recognition',
+          'voice_match.rejected': 'Recognition',
+          'voice_match.speaker_sensor': 'Recognition',
+          'voice_match.show_speaker': 'Recognition',
+          'voice_match.allow_enroll': 'Recognition',
+          'voice_match.end_on_other_voice': 'Trimming',
+          'voice_match.wake_word_aligner': 'Wake Word Aligner',
+          'voice_match.isolation': 'Isolation',
+        },
+      );
+      // Isolation runs on what Trimming sends back, so it follows Trimming.
+      expect(
+        defs.voiceMatchIsolation.dependsOn,
+        'voice_match.end_on_other_voice',
+      );
+      expect(defs.voiceMatchIsolation.defaultValue, isTrue);
+      // The Wake Word Aligner works on the wake word a Trimming session
+      // sends, so it follows Trimming, in its own group after it. It only
+      // has something to do with Talk right after the wake word on.
+      expect(
+        defs.voiceMatchWakeWordAligner.dependsOn,
+        'voice_match.end_on_other_voice',
+      );
+      expect(
+        defs.voiceMatchWakeWordAligner.alsoDependsOn,
+        'voice.seamless_wake',
+      );
+      expect(defs.voiceMatchWakeWordAligner.defaultValue, isTrue);
       // The switch follows Voice Satellite and Ground Control, the rest
       // follow the switch (or the policy, for the chosen people and what
       // happens to a voice that is not chosen).
       expect(defs.voiceMatchEnabled.dependsOn, 'voice.enabled');
       expect(defs.voiceMatchEnabled.alsoDependsOn, 'ground_control.enabled');
       expect(defs.voiceMatchRejected.dependsOn, 'voice_match.policy');
-      expect(defs.voiceMatchRejected.dependsOnValue, 'people');
-      expect(defs.voiceMatchPeople.dependsOn, 'voice_match.policy');
-      expect(defs.voiceMatchPeople.dependsOnValue, 'people');
-      expect(defs.voiceMatchPolicy.options, ['anyone', 'people']);
+      expect(defs.voiceMatchRejected.dependsOnValue, 'allowed');
+      expect(defs.voiceMatchPolicy.options, ['anyone', 'allowed']);
       expect(defs.voiceMatchPolicy.defaultValue, 'anyone');
-      final byPolicy = {defs.voiceMatchRejected, defs.voiceMatchPeople};
+      final byPolicy = {defs.voiceMatchRejected};
       for (final d in vm.where(
-        (d) => d != defs.voiceMatchEnabled && !byPolicy.contains(d),
+        (d) =>
+            d != defs.voiceMatchEnabled &&
+            d != defs.voiceMatchIsolation &&
+            d != defs.voiceMatchWakeWordAligner &&
+            !byPolicy.contains(d),
       )) {
         expect(d.dependsOn, 'voice_match.enabled', reason: d.key);
       }
-      // Entry rows follow allSettings: Voice Match comes after Realtime.
+      // Entry rows follow allSettings: Voice Match, then Vision Match.
       final pages = <String>[];
       for (final d in defs.allSettings) {
-        if (d.category == 'Voice Satellite' &&
+        if (d.category == 'Ground Control' &&
             d.subpage != null &&
             !pages.contains(d.subpage)) {
           pages.add(d.subpage!);
         }
       }
+      expect(pages, ['Voice Match', 'Vision Match']);
+      expect(defs.subpageHints['Voice Match'], isNotEmpty);
+      expect(defs.subpageHints['Vision Match'], isNotEmpty);
+      // Nothing about Voice Match is left on the Voice Satellite pages.
       expect(
-        pages.indexOf('Ground Control Voice Match'),
-        pages.indexOf('Realtime') + 1,
+        defs.allSettings.where(
+          (d) =>
+              d.category == 'Voice Satellite' &&
+              d.key.startsWith('voice_match.'),
+        ),
+        isEmpty,
       );
-      expect(defs.subpageHints['Ground Control Voice Match'], isNotEmpty);
     },
   );
-
-  test('the chosen people are stored by id and name, each once', () {
-    expect(defs.decodeVoiceMatchPeople('[]'), isEmpty);
-    expect(defs.decodeVoiceMatchPeople('not json'), isEmpty);
-    expect(defs.decodeVoiceMatchPeople('{"id": "a"}'), isEmpty);
-    final picks = defs.decodeVoiceMatchPeople(
-      '[{"id": "a", "name": "Ana"}, {"id": "a", "name": "Ana"}, {"id": "b"}, {"name": "x"}, 3]',
-    );
-    expect(picks, [(id: 'a', name: 'Ana'), (id: 'b', name: '')]);
-    expect(
-      defs.normalizeVoiceMatchPeople('[{"id": "a", "name": "Ana"}, 3]'),
-      '[{"id":"a","name":"Ana"}]',
-    );
-  });
 
   test('Ground Control has its own page, with the connection on it', () {
     final gc = [
@@ -99,19 +127,18 @@ void main() {
     expect(gc.map((d) => d.key), [
       'ground_control.enabled',
       'ground_control.address',
-      'ground_control.voice_match',
     ]);
     for (final d in gc) {
       expect(d.category, 'Ground Control', reason: d.key);
       expect(d.subpage, isNull, reason: d.key);
     }
     expect(defs.groundControlAddress.dependsOn, 'ground_control.enabled');
-    // Features, after Connection: Voice Match opens its page under Voice
-    // Satellite, at its switch.
-    expect(defs.groundControlAddress.section, 'Connection');
-    expect(defs.groundControlVoiceMatch.section, 'Features');
-    expect(defs.groundControlVoiceMatch.linksTo, defs.voiceMatchEnabled.key);
-    expect(defs.voiceMatchEnabled.subpage, 'Ground Control Voice Match');
+    // The address sits with the switch, then the feature pages: Voice
+    // Match and Vision Match.
+    expect(defs.groundControlAddress.section, isNull);
+    expect(defs.voiceMatchEnabled.subpage, 'Voice Match');
+    expect(defs.visionMatchEnabled.subpage, 'Vision Match');
+    expect(defs.visionMatchEnabled.category, 'Ground Control');
     // Nothing on the Voice Match page still connects to the service.
     expect(
       defs.allSettings.where((d) => d.key == 'voice_match.address'),
@@ -124,7 +151,7 @@ void main() {
       for (final d in defs.allSettings)
         if (!d.hidden && d.category == 'Timers') d.key,
     ];
-    expect(timers, contains(defs.voiceTimerPills.key));
+    expect(timers, contains(defs.timersDisplay.key));
     expect(timers, contains(defs.voiceTimersShareWith.key));
     expect(timers, contains(defs.voiceChimeTimer.key));
     expect(timers, contains(defs.voiceChimeTimerVolume.key));
@@ -134,70 +161,125 @@ void main() {
       ),
       isEmpty,
     );
-    // The page has no pages of its own.
+    // Its pages: the two that come with a Show timers as choice and carry
+    // its name, Shared timers and When a timer ends.
     expect(
-      defs.allSettings.where(
-        (d) => d.category == 'Timers' && d.subpage != null,
-      ),
-      isEmpty,
+      {
+        for (final d in defs.allSettings)
+          if (d.category == 'Timers' && d.subpage != null) d.subpage,
+      },
+      {'Full screen view', 'Pills', 'Shared timers', 'When a timer ends'},
     );
-    // The pills switch shows for both voice runtimes, under Enable timers
+    for (final page in [
+      'Full screen view',
+      'Pills',
+      'Shared timers',
+      'When a timer ends',
+    ]) {
+      expect(defs.subpageHintFor('Timers', page), isNotEmpty, reason: page);
+    }
+    expect(
+      defs.timersDisplay.optionLabels![defs.timersDisplayView],
+      'Full screen view',
+    );
+    expect(defs.timersDisplay.optionLabels![defs.timersDisplayPills], 'Pills');
+    // Show timers as shows for both voice runtimes, under Enable timers
     // alone (issue #1508).
-    expect(defs.voiceTimerPills.dependsOn, defs.timersEnabled.key);
+    expect(defs.timersDisplay.dependsOn, defs.timersEnabled.key);
     // Timers is a fleet category of its own. Share with and the sound
     // stay on each kiosk.
-    expect(defs.fleetCategoryOf(defs.voiceTimerPills), 'Timers');
+    expect(defs.fleetCategoryOf(defs.timersDisplay), 'Timers');
     expect(defs.fleetSyncCategories.map((c) => c.$1), contains('Timers'));
     expect(defs.voiceTimersShareWith.perDevice, isTrue);
     expect(defs.voiceChimeTimer.perDevice, isTrue);
   });
 
-  test('the Timers groups run Shared timers, When a timer ends, Text to '
-      'Speech, Pills', () {
-    final sections = <String>[];
-    // The untitled card on top: Enable timers, the near completion slider,
-    // then the link to Drawer menu items.
-    expect(
-      [
-        for (final d in defs.allSettings)
-          if (d.category == 'Timers' && d.section == null && !d.hidden) d.key,
-      ],
-      [
-        defs.timersEnabled.key,
-        defs.timersShowOnStart.key,
-        defs.timersShowBeforeEnd.key,
-        defs.timersPauseScreensaver.key,
-        defs.timersMenu.key,
-      ],
-    );
+  test('the Timers page keeps the switch, the view scale, the menu link '
+      'and Show timers as, and the rest is on pages', () {
+    List<String> keys(bool Function(defs.SettingDef<Object>) test) => [
+      for (final d in defs.allSettings)
+        if (d.category == 'Timers' && !d.hidden && test(d)) d.key,
+    ];
+    // The untitled card, with Show timers as last.
+    expect(keys((d) => d.subpage == null), [
+      defs.timersEnabled.key,
+      defs.timersViewScale.key,
+      defs.timersMenu.key,
+      defs.timersDisplay.key,
+    ]);
+    // The pages follow in the order their entry rows take, one after
+    // another: the page of the picked choice, Shared timers, When a timer
+    // ends.
+    final pages = <String>[];
+    for (final d in defs.allSettings) {
+      if (d.category != 'Timers' || d.hidden || d.subpage == null) continue;
+      if (pages.isEmpty || pages.last != d.subpage) pages.add(d.subpage!);
+    }
+    expect(pages, [
+      'Full screen view',
+      'Pills',
+      'Shared timers',
+      'When a timer ends',
+    ]);
+    expect(keys((d) => d.subpage == 'Shared timers'), [
+      defs.voiceTimersShare.key,
+      defs.voiceTimersShareWith.key,
+      defs.voiceTimersReceive.key,
+    ]);
+    expect(keys((d) => d.subpage == 'Full screen view'), [
+      defs.timersShowOnStart.key,
+      defs.timersShowBeforeEnd.key,
+      defs.timersPauseScreensaver.key,
+    ]);
+    expect(keys((d) => d.subpage == 'Pills'), [
+      defs.voiceTimerNameInPill.key,
+      defs.voiceTimerPillScale.key,
+      defs.voiceTimerAlertPill.key,
+      defs.voiceTimerNameOnAlert.key,
+    ]);
+    expect(keys((d) => d.subpage == 'When a timer ends'), [
+      defs.voiceChimeTimer.key,
+      defs.voiceChimeTimerVolume.key,
+      defs.voiceMuteTimers.key,
+      defs.timersSilenceAfter.key,
+      defs.timersDismissAfter.key,
+      defs.voiceTimerSpeak.key,
+      defs.voiceTimerPhrase.key,
+      defs.voiceTimerNamedPhrase.key,
+      defs.timersTtsEngine.key,
+      defs.timersTtsLanguage.key,
+      defs.timersTtsVoice.key,
+    ]);
+    // Timers view scale stays on the main page: the view opens by hand
+    // with every choice.
+    expect(defs.timersViewScale.subpage, isNull);
     expect(defs.timersShowOnStart.defaultValue, isTrue);
     expect(defs.timersPauseScreensaver.defaultValue, isFalse);
     expect(defs.timersShowBeforeEnd.min, 30);
     expect(defs.timersShowBeforeEnd.max, 300);
     expect(defs.timersShowBeforeEnd.step, 30);
     expect(defs.timersMenu.linksTo, defs.uiDrawerItems.key);
+    expect(defs.timersViewScale.defaultValue, 100);
+    expect(defs.timersViewScale.min, 75);
+    expect(defs.timersViewScale.max, 200);
+    final sections = <String>[];
     for (final d in defs.allSettings) {
       if (d.hidden || d.category != 'Timers' || d.section == null) continue;
       if (sections.isEmpty || sections.last != d.section) {
         sections.add(d.section!);
       }
     }
-    expect(sections, [
-      'Shared timers',
-      'When a timer ends',
-      'Text to Speech',
-      'Pills',
-    ]);
+    expect(sections, ['Shared timers', 'When a timer ends', 'Text to Speech']);
     // The engine shows with Speak when a timer ends, its language and
     // voice once an engine is picked. Empty is First available, as on Alarms.
     expect(defs.timersTtsEngine.dependsOn, defs.voiceTimerSpeak.key);
     expect(defs.timersTtsEngine.defaultValue, '');
     expect(defs.timersTtsLanguage.dependsOn, defs.timersTtsEngine.key);
     expect(defs.timersTtsVoice.dependsOn, defs.timersTtsEngine.key);
-    expect(defs.voiceTimerAlertPill.section, 'Pills');
   });
 
-  test('the pill rows show only with Show timers as pills on', () async {
+  test('the pill rows show only with Show timers as on Pills and the view '
+      'rows only on Full screen view', () async {
     SharedPreferences.setMockInitialValues({'ks.voice.enabled': true});
     final bus = EventBus();
     final log = Logger();
@@ -209,13 +291,34 @@ void main() {
       defs.voiceTimerAlertPill,
       defs.voiceTimerNameOnAlert,
     ];
+    final viewRows = [
+      defs.timersShowOnStart,
+      defs.timersShowBeforeEnd,
+      defs.timersPauseScreensaver,
+    ];
+    expect(s.get(defs.timersDisplay), defs.timersDisplayView);
+    expect(defs.timersDisplay.options, ['view', 'pills', 'none']);
     for (final d in rows) {
       expect(s.visible(d), isFalse, reason: d.key);
     }
-    await s.set(defs.voiceTimerPills, true);
+    for (final d in viewRows) {
+      expect(s.visible(d), isTrue, reason: d.key);
+    }
+    await s.set(defs.timersDisplay, defs.timersDisplayPills);
     for (final d in rows) {
       expect(s.visible(d), isTrue, reason: d.key);
     }
+    for (final d in viewRows) {
+      expect(s.visible(d), isFalse, reason: d.key);
+    }
+    // Audio only hides both sets and leaves what the view opened by hand
+    // still reads (issue #1808).
+    await s.set(defs.timersDisplay, defs.timersDisplayNone);
+    for (final d in [...rows, ...viewRows]) {
+      expect(s.visible(d), isFalse, reason: d.key);
+    }
+    expect(s.visible(defs.timersViewScale), isTrue);
+    expect(s.visible(defs.timersMenu), isTrue);
   });
 
   test(
@@ -226,19 +329,63 @@ void main() {
       final log = Logger();
       var s = SettingsManager(bus, CommandRegistry(log), log);
       await s.init();
-      expect(s.get(defs.voiceTimerPills), isFalse);
-      // Turned back on by hand, it stays on.
-      await s.set(defs.voiceTimerPills, true);
+      expect(s.get(defs.timersDisplay), defs.timersDisplayView);
+      // Picked again by hand, the pills stay.
+      await s.set(defs.timersDisplay, defs.timersDisplayPills);
       s = SettingsManager(bus, CommandRegistry(log), log);
       await s.init();
-      expect(s.get(defs.voiceTimerPills), isTrue);
+      expect(s.get(defs.timersDisplay), defs.timersDisplayPills);
     },
   );
+
+  test('a stored Show timers as pills switch becomes the pick', () async {
+    for (final (stored, pick) in [
+      (true, defs.timersDisplayPills),
+      (false, defs.timersDisplayView),
+    ]) {
+      SharedPreferences.setMockInitialValues({
+        // The pills were turned on after they became opt in.
+        'ks.internal.voice.timer_pills_off.migrated': '1',
+        'ks.voice.timer_pills': stored,
+      });
+      final log = Logger();
+      final s = SettingsManager(EventBus(), CommandRegistry(log), log);
+      await s.init();
+      expect(s.get(defs.timersDisplay), pick, reason: '$stored');
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.get('ks.voice.timer_pills'), isNull);
+    }
+  });
+
+  test('a backup or a fleet leader that still sends the pills switch sets '
+      'the pick', () async {
+    SharedPreferences.setMockInitialValues({});
+    final log = Logger();
+    final s = SettingsManager(EventBus(), CommandRegistry(log), log);
+    await s.init();
+    expect(await s.setFromJson('voice.timer_pills', true), isTrue);
+    expect(s.get(defs.timersDisplay), defs.timersDisplayPills);
+    expect(await s.setFromJson('voice.timer_pills', false), isTrue);
+    expect(s.get(defs.timersDisplay), defs.timersDisplayView);
+    // A batch that carries the pick itself already says it all.
+    await s.set(defs.timersDisplay, defs.timersDisplayNone);
+    expect(
+      await s.setFromJson(
+        'voice.timer_pills',
+        false,
+        batch: const {'timers.display': 'none', 'voice.timer_pills': false},
+      ),
+      isTrue,
+    );
+    expect(s.get(defs.timersDisplay), defs.timersDisplayNone);
+    expect(await s.setFromJson('timers.display', 'pills'), isTrue);
+    expect(await s.setFromJson('timers.display', 'both'), isFalse);
+  });
 
   test('the Home Assistant User Interface page holds both groups', () {
     final moved = [
       for (final d in defs.allSettings)
-        if (d.subpage == 'User Interface') d,
+        if (d.subpage == 'User Interface' && d.category == 'Home Assistant') d,
     ];
     // Both former top-level groups, and nothing else.
     expect(moved.map((d) => d.section).toSet(), {'User Interface', 'Haptics'});
@@ -371,8 +518,6 @@ void main() {
         if (d.subpage == 'Wake Word') d.key,
     ];
     expect(moved, [
-      defs.wakeWordPreferFp32.key,
-      defs.wakeWordResumeTimeoutSeconds.key,
       defs.voiceWakeWordEngine.key,
       defs.voiceAmazonLocale.key,
       defs.voiceWakeWordSensitivity.key,
@@ -455,11 +600,15 @@ void main() {
       defs.notificationsBlur.key,
       defs.notificationsChimeFile.key,
       defs.notificationsVolume.key,
+      defs.notificationsAlarmStream.key,
     ]);
     expect(defs.notificationsTransparency.section, 'Appearance');
     expect(defs.notificationsBlur.section, 'Appearance');
     expect(defs.notificationsChimeFile.section, 'Sound');
     expect(defs.notificationsVolume.section, 'Sound');
+    expect(defs.notificationsAlarmStream.section, 'Sound');
+    // Off until someone turns it on: a kiosk turned down stays quiet.
+    expect(defs.notificationsAlarmStream.defaultValue, isFalse);
     // Its entry row sits above the Bluetooth Proxy one: entry order
     // follows allSettings.
     final keys = defs.allSettings.map((d) => d.key).toList();
@@ -624,17 +773,8 @@ void main() {
     expect(defs.esphomeEntities.subpage, isNull);
   });
 
-  test('the Kiosk allowed actions are one page', () {
-    final moved = [
-      for (final d in defs.allSettings)
-        if (d.subpage == 'Allowed Actions') d.key,
-    ];
-    // The menu's own switch leads, then the action it gates, one per row,
-    // then the apps a locked launcher offers.
-    expect(moved.first, defs.kioskAllowDrawer.key);
-    expect(moved, hasLength(17));
-    expect(moved.last, defs.kioskAllowedApps.key);
-    // The protections stay on the page above: they are what kiosk mode is.
+  test('Kiosk Mode keeps Quick Controls access on the main Kiosk page', () {
+    expect(defs.kioskAllowDrawer.subpage, isNull);
     expect(defs.kioskExitGesture.subpage, isNull);
     expect(defs.kioskDisableStatusBar.subpage, isNull);
   });

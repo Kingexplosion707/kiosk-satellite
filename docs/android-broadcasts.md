@@ -12,7 +12,7 @@ Home Assistant gets the same changes as [Home Assistant Events](events.md).
 
 | Action | When | Extras |
 | --- | --- | --- |
-| `VS_STARTED` | A voice interaction begins: a turn, an announcement, a `vs_show` prompt, a realtime conversation or a ringing timer. | `reason`: `voice`, `announcement`, `show`, `conversation` or `timer` |
+| `VS_STARTED` | A voice interaction begins: a turn, an announcement, a `vs_show` prompt, a realtime conversation or a ringing timer. | `reason`: `voice`, `announcement`, `show`, `conversation` or `timer`. A turn, a realtime conversation and a `vs_show` also carry `slot`, the Assistant that answers (1 or 2), and `wake_word`, the wake word that started it, empty when none did. |
 | `VS_LISTENING` | The microphone opens for a command. | |
 | `VS_THINKING` | The command is in and the assistant is working on it. | |
 | `VS_SPEAKING` | The answer starts playing. | |
@@ -20,8 +20,6 @@ Home Assistant gets the same changes as [Home Assistant Events](events.md).
 | `VS_ENDED` | The interaction is over. Audio focus is released and the overlay is gone. | |
 
 `VS_ENDED` fires once per interaction. A follow-up question, an announcement that asks for a reply and a new wake word while the answer is still on screen all stay inside the same interaction. When **Keep the answer on screen** or **Keep results on screen** leaves the answer up, `VS_ENDED` waits for it to go, so the app you bring back never covers it. A double tap ends it early.
-
-These come from the built-in Voice Satellite. The Voice Satellite integration running in a dashboard does not send them.
 
 ### Timers
 

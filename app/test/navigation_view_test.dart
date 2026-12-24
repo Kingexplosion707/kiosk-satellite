@@ -1,7 +1,9 @@
-import 'package:flutter/animation.dart';
+import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kiosk_satellite/app_container.dart';
 import 'package:kiosk_satellite/core/events.dart';
+import 'package:kiosk_satellite/managers/dlna/dlna_manager.dart';
+import 'package:kiosk_satellite/managers/native_dashboards/dashboard_model.dart';
 import 'package:kiosk_satellite/managers/settings/definitions.dart' as defs;
 import 'package:kiosk_satellite/ui/compass/compass_controller.dart';
 import 'package:kiosk_satellite/ui/navigation_view.dart';
@@ -14,7 +16,6 @@ void main() {
 
   late AppContainer c;
   late CompassController compass;
-  late AnimationController drawer;
   late NavigationViewTracker tracker;
   late List<NavigationViewChanged> published;
 
@@ -24,15 +25,13 @@ void main() {
     await c.settings.init();
     c.device.appVersion = 'test';
     compass = CompassController(c)..start();
-    drawer = AnimationController(vsync: const TestVSync());
     published = [];
     c.bus.on<NavigationViewChanged>().listen(published.add);
-    tracker = NavigationViewTracker(c, compass, drawer)..start();
+    tracker = NavigationViewTracker(c, compass)..start();
   });
 
   tearDown(() async {
     tracker.dispose();
-    drawer.dispose();
     compass.dispose();
     await c.settings.dispose();
     await c.bus.dispose();
@@ -42,7 +41,16 @@ void main() {
   Map<String, Object?> now() => tracker.view.value.toJson();
 
   test('names the topmost page and publishes each change once', () async {
-    expect(now(), {'mode': 'classic', 'view': 'dashboard', 'id': null});
+    expect(now(), {
+      'mode': 'compass',
+      'view': 'dashboard',
+      'id': null,
+      'dialog': null,
+      'nowPlayingLayout': null,
+      'nowPlayingPanel': null,
+      'nowPlayingSide': null,
+      'nowPlayingControls': null,
+    });
     expect(tracker.viewsLayerHidden.value, isFalse);
 
     c.browser.overlayUrl.value = 'https://example.com';
@@ -51,7 +59,16 @@ void main() {
     expect(now()['view'], 'calendar');
     // A camera view comes up over the calendar.
     c.camera.activeViewId.value = 'a1';
-    expect(now(), {'mode': 'classic', 'view': 'camera', 'id': 'a1'});
+    expect(now(), {
+      'mode': 'compass',
+      'view': 'camera',
+      'id': 'a1',
+      'dialog': null,
+      'nowPlayingLayout': null,
+      'nowPlayingPanel': null,
+      'nowPlayingSide': null,
+      'nowPlayingControls': null,
+    });
     expect(tracker.viewsLayerHidden.value, isFalse);
     c.camera.activeViewId.value = null;
     c.calendar.visible.value = false;
@@ -67,21 +84,116 @@ void main() {
     ]);
   });
 
-  test('the views layer stands down under the menu and a swipe', () async {
-    drawer.value = 0.4;
-    expect(now()['view'], 'menu');
-    expect(tracker.viewsLayerHidden.value, isTrue);
-    drawer.value = 0;
-    expect(now()['view'], 'dashboard');
-    expect(tracker.viewsLayerHidden.value, isFalse);
-
-    await c.settings.setFromJson(defs.navStyle.key, 'compass');
+  test('names a native dashboard\'s more info dialog and popup', () async {
+    final dashboards = c.nativeDashboards;
+    dashboards.popup.value = DashboardCard.fromJson({
+      'type': 'popup',
+      'hash': '#garage',
+    }, '');
+    expect(now()['dialog'], 'popup');
+    // A more info dialog opened from the popup shows over it.
+    dashboards.moreInfo.value = 'cover.garage';
+    expect(now()['dialog'], 'more_info');
+    // A page over the dashboard covers them.
+    c.calendar.visible.value = true;
+    expect(now()['view'], 'calendar');
+    expect(now()['dialog'], isNull);
+    c.calendar.visible.value = false;
+    expect(now()['dialog'], 'more_info');
+    dashboards.moreInfo.value = null;
+    expect(now()['dialog'], 'popup');
+    // The question an action asks shows over the popup it was run from.
+    unawaited(
+      dashboards.runAction({'action': 'more-info', 'confirmation': true}),
+    );
+    expect(now()['dialog'], 'confirmation');
+    dashboards.answerConfirmation(false);
+    expect(now()['dialog'], 'popup');
+    dashboards.popup.value = null;
+    expect(now()['dialog'], isNull);
     await Future<void>.delayed(Duration.zero);
+    expect(
+      [for (final e in published) e.dialog ?? e.view],
+      [
+        'popup',
+        'more_info',
+        'calendar',
+        'more_info',
+        'popup',
+        'confirmation',
+        'popup',
+        'dashboard',
+      ],
+    );
+  });
+
+  // Plugins read how Now Playing is drawn (issue #1893).
+  test('names Now Playing with how it is drawn', () async {
+    await c.settings.set(defs.sendspinFullscreen, true);
+    await c.screensaver.init();
+    addTearDown(c.screensaver.dispose);
+    c.bus.publish(const SendspinNowPlayingChanged(active: true, playing: true));
+    await Future<void>.delayed(Duration.zero);
+    await c.screensaver.start();
+    await Future<void>.delayed(Duration.zero);
+    expect(c.screensaver.nowPlayingShown, isTrue);
+    // Up before the view's first frame reports how it is drawn.
+    expect(now()['view'], 'now_playing');
+    expect(now()['nowPlayingLayout'], isNull);
+
+    const lyrics = NowPlayingLayout(
+      layout: 'vertical',
+      panel: 'lyrics',
+      controls: true,
+    );
+    c.sendspin.fullscreenLayout.value = lyrics;
+    expect(now(), {
+      'mode': 'compass',
+      'view': 'now_playing',
+      'id': null,
+      'dialog': null,
+      'nowPlayingLayout': 'vertical',
+      'nowPlayingPanel': 'lyrics',
+      'nowPlayingSide': null,
+      'nowPlayingControls': true,
+    });
+    c.sendspin.fullscreenLayout.value = const NowPlayingLayout(
+      layout: 'vertical',
+      panel: 'queue',
+      controls: true,
+    );
+    expect(now()['nowPlayingPanel'], 'queue');
+    // A view over Now Playing leaves it out.
+    c.camera.activeViewId.value = 'a1';
+    expect(now()['view'], 'camera');
+    expect(now()['nowPlayingPanel'], isNull);
+    c.camera.activeViewId.value = null;
+    await Future<void>.delayed(Duration.zero);
+    expect(
+      [for (final e in published) (e.view, e.nowPlaying?.panel)],
+      [
+        ('now_playing', null),
+        ('now_playing', 'lyrics'),
+        ('now_playing', 'queue'),
+        ('camera', null),
+        ('now_playing', 'queue'),
+      ],
+    );
+  });
+
+  test('the views layer stands down under Quick Controls and a swipe', () async {
     expect(now()['mode'], 'compass');
     compass.menuVisible.value = true;
     expect(now()['view'], 'menu');
     expect(tracker.viewsLayerHidden.value, isTrue);
-    // A page opened from the Quick Controls comes up over them.
+    compass.menuVisible.value = false;
+    expect(now()['view'], 'dashboard');
+    expect(tracker.viewsLayerHidden.value, isFalse);
+
+    compass.menuVisible.value = true;
+    expect(now()['view'], 'menu');
+    expect(tracker.viewsLayerHidden.value, isTrue);
+    // A page opened from Quick Controls comes up over it.
     c.alarms.visible.value = true;
     expect(now()['view'], 'alarms');
     expect(tracker.viewsLayerHidden.value, isFalse);
@@ -89,6 +201,16 @@ void main() {
     compass.overlaysHidden.value = true;
     expect(tracker.viewsLayerHidden.value, isTrue);
     compass.overlaysHidden.value = false;
+    expect(tracker.viewsLayerHidden.value, isFalse);
+
+    c.dlna.media.value = const DlnaMedia(
+      uri: 'http://example.test/movie.mkv',
+      kind: 'video',
+      metadata: '',
+    );
+    c.dlna.transportState.value = 'PLAYING';
+    expect(tracker.viewsLayerHidden.value, isTrue);
+    c.dlna.stopPlayback();
     expect(tracker.viewsLayerHidden.value, isFalse);
   });
 }

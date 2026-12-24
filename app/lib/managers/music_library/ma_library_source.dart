@@ -14,6 +14,7 @@ class MaLibrarySource extends LibrarySource {
     required this.webBase,
     required this.ownQueueId,
     this.preferences = _noPreferences,
+    this.playlistNewestFirst = _playlistOrder,
   });
 
   /// One Music Assistant command, answered `{ok, result}` or `{ok: false,
@@ -36,6 +37,12 @@ class MaLibrarySource extends LibrarySource {
   final Map<String, Object?> Function() preferences;
 
   static Map<String, Object?> _noPreferences() => const {};
+
+  /// Whether a playlist lists and plays its last added track first
+  /// (library.playlist_order, issue #1887).
+  final bool Function() playlistNewestFirst;
+
+  static bool _playlistOrder() => false;
 
   static const pageSize = 60;
 
@@ -82,7 +89,7 @@ class MaLibrarySource extends LibrarySource {
   /// Genres only where the library has music under one: a server from
   /// before genres has no such list.
   @override
-  Future<List<LibraryCategory>> availableCategories() async {
+  Future<List<LibraryCategory>> listedCategories() async {
     final genres = await (_hasGenres ??= _probeGenres());
     return [
       for (final c in categories)
@@ -145,7 +152,13 @@ class MaLibrarySource extends LibrarySource {
         shelves.add(
           row == genresRow
               ? LibraryShelf(key: 'genres', items: filled[i])
-              : LibraryShelf(title: '${row['name'] ?? ''}', items: filled[i]),
+              : LibraryShelf(
+                  // The server names Recently played in English, so the
+                  // app's own translated title replaces it.
+                  key: row['uri'] == recentlyPlayedRow ? 'recent' : null,
+                  title: '${row['name'] ?? ''}',
+                  items: filled[i],
+                ),
         );
       }
     } on LibraryError {
@@ -242,6 +255,10 @@ class MaLibrarySource extends LibrarySource {
   @visibleForTesting
   static const genresRow = <String, Object?>{'uri': 'genres'};
 
+  /// Music Assistant's Recently played row, shown under the app's own
+  /// title.
+  static const recentlyPlayedRow = 'library://folder/recently_played';
+
   /// The recommendation rows Music Assistant's Discover page shows, in
   /// its order, resolved the way the page resolves them: In progress and
   /// Recently played first, the rest as the server lists them and Browse
@@ -261,7 +278,7 @@ class MaLibrarySource extends LibrarySource {
     final available = <String>[
       for (final id in const [
         'library://folder/in_progress',
-        'library://folder/recently_played',
+        recentlyPlayedRow,
       ])
         if (byId.containsKey(id)) id,
     ];
@@ -391,7 +408,7 @@ class MaLibrarySource extends LibrarySource {
   }
 
   @override
-  Future<LibraryPage> browse(LibraryItem? folder) async {
+  Future<LibraryPage> browseFolder(LibraryItem? folder) async {
     final path = folder == null ? null : (folder.raw as Map?)?['path'];
     final rows = [
       for (final r in await _list('music/browse', {'path': ?path}))
@@ -413,13 +430,22 @@ class MaLibrarySource extends LibrarySource {
 
   /// Each provider's logo as data URIs: the default one and, where the
   /// provider has one, a version for dark backgrounds.
-  final _logos = <String, Future<({String? light, String? dark})>>{};
+  final _logos = <String, Future<ProviderLogo>>{};
+  final _knownLogos = <String, ProviderLogo>{};
   Future<Map<String, List<String>>>? _logoVariants;
 
-  Future<({String? light, String? dark})> _providerLogo(String domain) {
+  @override
+  Future<ProviderLogo> providerLogo(String provider) => _providerLogo(provider);
+
+  @override
+  ProviderLogo? knownProviderLogo(String provider) => _knownLogos[provider];
+
+  Future<ProviderLogo> _providerLogo(String domain) {
     if (domain.isEmpty) return Future.value((light: null, dark: null));
     return _logos.putIfAbsent(domain, () async {
       final variants = await (_logoVariants ??= _loadLogoVariants());
+      // Asked again later when the server did not answer this time.
+      var answered = _logoVariants != null;
       Future<String?> icon(String variant) async {
         if (!(variants[domain]?.contains(variant) ?? false)) return null;
         try {
@@ -429,12 +455,19 @@ class MaLibrarySource extends LibrarySource {
           });
           return uri is String && uri.startsWith('data:') ? uri : null;
         } on LibraryError {
+          answered = false;
           return null;
         }
       }
 
       final both = await Future.wait([icon('default'), icon('dark')]);
-      return (light: both[0], dark: both[1]);
+      final logo = (light: both[0], dark: both[1]);
+      if (answered) {
+        _knownLogos[domain] = logo;
+      } else {
+        unawaited(_logos.remove(domain));
+      }
+      return logo;
     });
   }
 
@@ -533,11 +566,19 @@ class MaLibrarySource extends LibrarySource {
           tracks: tracks,
         );
       case LibraryKind.playlist:
+        // limit 0 is the whole playlist: from 2.11 the server stops at 500
+        // without it. 2.10 lists the whole playlist and ignores the key.
+        // Both list it in the playlist's order, which newest first turns
+        // around here, as 2.10 takes no sort.
+        final tracks = _items(
+          await _call('music/playlists/playlist_tracks', {
+            ..._ref(item),
+            'limit': 0,
+          }),
+        );
         return LibraryDetail(
           item: item,
-          tracks: _items(
-            await _call('music/playlists/playlist_tracks', _ref(item)),
-          ),
+          tracks: playlistNewestFirst() ? tracks.reversed.toList() : tracks,
         );
       case LibraryKind.podcast:
         return LibraryDetail(
@@ -596,6 +637,12 @@ class MaLibrarySource extends LibrarySource {
     // A track tapped inside an album or playlist plays the rest of it
     // from there.
     final inside = within != null && item.kind == LibraryKind.track;
+    // A playlist plays in the order its page lists it. sort_field and
+    // sort_direction are 2.11's, sort_by is what 2.10 takes and 2.11
+    // reads when sort_field is missing.
+    final newest =
+        (inside ? within.kind : item.kind) == LibraryKind.playlist &&
+        playlistNewestFirst();
     try {
       await _call('player_queues/play_media', {
         'queue_id': queue,
@@ -608,6 +655,11 @@ class MaLibrarySource extends LibrarySource {
         },
         'radio_mode': mode == PlayMode.radio,
         if (inside) 'start_item': (item.raw as Map?)?['item_id'],
+        if (newest) ...{
+          'sort_field': 'position',
+          'sort_direction': 'desc',
+          'sort_by': 'position_desc',
+        },
       });
       return null;
     } on LibraryError catch (e) {
@@ -807,8 +859,31 @@ class MaLibrarySource extends LibrarySource {
           : null,
       favorite: m['favorite'] == true,
       inLibrary: '${m['provider'] ?? ''}' == 'library',
+      providers: kind == LibraryKind.folder || kind == LibraryKind.genre
+          ? const []
+          : _providers(m),
       raw: m,
     );
+  }
+
+  /// The domains of the providers an entry comes from, as Music
+  /// Assistant's own lists mark it: one for each provider it is mapped
+  /// to, such as a music folder and Spotify for an album in the library
+  /// that both have. An entry with no mappings names the provider it was
+  /// found on.
+  static List<String> _providers(Map m) {
+    final domains = <String>{};
+    for (final mapping
+        in (m['provider_mappings'] as List? ?? const []).whereType<Map>()) {
+      final domain = '${mapping['provider_domain'] ?? ''}';
+      if (domain.isNotEmpty) domains.add(domain);
+    }
+    if (domains.isEmpty) {
+      // An instance id is the domain, two dashes and a random tail.
+      final domain = '${m['provider'] ?? ''}'.split('--').first;
+      if (domain.isNotEmpty && domain != 'library') domains.add(domain);
+    }
+    return domains.toList();
   }
 
   String? _art(Map m) {

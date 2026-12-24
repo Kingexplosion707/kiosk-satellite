@@ -81,6 +81,8 @@ class ServiceManager extends Manager {
     'screensaver.dismiss_on_person',
     'wake_word.enabled',
     'wake_word.background',
+    'voice.enabled',
+    'voice.companion_mode',
     'camera.enabled',
     'camera.rtsp.enabled',
     'camera.rtsp.audio',
@@ -112,6 +114,7 @@ class ServiceManager extends Manager {
         if (_watched.contains(e.key)) unawaited(sync());
       }),
     );
+    _subs.add(bus.on<BatterySaverChanged>().listen((_) => unawaited(sync())));
     await sync();
   }
 
@@ -127,6 +130,7 @@ class ServiceManager extends Manager {
   /// off a settings store without a platform.
   List<ServiceReason> compute() {
     final s = _settings;
+    final bs = s.batterySaverState;
     return [
       const ServiceReason(
         'sessions',
@@ -134,7 +138,12 @@ class ServiceManager extends Manager {
         'Keeps the dashboard session and its websocket open while the '
             'screen is off.',
       ),
-      if (s.get(defs.wakeWordEnabled) && s.get(defs.wakeWordBackground))
+      // Only while something can start the wake word engine: with Voice
+      // Satellite off or on a companion screen the notification must not
+      // say the kiosk listens for a wake word ([_keepsMicrophone]).
+      if (s.wakeWordInUse &&
+          s.get(defs.wakeWordBackground) &&
+          !bs.pauseBackgroundAudio)
         const ServiceReason(
           'listening',
           'Background listening',
@@ -149,13 +158,16 @@ class ServiceManager extends Manager {
           'RTSP microphone audio',
           'Keeps microphone streaming available to connected RTSP viewers.',
         ),
-      if (s.get(defs.esphomeEnabled))
+      if (s.get(defs.esphomeEnabled) && !bs.pauseEsphome)
         const ServiceReason(
           'esphome',
           'ESPHome server',
           'Keeps the ESPHome API server answering Home Assistant.',
         ),
-      if (s.get(defs.esphomeEnabled) && s.get(defs.btproxyEnabled))
+      if (s.get(defs.esphomeEnabled) &&
+          s.get(defs.btproxyEnabled) &&
+          !bs.pauseEsphome &&
+          !bs.pauseBluetoothScan)
         const ServiceReason(
           'bluetooth',
           'Bluetooth proxy',
@@ -163,7 +175,8 @@ class ServiceManager extends Manager {
         ),
       if (s.get(defs.esphomeEnabled) &&
           s.get(defs.esphomeEntities) &&
-          s.get(defs.locationEnabled))
+          s.get(defs.locationEnabled) &&
+          !bs.pauseLocation)
         const ServiceReason(
           'location',
           'Location sensors',
@@ -175,10 +188,10 @@ class ServiceManager extends Manager {
         const ServiceReason(
           'person',
           'Person detection',
-          "Keeps reading the device's person sensor while another app is "
+          'Keeps reading the device\'s person sensor while another app is '
               'in front.',
         ),
-      if (s.get(defs.cameraEnabled))
+      if (s.get(defs.cameraEnabled) && !bs.pauseCamera)
         const ServiceReason(
           'camera',
           'Camera',
@@ -200,6 +213,22 @@ class ServiceManager extends Manager {
     ];
   }
 
+  /// Keep listening in the background is on and no wake word engine can
+  /// start: Voice Satellite is off, or the kiosk is a companion screen.
+  /// The service keeps the microphone type the switch gives it, since
+  /// adaptive volume, claps and an intercom call use the microphone
+  /// behind another app and with the screen off too. Only the
+  /// "listening for a wake word" line goes, so this is told to the
+  /// native service and is not one of the [reasons].
+  bool get _keepsMicrophone =>
+      _settings.get(defs.wakeWordBackground) &&
+      !_settings.wakeWordInUse &&
+      !_settings.batterySaverState.pauseBackgroundAudio;
+
+  /// The id the native service keeps its microphone type for without
+  /// naming it in the notification.
+  static const microphoneId = 'microphone';
+
   /// Which OS grants the service needs for what it is doing right now,
   /// keyed like SystemPermissions. `true` means a missing grant breaks
   /// something that is switched on; `false` means the grant only matters
@@ -217,7 +246,10 @@ class ServiceManager extends Manager {
       'notification': true,
       'displayOverOtherApps':
           ids.contains('kiosk') || _settings.get(defs.autoReloadOnError),
-      'microphone': ids.contains('listening') || ids.contains('rtsp_audio'),
+      'microphone':
+          ids.contains('listening') ||
+          ids.contains('rtsp_audio') ||
+          _keepsMicrophone,
       'camera': ids.contains('camera'),
       'bluetooth': ids.contains('bluetooth'),
     };
@@ -237,7 +269,7 @@ class ServiceManager extends Manager {
     try {
       await _channel
           .invokeMethod('setServiceReasons', {
-            'reasons': ids,
+            'reasons': [...ids, if (_keepsMicrophone) microphoneId],
             'cpuAwake': _settings.get(defs.serviceCpuAwake),
           })
           .timeout(_nativeTimeout);
@@ -263,7 +295,13 @@ class ServiceManager extends Manager {
       'types': [for (final t in (native['types'] as List?) ?? const []) '$t'],
       'cpuAwake': _settings.get(defs.serviceCpuAwake),
       'cpuLockHeld': native['cpuLockHeld'] == true,
+      'cpuLockSuppressed':
+          native['cpuLockSuppressed'] == true ||
+          _settings.batterySaverState.releaseCpuLock,
       'wifiLockHeld': native['wifiLockHeld'] == true,
+      'wifiLockSuppressed':
+          native['wifiLockSuppressed'] == true ||
+          _settings.batterySaverState.releaseWifiLock,
       'screenInteractive': native['screenInteractive'] != false,
       'uptimeMs': native['uptimeMs'],
       'notificationsEnabled': native['notificationsEnabled'] != false,

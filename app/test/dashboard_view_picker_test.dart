@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kiosk_satellite/app_container.dart';
 import 'package:kiosk_satellite/core/command_registry.dart';
 import 'package:kiosk_satellite/managers/settings/definitions.dart' as defs;
 import 'package:kiosk_satellite/ui/dashboard_view_picker.dart';
+import 'package:kiosk_satellite/ui/gesture_action_picker.dart';
 import 'package:kiosk_satellite/ui/kit.dart';
 import 'package:kiosk_satellite/ui/settings_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -23,7 +25,11 @@ const _homeMore = HaDashboard(
 );
 const _map = HaDashboard(path: 'map', title: 'Map');
 
-Future<AppContainer> _container({bool fail = false}) async {
+Future<AppContainer> _container({
+  bool fail = false,
+  int extraViews = 0,
+  bool more = false,
+}) async {
   SharedPreferences.setMockInitialValues({});
   DashboardCatalog.reset();
   final c = AppContainer();
@@ -35,9 +41,26 @@ Future<AppContainer> _container({bool fail = false}) async {
         description: 'stub',
         handler: (_) async => fail
             ? const CommandResult.fail('could not list dashboards')
-            : const CommandResult.ok([
+            : CommandResult.ok([
+                if (more)
+                  {
+                    'url_path': 'ks://dashboard/office',
+                    'title': 'Office',
+                    'icon': 'mdi:desk',
+                    'native': true,
+                  },
+                if (more)
+                  {
+                    'url_path': 'ks://dashboard/hall',
+                    'title': 'Hall',
+                    'native': true,
+                  },
                 {'url_path': 'wall', 'title': 'Wall', 'icon': 'mdi:tablet'},
                 {'url_path': 'map', 'title': 'Map'},
+                if (more) ...[
+                  {'url_path': 'music', 'title': 'Music', 'app': true},
+                  {'url_path': 'energy', 'title': 'Energy', 'builtIn': true},
+                ],
               ]),
       ),
     )
@@ -51,6 +74,12 @@ Future<AppContainer> _container({bool fail = false}) async {
                   {'title': 'Clock', 'route': 'clock', 'icon': 'mdi:clock'},
                   {'title': 'Weather', 'route': 'weather'},
                   {'title': 'Laundry', 'route': 'laundry', 'subview': true},
+                  for (var i = 0; i < extraViews; i++)
+                    {'title': 'Camera $i', 'route': 'camera-$i'},
+                ]
+              : p['url_path'] == 'ks://dashboard/office'
+              ? [
+                  {'title': 'Desk', 'route': 'main'},
                 ]
               : const [],
         ),
@@ -89,6 +118,26 @@ void main() {
     expect(DashboardCatalog.match(list, 'lovelace/gone'), isNull);
     expect(DashboardCatalog.match(list, ''), isNull);
   });
+
+  test(
+    'a native dashboard shows its own icon, else the Kiosk Satellite glyph',
+    () {
+      const own = HaDashboard(
+        path: 'ks://dashboard/office',
+        title: 'Office',
+        icon: 'mdi:desk',
+        native: true,
+      );
+      const bare = HaDashboard(
+        path: 'ks://dashboard/hall',
+        title: 'Hall',
+        native: true,
+      );
+      expect(own.shownIcon, 'mdi:desk');
+      expect(bare.shownIcon, ksNativeIcon);
+      expect(_map.shownIcon, 'mdi:view-dashboard');
+    },
+  );
 
   test('the navigation path comes out of a start URL on the origin', () {
     const base = 'http://ha.local:8123';
@@ -169,6 +218,56 @@ void main() {
     });
   }
 
+  testWidgets('Go to a dashboard view takes a native view (issue #2101)', (
+    tester,
+  ) async {
+    final c = await _container(more: true);
+    Map<String, Object?>? action;
+    await _pump(
+      tester,
+      const Size(1200, 800),
+      (context) => TextButton(
+        onPressed: () async => action =
+            await GestureActionPicker(context, c).pick(action) ?? action,
+        child: const Text('open'),
+      ),
+    );
+    Future<void> choose(String dashboard, String view) async {
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Go to a dashboard view'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(dashboard).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(view));
+      await tester.pumpAndSettle();
+    }
+
+    await choose('Office', 'Desk');
+    expect(action, {
+      'type': 'native_dashboard',
+      'path': 'office',
+      'view': 'main',
+    });
+
+    // Changing it opens on the native view picked before.
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Go to a dashboard view'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<DashboardPicker>(find.byType(DashboardPicker)).selected,
+      {'ks://dashboard/office/main'},
+    );
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(action?['path'], 'office');
+
+    // A Home Assistant view is still saved the way it was.
+    await choose('Wall', 'Clock');
+    expect(action, {'type': 'navigate', 'path': 'wall/clock'});
+  });
+
   testWidgets('a double tap on the field leaves one picker open', (
     tester,
   ) async {
@@ -192,9 +291,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(Dialog), findsOneWidget);
     // A deliberate outside tap later still closes it.
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 600)),
-    );
+    await tester.pump(const Duration(milliseconds: 600));
     await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
     expect(find.byType(Dialog), findsNothing);
@@ -214,6 +311,60 @@ void main() {
     expect(find.text('Clock'), findsOneWidget);
     expect(find.text('Cancel'), findsNothing);
   });
+
+  for (final size in const [Size(1200, 1200), Size(400, 1200)]) {
+    testWidgets('the dashboards sit under headings, native first, at $size', (
+      tester,
+    ) async {
+      final c = await _container(more: true);
+      await _pump(
+        tester,
+        size,
+        (_) => SizedBox(
+          height: 1100,
+          child: DashboardPicker(container: c, native: true, onPick: (_) {}),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final headings = [
+        'Native dashboards',
+        'HA dashboards',
+        'Ingress pages',
+        'HA Pages',
+      ];
+      for (final h in headings) {
+        expect(find.text(h), findsOneWidget, reason: h);
+      }
+      final tops = [
+        for (final h in headings) tester.getTopLeft(find.text(h)).dy,
+      ];
+      expect(tops, [...tops]..sort());
+      expect(
+        tester.getTopLeft(find.text('Office').first).dy,
+        lessThan(tester.getTopLeft(find.text('Wall').first).dy),
+      );
+      // A native dashboard without an icon of its own gets the Kiosk
+      // Satellite glyph, tinted like the icons around it.
+      expect(
+        find.byWidgetPredicate(
+          (w) =>
+              w is SvgPicture &&
+              w.bytesLoader is SvgAssetLoader &&
+              (w.bytesLoader as SvgAssetLoader).assetName ==
+                  'assets/svg/kiosk-satellite.svg' &&
+              w.colorFilter != null,
+        ),
+        findsWidgets,
+      );
+      await tester.tap(find.text('Office').first);
+      await tester.pumpAndSettle();
+      // Its link prints as it is, with no leading slash.
+      expect(find.text('ks://dashboard/office'), findsOneWidget);
+      // Its view has no icon, so the tile takes the dashboard's, not a letter.
+      expect(find.text('D'), findsNothing);
+      expect(find.text('/ks://dashboard/office'), findsNothing);
+    });
+  }
 
   testWidgets('a phone drills from the dashboards into the views', (
     tester,
@@ -236,7 +387,7 @@ void main() {
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
     expect(find.text('Current'), findsOneWidget);
-    expect(find.text('Dashboards'), findsOneWidget);
+    expect(find.text('HA dashboards'), findsOneWidget);
     expect(find.text('Weather'), findsNothing);
     await tester.tap(find.text('Wall'));
     await tester.pumpAndSettle();
@@ -278,6 +429,51 @@ void main() {
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
     expect(picked, ['map', 'wall/weather']);
+  });
+
+  // Issue #1694: ticking a view far down a long list must not scroll the
+  // list back to the top.
+  testWidgets('a pick keeps the views where they were scrolled', (
+    tester,
+  ) async {
+    final c = await _container(extraViews: 40);
+    await _pump(
+      tester,
+      const Size(1200, 800),
+      (context) => TextButton(
+        onPressed: () => showDashboardMultiPicker(
+          context,
+          container: c,
+          title: 'Views to rotate',
+          selected: const ['wall/clock'],
+        ),
+        child: const Text('open'),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    final grid = find.byType(CustomScrollView);
+    await tester.scrollUntilVisible(
+      find.text('Camera 30'),
+      300,
+      scrollable: find.descendant(of: grid, matching: find.byType(Scrollable)),
+    );
+    await tester.pumpAndSettle();
+    ScrollPosition position() => tester
+        .state<ScrollableState>(
+          find.descendant(of: grid, matching: find.byType(Scrollable)),
+        )
+        .position;
+    final before = position().pixels;
+    expect(before, greaterThan(0));
+    await tester.tap(find.text('Camera 30'));
+    await tester.pumpAndSettle();
+    expect(find.text('2 selected'), findsOneWidget);
+    expect(position().pixels, before);
+    await tester.tap(find.text('Camera 30'));
+    await tester.pumpAndSettle();
+    expect(find.text('1 selected'), findsOneWidget);
+    expect(position().pixels, before);
   });
 
   testWidgets('an unreachable Home Assistant says so and offers a retry', (

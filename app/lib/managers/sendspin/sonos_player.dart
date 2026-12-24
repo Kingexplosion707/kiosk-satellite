@@ -29,6 +29,7 @@ class SonosPlayer implements RemotePlayer {
     required this.log,
     this.groupVolume = true,
     this.showInputs = false,
+    this.showBluetooth = true,
     this.clientFactory = SonosClient.new,
   });
 
@@ -39,6 +40,11 @@ class SonosPlayer implements RemotePlayer {
   /// Whether a TV or line-in input shows as a card named after it, or
   /// the room reads as idle while one plays.
   final bool showInputs;
+
+  /// Whether the room's Bluetooth input shows (issue #1807). Off, the
+  /// room reads as idle while it plays, so a kiosk paired with the
+  /// speaker it follows does not bring the player up with its own sounds.
+  final bool showBluetooth;
 
   static const _name = 'sendspin';
 
@@ -173,6 +179,7 @@ class SonosPlayer implements RemotePlayer {
           final currentUri = (media['CurrentURI'] ?? '').trim();
           _inQueue = currentUri.startsWith('x-rincon-queue:');
           _appSession = appSession(currentUri);
+          _onBluetooth = bluetooth(currentUri);
           // The station is read whatever the track carries: its logo
           // yields to the track's own art, its name stands in for a
           // track named after the stream file (issue #560).
@@ -196,6 +203,24 @@ class SonosPlayer implements RemotePlayer {
           // No media info: the next poll asks again.
           _mediaFor = '';
         }
+        _actions = null;
+        await _readActions(co);
+      } else if (trackUri.isEmpty && _ticks % 5 == 0) {
+        // A speaker gives up a station's track a while after it stops
+        // and keeps the station it was given, which a play starts again.
+        // The station names what the speaker holds then. A speaker left
+        // with an empty queue has none.
+        _mediaFor = '';
+        try {
+          final media = await co.mediaInfo();
+          final currentUri = (media['CurrentURI'] ?? '').trim();
+          _inQueue = currentUri.startsWith('x-rincon-queue:');
+          _appSession = appSession(currentUri);
+          _onBluetooth = bluetooth(currentUri);
+          _station = stationFrom(media, co.host);
+        } catch (_) {
+          // No media info: what was read last stands.
+        }
       }
       // The play mode and the volume change rarely and cost a call each:
       // read them at the start, then every few ticks.
@@ -210,6 +235,8 @@ class SonosPlayer implements RemotePlayer {
           _volume = await _room.volume();
           _muted = await _room.mute();
         }
+        // A station's skips can run out partway through a song.
+        await _readActions(co);
       }
       _ticks++;
       _publish(transport, position);
@@ -314,7 +341,7 @@ class SonosPlayer implements RemotePlayer {
   }
 
   void _publish(Map<String, String> transport, Map<String, String> position) {
-    final snap = snapshotFrom(
+    Map<String, Object?>? read({required bool sawPlayback}) => snapshotFrom(
       transport: transport,
       position: position,
       host: _coordinator.host,
@@ -322,16 +349,28 @@ class SonosPlayer implements RemotePlayer {
       repeat: _repeat,
       volume: _volume,
       muted: _muted,
-      sawPlayback: _sawPlayback,
+      sawPlayback: sawPlayback,
       station: _station,
       inQueue: _inQueue,
       appSession: _appSession,
+      onBluetooth: _onBluetooth,
+      transportActions: _actions,
       favorite: _item == null ? null : _favoriteId != null,
       showInputs: showInputs,
+      showBluetooth: showBluetooth,
     );
+    var snap = read(sawPlayback: _sawPlayback);
     _playing = snap?['playing'] == true;
     if (_playing) _sawPlayback = true;
     queueEmpty = snap == null;
+    // A stopped speaker's track or station before anything played here,
+    // as after an app restart: a play starts it, so it is reported as
+    // held. Held, it brings up no card and no view, and a dashboard's
+    // player card shows it with its controls.
+    if (snap == null && !_sawPlayback) {
+      final held = read(sawPlayback: true);
+      if (held != null) snap = {...held, 'held': true};
+    }
     if (snap != null) _preferPublicArt(snap);
     // A poll that changed nothing stays quiet: the surfaces extrapolate
     // the position from the last report, and a fresh map every second
@@ -350,8 +389,29 @@ class SonosPlayer implements RemotePlayer {
   SonosStation? _station;
   bool _inQueue = true;
   bool _appSession = false;
+
+  /// Whether the media the speaker was given is its Bluetooth input.
+  bool _onBluetooth = false;
   String _mediaFor = '';
   _FavoriteItem? _item;
+
+  /// What the speaker allows on media that plays outside its queue and
+  /// outside an app's session: null when it plays from either or did not
+  /// answer.
+  Set<String>? _actions;
+
+  /// Ask the speaker what it allows on a station, which may or may not
+  /// take skips (#1745).
+  Future<void> _readActions(SonosClient co) async {
+    if (_inQueue || _appSession || _mediaFor.isEmpty) return;
+    try {
+      _actions = await co.transportActions();
+    } catch (_) {
+      // No answer: the skips stay hidden.
+      _actions = null;
+    }
+  }
+
   String? _favoriteId;
 
   /// Look the playing item up in My Sonos.
@@ -424,13 +484,20 @@ class SonosPlayer implements RemotePlayer {
 
   /// The input a Sonos resource URI stands for, when it is one: the home
   /// theater input of a soundbar (HDMI ARC, optical), or a line-in. Null
-  /// for anything that is music.
-  @visibleForTesting
+  /// for anything that is music. Home Assistant passes the same URI on as
+  /// a Sonos entity's media_content_id.
   static String? inputOf(String uri) {
     if (uri.startsWith('x-sonos-htastream:')) return 'TV';
     if (uri.startsWith('x-rincon-stream:')) return 'Line-in';
     return null;
   }
+
+  /// Whether a Sonos resource URI is the speaker's Bluetooth input, as in
+  /// `x-sonos-vli:RINCON_1:3,bluetooth:...`. It is a virtual line-in like
+  /// an app's session, named for what feeds it after the comma.
+  static bool bluetooth(String uri) => _bluetoothUri.hasMatch(uri);
+
+  static final _bluetoothUri = RegExp(r'^x-sonos-vli:[^,]*,bluetooth(:|$)');
 
   /// Whether a Sonos resource URI is an app's session on the speaker:
   /// Spotify Connect or AirPlay, which the speaker plays as a virtual
@@ -461,6 +528,28 @@ class SonosPlayer implements RemotePlayer {
   static String displayText(String? raw) {
     final text = (raw ?? '').trim();
     return text.isEmpty || _streamPlumbing(text) ? '' : text;
+  }
+
+  /// The fields of a stream's song text in the tagged shape some services
+  /// send, as "BR P|TYPE=SNG|TITLE Song|ARTIST Artist|ALBUM Album": each
+  /// tag by its name. Null when the text is not in that shape.
+  @visibleForTesting
+  static Map<String, String>? streamTags(String text) {
+    final parts = text.split('|');
+    if (!parts.any((p) => p.trim().startsWith('TYPE='))) return null;
+    final tags = <String, String>{};
+    for (final part in parts) {
+      final p = part.trim();
+      final eq = p.indexOf('=');
+      final space = p.indexOf(' ');
+      final cut = eq > 0 && (space < 0 || eq < space) ? eq : space;
+      if (cut <= 0) {
+        if (p.isNotEmpty) tags[p] = '';
+        continue;
+      }
+      tags[p.substring(0, cut)] = p.substring(cut + 1).trim();
+    }
+    return tags;
   }
 
   /// The station in a GetMediaInfo answer: the name and logo of the item
@@ -592,12 +681,17 @@ class SonosPlayer implements RemotePlayer {
     'trackNumber',
     'stream',
     'favorite',
+    'held',
   ];
 
   static bool _differs(Map<String, Object?>? old, Map<String, Object?>? now) {
     if (old == null || now == null) return old != now;
     for (final k in _stable) {
       if (old[k] != now[k]) return true;
+    }
+    // A station that runs out of skips drops next while the song plays.
+    if ('${old['supportedCommands']}' != '${now['supportedCommands']}') {
+      return true;
     }
     final oldPos = (old['positionMs'] as num?)?.toInt() ?? 0;
     final oldAt = (old['receivedAt'] as num?)?.toInt() ?? 0;
@@ -626,8 +720,11 @@ class SonosPlayer implements RemotePlayer {
     SonosStation? station,
     bool inQueue = true,
     bool appSession = false,
+    bool onBluetooth = false,
+    Set<String>? transportActions,
     bool? favorite,
     bool showInputs = false,
+    bool showBluetooth = true,
   }) {
     final state = transport['CurrentTransportState'] ?? '';
     final playing = state == 'PLAYING' || state == 'TRANSITIONING';
@@ -654,6 +751,12 @@ class SonosPlayer implements RemotePlayer {
         'muted': ?muted,
       };
     }
+    // The Bluetooth input, when it is not to show: idle like an input.
+    // Named by the media the speaker was given or by the track itself.
+    if (!showBluetooth &&
+        (onBluetooth || bluetooth((position['TrackURI'] ?? '').trim()))) {
+      return null;
+    }
     final items = SonosClient.parseDidlItems(position['TrackMetaData'] ?? '');
     final item = items.isEmpty ? const <String, String>{} : items.first;
     // A radio stream names the station in the title and the song, when
@@ -675,13 +778,28 @@ class SonosPlayer implements RemotePlayer {
       title = service.isEmpty ? 'Radio' : service;
     }
     if (stream.isNotEmpty) {
-      // "Artist - Title" is the common shape; anything else is the title.
-      final dash = stream.indexOf(' - ');
-      final song = dash > 0 ? displayText(stream.substring(dash + 3)) : stream;
+      // SiriusXM and Apple Music radio tag each field (#1728). Otherwise
+      // "Artist - Title" is the common shape and anything else is the title.
+      final tags = streamTags(stream);
+      final dash = tags == null ? stream.indexOf(' - ') : -1;
+      final song = tags != null
+          ? displayText(tags['TITLE'])
+          : dash > 0
+          ? displayText(stream.substring(dash + 3))
+          : stream;
       if (song.isNotEmpty) {
+        final record = displayText(tags?['ALBUM']);
         // A station that idents itself between songs is named once.
-        album = song == title ? '' : title;
-        artist = dash > 0 ? displayText(stream.substring(0, dash)) : '';
+        album = record.isNotEmpty
+            ? record
+            : song == title
+            ? ''
+            : title;
+        artist = tags != null
+            ? displayText(tags['ARTIST'])
+            : dash > 0
+            ? displayText(stream.substring(0, dash))
+            : '';
         title = song;
       }
     }
@@ -692,6 +810,7 @@ class SonosPlayer implements RemotePlayer {
     final art = item['art'] ?? station?.art ?? '';
     final tracks = int.tryParse(position['Track'] ?? '') ?? 0;
     final trackUri = (position['TrackURI'] ?? '').trim();
+    final skips = !isStream && (inQueue || appSession);
     return {
       if (trackUri.isNotEmpty) 'trackUri': trackUri,
       'title': title,
@@ -710,11 +829,13 @@ class SonosPlayer implements RemotePlayer {
         'play',
         'pause',
         'stop',
-        // A stream has nothing to skip to, and neither does anything
-        // played outside the speaker's queue, unless an app plays its
-        // own queue through the speaker and takes the skips.
-        if (!isStream && (inQueue || appSession)) 'next',
-        if (!isStream && (inQueue || appSession)) 'previous',
+        // A stream has nothing to skip to. Anything else played outside
+        // the speaker's queue skips only when an app plays its own queue
+        // through the speaker, or when the speaker says the station takes
+        // a skip (a Spotify station does, Sonos Radio's Hit List does not).
+        if (skips || (transportActions?.contains('Next') ?? false)) 'next',
+        if (skips || (transportActions?.contains('Previous') ?? false))
+          'previous',
         if (durationMs > 0) 'seek',
         'shuffle',
         'repeat',
@@ -828,23 +949,45 @@ class SonosPlayer implements RemotePlayer {
     }
   }
 
+  /// The rooms a voice turn lowers, id to host, as of the last topology
+  /// read: the whole group with [groupVolume] on, this room otherwise.
+  Map<String, String> get _duckingRooms => _grouped && groupVolume
+      ? {for (final member in _group!.members) member.uuid: member.host}
+      : {uuid: host};
+
+  /// The ids of the rooms a voice turn lowers.
+  Set<String> get duckingRooms => _duckingRooms.keys.toSet();
+
   /// Capture each affected room before ducking. Restoring a group slider
   /// after rounding its rooms down to zero would lose their balance.
-  Future<List<DuckingVolume>?> captureDuckingVolumes() async {
+  /// Each room can be asked for its level again: the volume here is
+  /// polled too seldom to show one set during a voice turn.
+  ///
+  /// The rooms in [skip], by id, are left out: another kiosk lowers them
+  /// for the same voice turn, and a level read here would be the lowered
+  /// one (issue #1835).
+  Future<List<DuckingVolume>?> captureDuckingVolumes({
+    Set<String> skip = const {},
+  }) async {
     if (groupVolume) await _refreshTopology();
-    final hosts = _grouped && groupVolume
-        ? _group!.members.map((member) => member.host).toSet()
-        : {host};
+    final rooms = _duckingRooms;
+    final hosts = {
+      for (final room in rooms.entries)
+        if (!skip.contains(room.key)) room.value,
+    };
     return Future.wait([
       for (final address in hosts)
         () async {
-          final client = clientFactory(address);
-          final int? level;
-          try {
-            level = await client.volume();
-          } finally {
-            client.close();
+          Future<int?> read() async {
+            final client = clientFactory(address);
+            try {
+              return await client.volume();
+            } finally {
+              client.close();
+            }
           }
+
+          final level = await read();
           if (level == null) throw StateError('Sonos room volume unavailable');
           return DuckingVolume(level, (percent) async {
             final client = clientFactory(address);
@@ -854,7 +997,7 @@ class SonosPlayer implements RemotePlayer {
             } finally {
               client.close();
             }
-          });
+          }, read: read);
         }(),
     ]);
   }

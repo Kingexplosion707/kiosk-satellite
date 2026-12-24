@@ -5,13 +5,14 @@ import 'package:flutter/material.dart';
 import '../app_container.dart';
 import '../core/events.dart';
 import '../l10n/messages.dart';
+import '../managers/ground_control/ground_control_manager.dart';
 import '../managers/settings/definitions.dart' as defs;
-import 'entity_picker.dart';
 import 'kit.dart';
 
 /// The Ground Control page's status rows, under Enable Ground Control:
 /// whether the kiosk found and signed in to Kiosk Satellite Ground Control,
-/// who is enrolled there and Open for its app. Mirrored in the remote admin
+/// who is enrolled there, Open for its app and its version, architecture and
+/// whether it runs on the CPU or with CUDA. Mirrored in the remote admin
 /// (ground_control.js).
 class GroundControlStatusRow extends StatefulWidget {
   const GroundControlStatusRow({super.key, required this.container});
@@ -68,10 +69,42 @@ class _GroundControlStatusRowState extends State<GroundControlStatusRow> {
         scheme.tertiary,
         m.baseUrl ?? '',
       ),
+      'waiting_ha' => (
+        voiceText(context, 'Waiting for Home Assistant'),
+        scheme.tertiary,
+        voiceText(
+          context,
+          "Ground Control can't connect to Home Assistant. The kiosk keeps trying.",
+        ),
+      ),
       'refused' => (
         voiceText(context, 'Sign-in refused'),
         scheme.tertiary,
         voiceText(context, "Home Assistant refused this kiosk's token."),
+      ),
+      'pending' => (
+        voiceText(context, 'Waiting for approval'),
+        scheme.tertiary,
+        voiceText(
+          context,
+          'Approve this kiosk on the Kiosks page of the Ground Control app.',
+        ),
+      ),
+      'declined' => (
+        voiceText(context, 'Declined'),
+        scheme.tertiary,
+        voiceText(
+          context,
+          'This kiosk was declined in the Ground Control app. Approve it on the Kiosks page.',
+        ),
+      ),
+      'unsigned' => (
+        voiceText(context, 'Not accepted'),
+        scheme.tertiary,
+        voiceText(
+          context,
+          "This build of Kiosk Satellite can't connect to Ground Control.",
+        ),
       ),
       _ => (
         voiceText(context, 'Searching'),
@@ -92,6 +125,14 @@ class _GroundControlStatusRowState extends State<GroundControlStatusRow> {
     );
     final app = m.appUrl;
     if (app == null) return status;
+    final valueStyle = Theme.of(
+      context,
+    ).textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant);
+    Widget value(String title, String text) => SettingsRow(
+      title: Text(voiceText(context, title)),
+      trailing: Text(text, style: valueStyle),
+    );
+    final arch = '${m.install['arch'] ?? ''}';
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -111,207 +152,102 @@ class _GroundControlStatusRowState extends State<GroundControlStatusRow> {
             child: Text(voiceText(context, 'Open')),
           ),
         ),
+        // What the service said about itself when the kiosk connected. An
+        // older Ground Control only gives its version.
+        if (m.version.isNotEmpty) value('Version', m.version),
+        if (arch.isNotEmpty) value('Architecture', arch),
+        if (m.install.isNotEmpty)
+          value('Runs on', GroundControlManager.runsOn(m.install)),
       ],
     );
   }
 }
 
-/// A Ground Control feature that isn't here yet, under Features after the
-/// ones that are: Vision Match, coming soon. Mirrored in the remote
-/// admin (ground_control.js).
-class GroundControlComingSoonRow extends StatelessWidget {
-  const GroundControlComingSoonRow({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return SettingsRow(
-      title: Text(voiceText(context, 'Vision Match')),
-      subtitle: Text(
-        voiceText(context, "Facial recognition using this device's camera."),
-      ),
-      trailing: Text(
-        voiceText(context, 'Coming soon'),
-        style: theme.textTheme.bodyMedium?.copyWith(
-          color: theme.colorScheme.onSurfaceVariant,
-          fontWeight: FontWeight.w500,
-        ),
-      ),
-    );
-  }
-}
-
-/// The people Answer can choose: everyone enrolled in Ground Control, then
-/// the chosen ones it no longer has, dimmed, so a pick is never lost while
-/// Ground Control is away. Mirrored on the remote admin (ground_control.js).
-PickSpec voiceMatchPeopleSpec(BuildContext context, AppContainer container) {
-  final strings = l10n(context);
-  return PickSpec(
-    key: 'voice-match:people',
-    loader: () async {
-      final found = <PickItem>[
-        for (final p in container.groundControl.people)
-          if ('${p['id'] ?? ''}'.isNotEmpty)
-            PickItem(
-              id: '${p['id']}',
-              name: '${p['name'] ?? ''}'.isEmpty
-                  ? '${p['id']}'
-                  : '${p['name']}',
-              icon: 'mdi:account',
-            ),
-      ]..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-      final ids = {for (final p in found) p.id};
-      return PickList([
-        ...found,
-        for (final p in defs.decodeVoiceMatchPeople(
-          container.settings.get(defs.voiceMatchPeople),
-        ))
-          if (!ids.contains(p.id))
-            PickItem(
-              id: p.id,
-              name: p.name.isEmpty ? p.id : p.name,
-              state: strings.voiceMatchPeopleGone,
-              icon: 'mdi:account',
-              available: false,
-            ),
-      ]);
-    },
-    searchHint: strings.voiceMatchPeopleSearch,
-    noGroup: '',
-    byGroupName: false,
-    chips: false,
-    headings: false,
-    ordered: false,
-    emptyText: (context) => l10n(context).voiceMatchPeopleEmpty,
-  );
-}
-
-/// Ground Control Voice Match > People, under Answer on Chosen people: the
-/// people this kiosk answers, by name in a box that opens a checkbox list of
-/// everyone enrolled. Mirrored on the remote admin (rows.js).
-class VoiceMatchPeopleRow extends StatefulWidget {
-  const VoiceMatchPeopleRow({super.key, required this.container});
+/// Under Enable Face Recognition: Enroll a face picks a person from Ground
+/// Control, or a new one, and starts the guided capture on this kiosk. The
+/// settings close so the capture fills the screen.
+class FaceEnrollRow extends StatelessWidget {
+  const FaceEnrollRow({super.key, required this.container});
 
   final AppContainer container;
 
-  @override
-  State<VoiceMatchPeopleRow> createState() => _VoiceMatchPeopleRowState();
-}
-
-class _VoiceMatchPeopleRowState extends State<VoiceMatchPeopleRow> {
-  AppContainer get c => widget.container;
-  final _subs = <StreamSubscription<Object?>>[];
-
-  /// The people Ground Control sent last, to reload the list when they change.
-  Object? _people;
-
-  @override
-  void initState() {
-    super.initState();
-    _subs
-      ..add(
-        c.bus.on<SettingChanged>().listen((e) {
-          if (e.key == defs.voiceMatchPeople.key && mounted) setState(() {});
-        }),
-      )
-      ..add(
-        c.bus.on<RemoteStatusChanged>().listen((e) {
-          if (e.topic == 'ground-control' && mounted) setState(() {});
-        }),
-      );
-  }
-
-  @override
-  void dispose() {
-    for (final s in _subs) {
-      s.cancel();
-    }
-    super.dispose();
-  }
-
-  List<defs.VoiceMatchPick> get _picks =>
-      defs.decodeVoiceMatchPeople(c.settings.get(defs.voiceMatchPeople));
-
-  Future<void> _pick(PickSpec spec) async {
-    final ids = await showItemMultiPicker(
+  Future<void> _start(BuildContext context) async {
+    final t = l10n(context);
+    final people = container.groundControl.people;
+    final picked = await showRadioPicker<String>(
       context,
-      title: defs.voiceMatchPeople.localizedTitle(context),
-      spec: spec,
-      selected: [for (final p in _picks) p.id],
+      title: t.faceEnrollPickTitle,
+      options: [
+        for (final p in people)
+          if ('${p['id'] ?? ''}'.isNotEmpty)
+            PickerOption(
+              '${p['id']}',
+              '${p['name'] ?? ''}',
+              detail: p['has_face'] == true ? t.faceEnrollEnrolled : null,
+            ),
+        PickerOption('', t.faceEnrollNewPerson),
+      ],
     );
-    if (ids == null) return;
-    final list = PickCatalog.of(spec.key).value;
-    // Named from the list, so a renamed person is stored under the new name.
-    final stored = {for (final p in _picks) p.id: p.name};
-    await c.settings.set(
-      defs.voiceMatchPeople,
-      defs.encodeVoiceMatchPeople([
-        for (final id in ids)
-          (id: id, name: list?.find(id)?.name ?? stored[id] ?? ''),
-      ]),
+    if (picked == null || !context.mounted) return;
+    String? id = picked.isEmpty ? null : picked;
+    var name = id == null
+        ? ''
+        : '${people.firstWhere((p) => p['id'] == id)['name'] ?? ''}';
+    String? color = id == null
+        ? null
+        : people.firstWhere((p) => p['id'] == id)['color'] as String?;
+    if (id == null) {
+      name = await _askName(context) ?? '';
+      if (name.isEmpty || !context.mounted) return;
+    }
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    container.bus.publish(
+      FaceEnrollRequested(personId: id, name: name, color: color),
     );
-    if (mounted) setState(() {});
+  }
+
+  Future<String?> _askName(BuildContext context) {
+    final t = l10n(context);
+    final field = TextEditingController();
+    return showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(t.faceEnrollNewPerson),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: TextField(
+            controller: field,
+            autofocus: true,
+            maxLength: 40,
+            decoration: InputDecoration(labelText: t.faceEnrollNameLabel),
+            onSubmitted: (v) => Navigator.of(context).pop(v.trim()),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(t.commonCancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(field.text.trim()),
+            child: Text(t.faceEnrollStart),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final spec = voiceMatchPeopleSpec(context, c);
-    if (!identical(_people, c.groundControl.people)) {
-      _people = c.groundControl.people;
-      PickCatalog.load(spec.key, spec.loader);
-    }
-    final picks = _picks;
-    return ValueListenableBuilder<PickList?>(
-      valueListenable: PickCatalog.of(spec.key),
-      builder: (context, list, _) {
-        final scheme = Theme.of(context).colorScheme;
-        final names = [
-          for (final p in picks)
-            list?.find(p.id)?.name ?? (p.name.isEmpty ? p.id : p.name),
-        ];
-        final field = ControlBox(
-          onTap: () => _pick(spec),
-          child: Row(
-            children: [
-              Icon(
-                Icons.person_outline,
-                size: 20,
-                color: picks.isEmpty ? scheme.onSurfaceVariant : scheme.primary,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  picks.isEmpty
-                      ? l10n(context).voiceMatchPeopleNone
-                      : names.join(', '),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 15,
-                    color: picks.isEmpty
-                        ? scheme.onSurfaceVariant
-                        : scheme.onSurface,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Icon(
-                Icons.keyboard_arrow_down,
-                size: 20,
-                color: scheme.onSurfaceVariant,
-              ),
-            ],
-          ),
-        );
-        return SettingsRow(
-          title: Text(defs.voiceMatchPeople.localizedTitle(context)),
-          stack: true,
-          subtitle: Text(defs.voiceMatchPeople.localizedDescription(context)),
-          trailing: tightPane(context)
-              ? field
-              : SizedBox(width: 300, child: field),
-        );
-      },
+    final t = l10n(context);
+    final connected = container.groundControl.status == 'connected';
+    return SettingsRow(
+      leading: const Icon(Icons.face_retouching_natural),
+      title: Text(t.faceEnrollRowTitle),
+      subtitle: Text(t.faceEnrollRowDescription),
+      enabled: connected,
+      trailing: const Icon(Icons.chevron_right),
+      onTap: connected ? () => unawaited(_start(context)) : null,
     );
   }
 }

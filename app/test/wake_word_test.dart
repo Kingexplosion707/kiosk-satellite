@@ -63,6 +63,82 @@ class _FakeEngine extends WakeWordEngine {
   }
 }
 
+/// An engine with a stop classifier that, like the real ones, comes up
+/// disarmed after every start.
+class _StopEngine extends _FakeEngine {
+  bool armed = false;
+  int starts = 0;
+
+  @override
+  bool get supportsStopWord => true;
+
+  @override
+  Future<void> start({
+    required WakeWordConfig config,
+    required DetectionCallback onDetection,
+    StopDetectionCallback? onStopDetection,
+    EngineFailureCallback? onFailure,
+  }) async {
+    starts++;
+    armed = false;
+    _running = true;
+  }
+
+  @override
+  Future<void> stop() async {
+    armed = false;
+    _running = false;
+  }
+
+  @override
+  Future<void> setStopWordActive(bool active) async => armed = active;
+}
+
+/// A stop word engine that keeps what an intercom call does to it: whether
+/// detection is paused and the callbacks a detection comes back through.
+class _CallEngine extends _StopEngine {
+  bool paused = false;
+  DetectionCallback? onDetection;
+  StopDetectionCallback? onStop;
+
+  @override
+  Future<void> start({
+    required WakeWordConfig config,
+    required DetectionCallback onDetection,
+    StopDetectionCallback? onStopDetection,
+    EngineFailureCallback? onFailure,
+  }) async {
+    await super.start(
+      config: config,
+      onDetection: onDetection,
+      onStopDetection: onStopDetection,
+      onFailure: onFailure,
+    );
+    paused = false;
+    this.onDetection = onDetection;
+    onStop = onStopDetection;
+  }
+
+  @override
+  Future<void> pauseDetection() async => paused = true;
+
+  @override
+  Future<void> resumeDetection() async => paused = false;
+
+  /// A wake word heard, the way the real engines report one: detection
+  /// paused first.
+  Future<void> hear() async {
+    paused = true;
+    await onDetection!(
+      const WakeWordModelRef(
+        id: 'okay_nabu',
+        wakeWord: 'Okay Nabu',
+        manifestUrl: '',
+      ),
+    );
+  }
+}
+
 /// An engine whose start takes a while, as a real one loading models does,
 /// counting how many starts overlap.
 class _SlowEngine extends _FakeEngine {
@@ -186,13 +262,11 @@ void main() {
   });
 
   test('needs the microphone only while something can listen', () async {
-    // A new install: native runtime with Voice Satellite off.
     expect(wakeWord.inUse, isFalse);
     await settings.set(defs.voiceEnabled, true);
     expect(wakeWord.inUse, isTrue);
     await settings.set(defs.voiceEnabled, false);
-    await settings.set(defs.voiceRuntime, 'dashboard');
-    expect(wakeWord.inUse, isTrue, reason: 'the page starts the engine');
+    expect(wakeWord.inUse, isFalse);
   });
 
   test('rejects malformed configs', () async {
@@ -341,6 +415,263 @@ void main() {
     expect(engine.running, isTrue);
   });
 
+  test('Lockdown Mode stops the engine unless Allow Voice Satellite keeps '
+      'it listening', () async {
+    await wakeWord.dispose();
+    await bus.dispose();
+    bus = EventBus();
+    commands = CommandRegistry(log);
+    settings = SettingsManager(bus, commands, log);
+    await settings.init();
+    final engine = _FakeEngine();
+    wakeWord = WakeWordManager(
+      bus,
+      commands,
+      log,
+      settings,
+      engines: {WakeWordEngineType.microWakeWord: engine},
+    );
+    await wakeWord.init();
+    await commands.execute('setWakeWordConfig', vsConfig);
+    Future<void> settle() async {
+      for (var i = 0; i < 10; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+
+    await settle();
+    expect(engine.running, isTrue);
+    await settings.set(defs.lockdownEnabled, true);
+    await settle();
+    expect(engine.running, isFalse);
+    await settings.set(defs.lockdownAllowVoice, true);
+    await settle();
+    expect(engine.running, isTrue);
+    await settings.set(defs.lockdownEnabled, false);
+    await settle();
+    expect(engine.running, isTrue);
+  });
+
+  group('a new config keeps the native stop word holders', () {
+    // The native satellite pushes a config whenever its settings change (a
+    // custom model, the sensitivity), also while an answer, an announcement
+    // or a ringing timer holds the stop word. It disarmed until the next
+    // turn, so the stop word could not end what was playing.
+    late _StopEngine engine;
+
+    Map<String, Object?> config(String id) => {
+      ...vsConfig,
+      'models': [
+        {
+          'id': id,
+          'wakeWord': id,
+          'manifestUrl': 'http://ha.local:8123/$id.json',
+        },
+      ],
+    };
+
+    setUp(() async {
+      await wakeWord.dispose();
+      await bus.dispose();
+      bus = EventBus();
+      commands = CommandRegistry(log);
+      settings = SettingsManager(bus, commands, log);
+      await settings.init();
+      engine = _StopEngine();
+      wakeWord = WakeWordManager(
+        bus,
+        commands,
+        log,
+        settings,
+        engines: {WakeWordEngineType.microWakeWord: engine},
+      );
+      await wakeWord.init();
+      await commands.execute('setWakeWordConfig', config('okay_nabu'));
+    });
+
+    test('the same config pushed again leaves it armed', () async {
+      await wakeWord.setStopWordArmed(true, holder: 'timer');
+      expect(engine.armed, isTrue);
+      await commands.execute('setWakeWordConfig', config('okay_nabu'));
+      expect(engine.starts, 1, reason: 'an unchanged config keeps the engine');
+      expect(engine.armed, isTrue);
+    });
+
+    test('a config that restarts the engine arms the new one', () async {
+      await wakeWord.setStopWordArmed(true);
+      await commands.execute('setWakeWordConfig', config('hey_jarvis'));
+      expect(engine.starts, 2);
+      expect(engine.armed, isTrue);
+    });
+
+    test('it disarms once the last holder lets go', () async {
+      await wakeWord.setStopWordArmed(true);
+      await wakeWord.setStopWordArmed(true, holder: 'alarm');
+      await commands.execute('setWakeWordConfig', config('hey_jarvis'));
+      await wakeWord.setStopWordArmed(false);
+      expect(engine.armed, isTrue, reason: 'the alarm still holds it');
+      await wakeWord.setStopWordArmed(false, holder: 'alarm');
+      expect(engine.armed, isFalse);
+    });
+
+    test('a page arming does not outlive its config', () async {
+      // A reloaded page never disarms on the way out.
+      await commands.execute('setStopWordActive', const {'active': true});
+      expect(engine.armed, isTrue);
+      await commands.execute('setWakeWordConfig', config('okay_nabu'));
+      expect(engine.armed, isFalse);
+    });
+  });
+
+  group('Hang up call by saying', () {
+    // Issue #1976: an intercom call pauses detection, so nothing said
+    // could end it. The intercom names the words that end the call going
+    // on (IntercomVoiceHangupChanged) and the wake word manager listens
+    // for them, without a voice turn.
+    late _CallEngine engine;
+    late List<AppEvent> events;
+
+    Future<void> settle() async {
+      for (var i = 0; i < 10; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+
+    void call(bool active) => bus.publish(
+      VoiceInteractionChanged(
+        active: active,
+        reason: 'intercom',
+        source: InteractionSource.command,
+      ),
+    );
+
+    setUp(() async {
+      await wakeWord.dispose();
+      await bus.dispose();
+      bus = EventBus();
+      commands = CommandRegistry(log);
+      settings = SettingsManager(bus, commands, log);
+      await settings.init();
+      engine = _CallEngine();
+      wakeWord = WakeWordManager(
+        bus,
+        commands,
+        log,
+        settings,
+        engines: {WakeWordEngineType.microWakeWord: engine},
+      );
+      await wakeWord.init();
+      await commands.execute('setWakeWordConfig', vsConfig);
+      await settle();
+      events = [];
+      bus.on<IntercomHangupRequested>().listen(events.add);
+      bus.on<WakeWordDetected>().listen(events.add);
+      bus.on<StopWordDetected>().listen(events.add);
+    });
+
+    test(
+      'a call with no word picked pauses detection and arms nothing',
+      () async {
+        call(true);
+        await settle();
+        expect(engine.paused, isTrue);
+        expect(engine.armed, isFalse);
+        call(false);
+        await settle();
+        expect(engine.paused, isFalse);
+      },
+    );
+
+    test(
+      'the wake word keeps listening, ends the call and starts no turn',
+      () async {
+        call(true);
+        bus.publish(
+          const IntercomVoiceHangupChanged(wakeWord: true, stopWord: false),
+        );
+        await settle();
+        expect(engine.paused, isFalse);
+        expect(engine.armed, isFalse);
+
+        await engine.hear();
+        await settle();
+        expect(events.whereType<IntercomHangupRequested>(), hasLength(1));
+        expect(events.whereType<WakeWordDetected>(), isEmpty);
+        // No turn took the microphone: detection is back for a call that
+        // did not end, and for the room once it has.
+        expect(engine.paused, isFalse);
+
+        bus.publish(
+          const IntercomVoiceHangupChanged(wakeWord: false, stopWord: false),
+        );
+        await settle();
+        expect(engine.paused, isTrue, reason: 'the call still holds it');
+        call(false);
+        await settle();
+        expect(engine.paused, isFalse);
+        await engine.hear();
+        await settle();
+        expect(events.whereType<WakeWordDetected>(), hasLength(1));
+        expect(events.whereType<IntercomHangupRequested>(), hasLength(1));
+      },
+    );
+
+    test('the stop word listens for the call alone and ends it', () async {
+      call(true);
+      bus.publish(
+        const IntercomVoiceHangupChanged(wakeWord: false, stopWord: true),
+      );
+      await settle();
+      expect(engine.paused, isTrue, reason: 'the wake word stays out of it');
+      expect(engine.armed, isTrue);
+
+      await engine.onStop!();
+      await settle();
+      expect(events.whereType<StopWordDetected>(), hasLength(1));
+      expect(events.whereType<IntercomHangupRequested>(), hasLength(1));
+
+      bus.publish(
+        const IntercomVoiceHangupChanged(wakeWord: false, stopWord: false),
+      );
+      await settle();
+      expect(engine.armed, isFalse);
+    });
+
+    test('a ringing timer takes the stop word before the call', () async {
+      call(true);
+      bus.publish(
+        const IntercomVoiceHangupChanged(wakeWord: false, stopWord: true),
+      );
+      await wakeWord.setStopWordArmed(true, holder: 'timer');
+      await settle();
+      // The timer lets go of the stop word the moment it hears it, as the
+      // voice manager does when it dismisses one.
+      final dismiss = bus.on<StopWordDetected>().listen(
+        (_) => wakeWord.setStopWordArmed(false, holder: 'timer'),
+      );
+
+      await engine.onStop!();
+      await settle();
+      expect(events.whereType<StopWordDetected>(), hasLength(1));
+      expect(events.whereType<IntercomHangupRequested>(), isEmpty);
+
+      // The timer is dismissed: the next one is the call's.
+      await dismiss.cancel();
+      expect(engine.armed, isTrue);
+      await engine.onStop!();
+      await settle();
+      expect(events.whereType<IntercomHangupRequested>(), hasLength(1));
+    });
+
+    test('a stop word outside a call ends no call', () async {
+      await wakeWord.setStopWordArmed(true);
+      await engine.onStop!();
+      await settle();
+      expect(events.whereType<StopWordDetected>(), hasLength(1));
+      expect(events.whereType<IntercomHangupRequested>(), isEmpty);
+    });
+  });
+
   group('the self-heal after a handoff', () {
     // The page must call setWakeWordActive(true) when its turn ends. When it
     // never does (crash, navigation) the timer re-arms detection. It must not
@@ -367,9 +698,6 @@ void main() {
         engines: {WakeWordEngineType.microWakeWord: engine},
       );
       await wakeWord.init();
-      // The page's handoff: the dashboard runtime.
-      await settings.set(defs.voiceRuntime, 'dashboard');
-      await settings.set(defs.wakeWordResumeTimeoutSeconds, 1);
       await commands.execute('setWakeWordConfig', vsConfig);
       expect(wakeWord.listening, isTrue);
       // A detection asks the platform to bring the app forward. Answered
@@ -566,30 +894,12 @@ void main() {
       });
     });
 
-    test('a page that never answers the handoff is healed', () {
+    test('the satellite keeps the ten minute backstop', () {
       fakeAsync((async) {
         commands.execute('simulateWakeWord', const {});
         async.flushMicrotasks();
-        var isActive = true;
-        active().then((v) => isActive = v);
-        async.flushMicrotasks();
-        expect(isActive, isFalse);
-
-        async.elapse(const Duration(seconds: 1));
-        active().then((v) => isActive = v);
-        async.flushMicrotasks();
-        expect(isActive, isTrue, reason: 'nothing was streaming: heal');
-      });
-    });
-
-    test('the native satellite keeps only the ten minute backstop', () {
-      fakeAsync((async) {
-        settings.set(defs.voiceRuntime, 'native');
-        async.flushMicrotasks();
-        commands.execute('simulateWakeWord', const {});
-        async.flushMicrotasks();
-        // A long spoken answer, far past the page's timeout: the satellite
-        // hands the wake word back itself when it goes idle.
+        // A long spoken answer: the satellite hands the wake word back
+        // itself when it goes idle, with a ten minute backstop if it stalls.
         async.elapse(const Duration(seconds: 120));
         var isActive = true;
         active().then((v) => isActive = v);
@@ -602,7 +912,7 @@ void main() {
       });
     });
 
-    test('a turn streaming to the page is left alone until it ends', () {
+    test('a turn streaming is left alone until it ends', () {
       fakeAsync((async) {
         commands.execute('simulateWakeWord', const {});
         async.flushMicrotasks();
@@ -610,7 +920,7 @@ void main() {
         async.flushMicrotasks();
         expect(engine.streamOpen, isTrue);
 
-        // Far past the timeout: the page is alive and mid-turn.
+        // Mid-turn: the stream is open and STT is still fed.
         async.elapse(const Duration(seconds: 30));
         var isActive = true;
         active().then((v) => isActive = v);
@@ -618,10 +928,10 @@ void main() {
         expect(isActive, isFalse, reason: 'the turn is still running');
         expect(engine.streamOpen, isTrue, reason: 'STT still fed');
 
-        // The turn ends and the page dies before resuming us.
+        // The turn ends without resuming us: the backstop heals it.
         commands.execute('stopAudioStream', const {});
         async.flushMicrotasks();
-        async.elapse(const Duration(seconds: 1));
+        async.elapse(const Duration(seconds: 600));
         active().then((v) => isActive = v);
         async.flushMicrotasks();
         expect(isActive, isTrue, reason: 'healed within one period');
@@ -955,7 +1265,6 @@ void main() {
       commands = CommandRegistry(log);
       settings = SettingsManager(bus, commands, log);
       await settings.init();
-      await settings.set(defs.voiceRuntime, 'dashboard');
       engine = _MicLostEngine();
     });
 
@@ -1209,10 +1518,6 @@ void main() {
         (p) => p.contains('/int8/ok_test.onnx'),
       );
       expect(onnxReq, '/m/int8/ok_test.onnx');
-    });
-
-    test('the toggle default fetches int8', () {
-      expect(settings.get(defs.wakeWordPreferFp32), isFalse);
     });
   });
 }

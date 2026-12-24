@@ -55,6 +55,27 @@ class ImageScaler(context: Context, messenger: BinaryMessenger) {
         }.apply { name = "ks-imageScaler"; isDaemon = true }
     }
 
+    // Interactive preview encoding for the remote dashboard editor: runs at
+    // normal app priority so big.LITTLE devices schedule it on a fast core,
+    // and keeps one mutable Bitmap and output stream while the editor is active.
+    private val encodePool = ThreadPoolExecutor(
+        0, 1, 60, TimeUnit.SECONDS, LinkedBlockingQueue(),
+    ) { runnable ->
+        Thread {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
+            runnable.run()
+        }.apply { name = "ks-previewEncode"; isDaemon = true }
+    }
+    private var encodeBitmap: Bitmap? = null
+    private var encodeStream: java.io.ByteArrayOutputStream? = null
+    private val releaseEncodeBuffers = Runnable {
+        encodePool.execute {
+            encodeBitmap?.recycle()
+            encodeBitmap = null
+            encodeStream = null
+        }
+    }
+
     init {
         MethodChannel(messenger, "kiosk_satellite/image").setMethodCallHandler { call, result ->
             when (call.method) {
@@ -77,6 +98,45 @@ class ImageScaler(context: Context, messenger: BinaryMessenger) {
                             // OutOfMemoryError included: the caller falls
                             // back to Flutter's own decode.
                             Log.w(TAG, "downscale failed: ${e.javaClass.simpleName}")
+                            null
+                        }
+                        main.post { result.success(value) }
+                    }
+                }
+                // Raw premultiplied RGBA to JPEG, for the remote admin's
+                // dashboard editor: Android's encoder is far quicker than
+                // Flutter's PNG for a picture the size of a screen.
+                "encodeJpeg" -> {
+                    val bytes = call.argument<ByteArray>("rgba")
+                    val width = call.argument<Int>("width") ?: 0
+                    val height = call.argument<Int>("height") ?: 0
+                    val quality = (call.argument<Int>("quality") ?: 88).coerceIn(1, 100)
+                    if (bytes == null || width <= 0 || height <= 0 || bytes.size < width * height * 4) {
+                        result.success(null)
+                        return@setMethodCallHandler
+                    }
+                    main.removeCallbacks(releaseEncodeBuffers)
+                    main.postDelayed(releaseEncodeBuffers, 90_000L)
+                    encodePool.execute {
+                        val value = try {
+                            var bitmap = encodeBitmap
+                            if (bitmap == null || bitmap.isRecycled || bitmap.width != width || bitmap.height != height) {
+                                bitmap?.recycle()
+                                bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                                encodeBitmap = bitmap
+                            }
+                            bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(bytes, 0, width * height * 4))
+                            val out = encodeStream?.apply { reset() }
+                                ?: java.io.ByteArrayOutputStream(minOf(width * height / 4, 2_000_000)).also {
+                                    encodeStream = it
+                                }
+                            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                            out.toByteArray()
+                        } catch (e: Throwable) {
+                            encodeBitmap?.recycle()
+                            encodeBitmap = null
+                            encodeStream = null
+                            Log.w(TAG, "encodeJpeg failed: ${e.javaClass.simpleName}")
                             null
                         }
                         main.post { result.success(value) }
@@ -213,7 +273,7 @@ class ImageScaler(context: Context, messenger: BinaryMessenger) {
         }
     }
 
-    /** GIF, or a WebP carrying an animation chunk. */
+    /** GIF, an animated WebP or an APNG. */
     private fun isAnimated(bytes: ByteArray): Boolean {
         if (bytes.size >= 4 && bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
             bytes[2] == 'F'.code.toByte()
@@ -225,6 +285,22 @@ class ImageScaler(context: Context, messenger: BinaryMessenger) {
             String(bytes, 12, 4, Charsets.US_ASCII) == "VP8X"
         ) {
             return bytes[20].toInt() and 0x02 != 0
+        }
+        if (bytes.size >= 33 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()
+        ) {
+            val view = ByteBuffer.wrap(bytes)
+            var i = 8
+            while (i + 12 <= bytes.size) {
+                val length = view.getInt(i)
+                if (length < 0 || i + 12L + length > bytes.size) return false
+                val type = view.getInt(i + 4)
+                if (type == 0x6163544C) return length >= 8 && view.getInt(i + 8) > 1
+                if (type == 0x49444154 || type == 0x49454E44) return false
+                i += 12 + length
+            }
         }
         return false
     }

@@ -87,6 +87,12 @@ class KioskSatelliteService : Service() {
         const val REASON_ESPHOME = "esphome"
         const val REASON_BLUETOOTH = "bluetooth"
         const val REASON_LISTENING = "listening"
+
+        /// Keep listening in the background is on with no wake word to
+        /// hear (Voice Satellite off, a companion screen). It keeps the
+        /// microphone type for what else records behind another app and
+        /// has no line in the notification.
+        const val REASON_MICROPHONE = "microphone"
         const val REASON_RTSP_AUDIO = "rtsp_audio"
         const val REASON_CAMERA = "camera"
         const val REASON_KIOSK = "kiosk"
@@ -203,7 +209,10 @@ class KioskSatelliteService : Service() {
                 "types" to typeNames(activeTypes),
                 "cpuAwake" to prefs.getBoolean(KEY_CPU_AWAKE, true),
                 "cpuLockHeld" to (live?.cpuLock?.isHeld == true),
+                "cpuLockSuppressed" to BatterySaverLocks.isCpuSuppressed(context),
                 "wifiLockHeld" to WifiLockHolder.isHeld,
+                "wifiLockSuppressed" to WifiLockHolder.isSuppressed,
+                "multicastLockSuppressed" to BatterySaverLocks.isMulticastSuppressed(context),
                 "screenInteractive" to pm.isInteractive,
                 "uptimeMs" to if (isRunning) SystemClock.elapsedRealtime() - startedAt else null,
                 "notificationsEnabled" to
@@ -254,6 +263,14 @@ class KioskSatelliteService : Service() {
     private var screenReceiver: BroadcastReceiver? = null
     private var channelLanguage: String? = null
     private var orphanedUid = false
+    private val cpuSaverListener: (Boolean) -> Unit = {
+        mainHandler.post {
+            syncCpuLock(
+                getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getBoolean(KEY_CPU_AWAKE, true),
+            )
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -262,6 +279,8 @@ class KioskSatelliteService : Service() {
         instance = this
         isRunning = true
         startedAt = SystemClock.elapsedRealtime()
+        BatterySaverLocks.ensureInitialized(this)
+        BatterySaverLocks.addCpuListener(cpuSaverListener)
         // The Wi-Fi hold for the service's lifetime: the service exists
         // precisely while the app must stay reachable without a screen.
         WifiLockHolder.acquire(this)
@@ -380,7 +399,8 @@ class KioskSatelliteService : Service() {
         if (Build.VERSION.SDK_INT >= 34) {
             types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         }
-        if ((REASON_LISTENING in reasons || REASON_RTSP_AUDIO in reasons) && Build.VERSION.SDK_INT >= 30 &&
+        if ((REASON_LISTENING in reasons || REASON_MICROPHONE in reasons || REASON_RTSP_AUDIO in reasons) &&
+            Build.VERSION.SDK_INT >= 30 &&
             granted(android.Manifest.permission.RECORD_AUDIO)
         ) {
             types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -436,7 +456,7 @@ class KioskSatelliteService : Service() {
      */
     private fun syncCpuLock(wanted: Boolean) {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val hold = wanted && !pm.isInteractive
+        val hold = wanted && !BatterySaverLocks.isCpuSuppressed(this) && !pm.isInteractive
         if (hold) {
             if (cpuLock?.isHeld == true) return
             try {
@@ -458,8 +478,13 @@ class KioskSatelliteService : Service() {
         if (screenReceiver != null) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                val interactive = intent.action != Intent.ACTION_SCREEN_OFF
+                BatterySaverLocks.onScreenInteractiveChanged(context, interactive)
+                if (!interactive) {
                     Headless.stayAwake(context)
+                    if (BatterySaverLocks.isCpuSuppressed(context)) {
+                        CrashSelfHeal.disarm(context)
+                    }
                 }
                 syncCpuLock(
                     getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -539,6 +564,7 @@ class KioskSatelliteService : Service() {
             }
         }
         screenReceiver = null
+        BatterySaverLocks.removeCpuListener(cpuSaverListener)
         cpuLock?.let { if (it.isHeld) it.release() }
         cpuLock = null
         Headless.releaseAwake()

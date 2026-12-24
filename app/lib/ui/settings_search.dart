@@ -24,7 +24,7 @@ class SettingsSearchEntry {
     this.anchorId,
     this.subpage,
     this.englishAlias = '',
-    this.voiceRuntime,
+    this.textCategory,
   });
 
   /// The definitions category ('Home Assistant'), which is also the pane the
@@ -47,10 +47,9 @@ class SettingsSearchEntry {
   /// resolve their landing from [defKey] instead (see [resolveSearchAnchor]).
   final String? anchorId;
 
-  /// Set on Voice Satellite's hand-built rows: 'dashboard' for the
-  /// integration's live rows, 'native' for the kiosk's own page. Only the
-  /// runtime the kiosk is on finds them.
-  final String? voiceRuntime;
+  /// The catalog the title and description are translated from, when it is
+  /// not [category]'s own: a row that moved to another page keeps its words.
+  final String? textCategory;
 
   /// The second-level page this row is on, for hand-built rows that moved
   /// onto one. Definition-backed entries take it from the definition
@@ -162,6 +161,20 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
     anchorId: "x:plugins:create",
   ),
   SettingsSearchEntry(
+    category: "To-do",
+    title: "Open To-do",
+    description: "Show the lists on this kiosk.",
+    anchorId: "x:todo_open",
+  ),
+  SettingsSearchEntry(
+    category: "To-do",
+    title: "Manage to-do lists using Voice Satellite",
+    description:
+        "Needs the Kiosk Satellite to-do blueprint and an LLM conversation "
+        "agent in Home Assistant.",
+    anchorId: "x:todo_voice",
+  ),
+  SettingsSearchEntry(
     category: "Calendar",
     title: "Open calendar",
     description: "Show the calendar on this kiosk.",
@@ -210,6 +223,15 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
         "agent in Home Assistant.",
     subpage: "Music Library",
     anchorId: "x:library_voice",
+  ),
+  SettingsSearchEntry(
+    category: "Device",
+    title: "Battery Saver Mode guide",
+    description:
+        "Read how each lock and background option behaves across Android "
+        "manufacturers.",
+    subpage: "Battery Saver Mode",
+    anchorId: "x:battery_saver_docs",
   ),
   SettingsSearchEntry(
     category: "Device",
@@ -306,188 +328,16 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
         'the app.',
     anchorId: 'x:secure_proxy',
   ),
+  // On Settings > Navigation, with its words from the Home Assistant
+  // catalog that the dashboard picker uses.
   SettingsSearchEntry(
-    category: 'Home Assistant',
-    title: 'Dashboard',
-    description: 'Pick the dashboard and view the kiosk shows.',
-    anchorId: 'x:dashboard_picker',
+    category: 'Navigation',
+    textCategory: 'Home Assistant',
+    title: 'Default dashboard',
+    description: 'The view the kiosk shows when it starts.',
+    anchorId: 'nav.compass_layout',
   ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Assigned satellite',
-    description:
-        'The assist_satellite entity this kiosk identifies as in Home '
-        'Assistant.',
-    anchorId: 'x:assigned_satellite',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Auto start',
-    description: 'Auto start Voice Satellite on dashboard load.',
-    anchorId: 'x:assigned_satellite',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Assist pipeline 1',
-    description: 'The Assist pipeline voice commands run through.',
-    anchorId: 'x:assigned_satellite',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Assist pipeline 2',
-    description: 'The pipeline used when the second wake word triggers.',
-    anchorId: 'x:assigned_satellite',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Engine',
-    description: 'Start or Stop the Voice Satellite engine.',
-    anchorId: 'x:assigned_satellite',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Mute',
-    description: 'Stop listening for wake words.',
-    anchorId: 'x:assigned_satellite',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Finished speaking detection',
-    description: 'How long a pause ends a voice command.',
-    anchorId: 'x:assigned_satellite',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Disable muted microphone warning',
-    description:
-        'Hide the muted microphone warning at startup and whenever '
-        'the satellite microphone is muted.',
-    anchorId: 'x:assigned_satellite',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Debug logging',
-    description: 'Show Voice Satellite debug info in the browser console.',
-    anchorId: 'x:assigned_satellite',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Voice Satellite version',
-    description: 'The integration version installed in Home Assistant.',
-    anchorId: 'x:assigned_satellite',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Wake word engine',
-    description: 'Where detection runs and which engine listens.',
-    anchorId: 'x:vs_wake',
-    subpage: 'Wake Word',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Wake word sensitivity',
-    description: 'How easily the wake word triggers.',
-    anchorId: 'x:vs_wake',
-    subpage: 'Wake Word',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Wake word noise gate',
-    description:
-        'Skip local wake word inference while the room is quiet, saving CPU.',
-    anchorId: 'x:vs_wake',
-    subpage: 'Wake Word',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Stop word interruption',
-    description: 'Say the stop word to interrupt responses.',
-    anchorId: 'x:vs_wake',
-    subpage: 'Wake Word',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Wake word 1',
-    description: 'The word that starts a voice command.',
-    anchorId: 'x:vs_wake',
-    subpage: 'Wake Word',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Wake word 2',
-    description: 'A second wake word, answered by Assist pipeline 2.',
-    anchorId: 'x:vs_wake',
-    subpage: 'Wake Word',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Cached models',
-    description:
-        'Re-download from Home Assistant. Use after re-publishing a model.',
-    anchorId: 'x:vs_wake',
-    subpage: 'Wake Word',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Skin',
-    description: 'The look of the voice assistant overlay.',
-    anchorId: 'x:vs_appearance',
-    subpage: 'Appearance',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Theme mode',
-    description: 'Light or dark rendering of the overlay.',
-    anchorId: 'x:vs_appearance',
-    subpage: 'Appearance',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Reactive activity bar',
-    description:
-        'The activity bar reacts to audio. NOT RECOMMENDED for low-power devices like the Echo Show.',
-    anchorId: 'x:vs_appearance',
-    subpage: 'Appearance',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Reactive bar update rate',
-    description:
-        'How often the activity bar redraws. Higher is smoother and uses '
-        'more CPU.',
-    anchorId: 'x:vs_appearance',
-    subpage: 'Appearance',
-    voiceRuntime: 'dashboard',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Text scale',
-    description: 'The size of the overlay text.',
-    anchorId: 'x:vs_appearance',
-    subpage: 'Appearance',
-    voiceRuntime: 'dashboard',
-  ),
-  // Native Voice Satellite's hand-built rows (voice_settings.dart).
+  // Voice Satellite's hand-built rows (voice_settings.dart).
   SettingsSearchEntry(
     category: 'Voice Satellite',
     title: 'Status',
@@ -495,7 +345,6 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
         'Whether Voice Satellite is listening and how Home Assistant knows '
         'this kiosk.',
     anchorId: 'x:vs_status',
-    voiceRuntime: 'native',
   ),
   SettingsSearchEntry(
     category: 'Voice Satellite',
@@ -503,7 +352,6 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
     description: 'Answers wake word 1.',
     anchorId: 'x:vs_pipelines',
     subpage: 'Assistant',
-    voiceRuntime: 'native',
   ),
   SettingsSearchEntry(
     category: 'Voice Satellite',
@@ -511,7 +359,6 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
     description: 'Answers wake word 2.',
     anchorId: 'x:vs_pipelines',
     subpage: 'Assistant',
-    voiceRuntime: 'native',
   ),
   SettingsSearchEntry(
     category: 'Voice Satellite',
@@ -519,7 +366,6 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
     description: 'How long a pause ends a voice command.',
     anchorId: 'x:vs_pipelines',
     subpage: 'Assistant',
-    voiceRuntime: 'native',
   ),
   SettingsSearchEntry(
     category: 'Voice Satellite',
@@ -527,7 +373,6 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
     description: 'The word that starts a voice command.',
     anchorId: 'x:vs_wake',
     subpage: 'Wake Word',
-    voiceRuntime: 'native',
   ),
   SettingsSearchEntry(
     category: 'Voice Satellite',
@@ -535,7 +380,6 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
     description: 'Add your own wake word models for any engine.',
     anchorId: 'x:vs_custom_models',
     subpage: 'Wake Word',
-    voiceRuntime: 'native',
   ),
   SettingsSearchEntry(
     category: 'Voice Satellite',
@@ -543,16 +387,6 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
     description: 'A second wake word, answered by Assistant 2.',
     anchorId: 'x:vs_wake',
     subpage: 'Wake Word',
-    voiceRuntime: 'native',
-  ),
-  SettingsSearchEntry(
-    category: 'Voice Satellite',
-    title: 'Run from the dashboard again',
-    description:
-        'Go back to the Voice Satellite integration. Nothing set here is '
-        'lost.',
-    anchorId: 'x:vs_rollback',
-    voiceRuntime: 'native',
   ),
   SettingsSearchEntry(
     category: 'Voice Satellite',
@@ -589,7 +423,7 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
   SettingsSearchEntry(
     category: 'Launcher',
     title: 'Required system permissions',
-    description: 'The grants Return automatically leans on.',
+    description: 'What Return automatically and Show return button need.',
     anchorId: 'x:launcher_permissions',
   ),
   SettingsSearchEntry(
@@ -645,7 +479,8 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
   SettingsSearchEntry(
     category: 'Device',
     title: 'Export configuration',
-    description: "Save every setting and the page's local storage to a file.",
+    description:
+        "Save every setting, the page's local storage and the native dashboards to a file.",
     anchorId: 'x:export_config',
   ),
   SettingsSearchEntry(
@@ -720,6 +555,15 @@ const List<SettingsSearchEntry> handBuiltSearchEntries = [
     subpage: 'Sonos',
   ),
   SettingsSearchEntry(
+    category: 'Sendspin',
+    title: 'Pairing token',
+    description:
+        'Paste into Reconfigure Player in Music Assistant to pair this '
+        'player.',
+    anchorId: 'x:sendspin_pairing_token',
+    subpage: 'Sendspin Player',
+  ),
+  SettingsSearchEntry(
     category: 'Device',
     title: 'Required system permissions',
     description: 'The grants the Kiosk Satellite Service needs.',
@@ -749,6 +593,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex(
   String Function(String)? alarmsTextFor,
   String Function(String)? timersTextFor,
   String Function(String)? calendarTextFor,
+  String Function(String)? todoTextFor,
   String Function(String)? mediaTextFor,
   String Function(String)? cameraStreamsTextFor,
   String Function(String)? cameraTextFor,
@@ -779,7 +624,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex(
       SettingsSearchEntry(
         category: subpage.$1,
         title: subpage.$2,
-        description: subpageHints[subpage.$2] ?? '',
+        description: subpageHintFor(subpage.$1, subpage.$2) ?? '',
         anchorId: 'sub:${subpage.$2}',
         isPage: true,
       ),
@@ -812,43 +657,46 @@ List<SettingsSearchEntry> buildSettingsSearchIndex(
               deviceHiddenKeys.contains(personSensorEnabled.key)))
         entry,
   ].map((entry) {
-    final translate = entry.category == 'Device'
+    final textCategory = entry.textCategory ?? entry.category;
+    final translate = textCategory == 'Device'
         ? deviceTextFor
-        : entry.category == 'Home Assistant'
+        : textCategory == 'Home Assistant'
         ? haTextFor
-        : entry.category == 'Screen & Audio'
+        : textCategory == 'Screen & Audio'
         ? screenAudioTextFor
-        : entry.category == 'Screensaver'
+        : textCategory == 'Screensaver'
         ? screensaverTextFor
-        : entry.category == 'Voice Satellite'
+        : textCategory == 'Voice Satellite'
         ? voiceTextFor
-        : entry.category == 'ESPHome'
+        : textCategory == 'ESPHome'
         ? esphomeTextFor
-        : ['Kiosk', 'Home', 'Lockdown'].contains(entry.category)
+        : ['Kiosk', 'Home', 'Lockdown'].contains(textCategory)
         ? kioskTextFor
-        : entry.category == 'Launcher'
+        : textCategory == 'Launcher'
         ? launcherTextFor
-        : entry.category == 'Gestures'
+        : textCategory == 'Gestures'
         ? gestureTextFor
-        : entry.category == 'Fleet'
+        : textCategory == 'Fleet'
         ? fleetTextFor
-        : entry.category == 'Plugins'
+        : textCategory == 'Plugins'
         ? pluginTextFor
-        : entry.category == 'Intercom'
+        : textCategory == 'Intercom'
         ? intercomTextFor
-        : entry.category == 'Alarms'
+        : textCategory == 'Alarms'
         ? alarmsTextFor
-        : entry.category == 'Timers'
+        : textCategory == 'Timers'
         ? timersTextFor
-        : entry.category == 'Calendar'
+        : textCategory == 'Calendar'
         ? calendarTextFor
-        : entry.category == 'Sendspin'
+        : textCategory == 'To-do'
+        ? todoTextFor
+        : textCategory == 'Sendspin'
         ? mediaTextFor
-        : entry.category == 'Cameras'
+        : textCategory == 'Cameras'
         ? cameraStreamsTextFor
-        : entry.category == 'Camera'
+        : textCategory == 'Camera'
         ? cameraTextFor
-        : entry.category == 'Browser'
+        : textCategory == 'Browser'
         ? browserTextFor
         : null;
     if (translate == null) return entry;
@@ -861,18 +709,9 @@ List<SettingsSearchEntry> buildSettingsSearchIndex(
       isPage: entry.isPage,
       anchorId: entry.anchorId,
       subpage: entry.subpage,
-      voiceRuntime: entry.voiceRuntime,
+      textCategory: entry.textCategory,
     );
   }).toList();
-}
-
-/// Whether [entry] belongs to the Voice Satellite page the kiosk draws:
-/// the integration's rows on the dashboard runtime, the kiosk's own
-/// settings and rows when [native].
-bool matchesVoiceRuntime(SettingsSearchEntry entry, {required bool native}) {
-  final runtime = entry.voiceRuntime;
-  if (runtime != null) return runtime == (native ? 'native' : 'dashboard');
-  return native || !(entry.defKey?.startsWith('voice.') ?? false);
 }
 
 /// Installed plugin controls use their current manifest instead of global definitions.
@@ -924,7 +763,7 @@ List<SettingsSearchEntry> pluginSettingsSearchEntries(
           if (((plugin['actionOptions'] as Map?)?[raw['id']]
                   as Map?)?['drawer'] ==
               true)
-            (textFor?.call('Kiosk drawer') ?? 'Kiosk drawer'),
+            (textFor?.call('Quick Controls') ?? 'Quick Controls'),
           if (((plugin['actionOptions'] as Map?)?[raw['id']]
                   as Map?)?['homeAssistant'] ==
               true)

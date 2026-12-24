@@ -296,6 +296,73 @@ void main() {
       expect(saver.activeView.value, isNull);
     });
 
+    // The Immich toggle (issue #1692): a photo frame that should not close
+    // on a stray touch. The edge zones still step the slides.
+    Future<void> buildImmich(Map<String, Object> extra) async {
+      await build('immich', extra: extra);
+      now = DateTime(2026, 12, 3, 12);
+      saver.clock = () => now;
+      await saver.start();
+      await pumpEventQueue();
+      expect(saver.activeView.value, 'immich');
+    }
+
+    test('Immich takes two taps with its toggle on', () async {
+      await buildImmich({'ks.screensaver.immich_double_tap': true});
+      saver.notifyActivity('touch');
+      // The tap wrapper's echo of the same finger is not a second tap.
+      saver.notifyActivity('tap');
+      await pumpEventQueue();
+      expect(saver.activeView.value, 'immich');
+      now = now.add(const Duration(milliseconds: 300));
+      saver.notifyActivity('touch');
+      await pumpEventQueue();
+      expect(saver.activeView.value, isNull);
+    });
+
+    test('an Immich edge tap steps without opening a chain', () async {
+      await buildImmich({'ks.screensaver.immich_double_tap': true});
+      saver.markSlideTouch();
+      saver.notifyActivity('touch');
+      now = now.add(const Duration(milliseconds: 300));
+      saver.markSlideTouch();
+      saver.notifyActivity('touch');
+      await pumpEventQueue();
+      expect(saver.activeView.value, 'immich');
+    });
+
+    test('Immich keeps single-tap dismissal by default', () async {
+      await buildImmich({'ks.screensaver.website_double_tap': true});
+      saver.notifyActivity('touch');
+      await pumpEventQueue();
+      expect(saver.activeView.value, isNull);
+    });
+
+    test('Immich still closes on motion with its toggle on', () async {
+      await buildImmich({'ks.screensaver.immich_double_tap': true});
+      saver.notifyActivity('motion');
+      await pumpEventQueue();
+      expect(saver.activeView.value, isNull);
+    });
+
+    test('the Immich toggle sits beside the edge taps, off by default', () {
+      expect(defs.screensaverImmichDoubleTap.defaultValue, isFalse);
+      expect(defs.screensaverImmichDoubleTap.section, 'Slideshow');
+      expect(
+        defs.screensaverImmichDoubleTap.subpage,
+        defs.screensaverImmichEdgeTaps.subpage,
+      );
+      expect(
+        defs.screensaverImmichDoubleTap.dependsOn,
+        'screensaver.immich_validated',
+      );
+      final keys = defs.allSettings.map((d) => d.key).toList();
+      expect(
+        keys.indexOf(defs.screensaverImmichDoubleTap.key),
+        keys.indexOf(defs.screensaverImmichEdgeTaps.key) + 1,
+      );
+    });
+
     // A plugin renderer published with touch (issue #1282): single taps
     // reach its view and a double tap closes it. Without touch it keeps
     // the single-tap dismissal every other mode has.
@@ -335,6 +402,42 @@ void main() {
       saver.notifyActivity('touch');
       await pumpEventQueue();
       expect(saver.activeView.value, isNull);
+    });
+
+    // A ring showing on a plugin screensaver (issue #1794): the plugin
+    // draws Snooze and Stop, so the double tap stays as the way out and
+    // nothing else closes it.
+    test('a ring on a touch plugin renderer closes on a double tap '
+        'only', () async {
+      await buildPlugin(touch: true);
+      saver.alarmTakeover.value = 'ringing';
+      for (final source in ['motion', 'face', 'key', 'screensaver_touch']) {
+        saver.notifyActivity(source);
+      }
+      saver.notifyActivity('touch');
+      saver.notifyActivity('tap');
+      await pumpEventQueue();
+      expect(saver.activeView.value, pluginMode);
+      now = now.add(const Duration(milliseconds: 300));
+      saver.notifyActivity('touch');
+      await pumpEventQueue();
+      expect(saver.activeView.value, isNull);
+      expect(saver.alarmTakeover.value, isNull);
+    });
+
+    test('a ring on Clock still ignores every tap', () async {
+      await build('clock');
+      now = DateTime(2026, 11, 3, 21);
+      saver.clock = () => now;
+      await saver.start();
+      await pumpEventQueue();
+      saver.alarmTakeover.value = 'ringing';
+      saver.notifyActivity('touch');
+      now = now.add(const Duration(milliseconds: 300));
+      saver.notifyActivity('touch');
+      saver.notifyActivity('motion');
+      await pumpEventQueue();
+      expect(saver.activeView.value, 'clock');
     });
 
     test('the dashboard toggle does not reach the website', () async {
@@ -501,7 +604,7 @@ void main() {
     test('the script pins the viewport to the level', () {
       final js = viewportZoomJs(zoom: 0.8, pinch: false);
       expect(js, contains("'initial-scale=' + z"));
-      expect(js, contains('var z = 0.8;'));
+      expect(js, contains('var user = 0.8;'));
       expect(js, contains("'user-scalable=no'"));
       expect(js, contains('if (false) {'));
       // The layout width is written out, never left to extend-to-zoom: a
@@ -524,11 +627,11 @@ void main() {
     test('1x still rewrites the meta when pinch to zoom is on', () {
       expect(
         viewportZoomJs(zoom: 1, pinch: true),
-        contains('if (z === 1 && !true) {'),
+        contains('if (user === 1 && !true) {'),
       );
       expect(
         viewportZoomJs(zoom: 1, pinch: false),
-        contains('if (z === 1 && !false) {'),
+        contains('if (user === 1 && !false) {'),
       );
     });
   });

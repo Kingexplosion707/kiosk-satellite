@@ -36,6 +36,8 @@
   "calendarOpenHint": "Показати календар на цьому кіоску.",
   "calendarEditName": "Назва",
   "calendarEditColor": "Колір",
+  "calendarEditReadOnlyTitle": "Лише для читання",
+  "calendarEditReadOnlyDescription": "Події не можна додавати, змінювати чи видаляти з цього кіоску.",
   "calendarEditPerson": "Особа",
   "calendarEditPersonHint": "Показує її фото на позначках календаря.",
   "calendarEditPersonNone": "Немає",
@@ -57,6 +59,10 @@
   "calendarWidgetAllDay": "Показувати події на весь день",
   "calendarWidgetDots": "Кольорові крапки",
   "calendarWidgetDotsHint": "Позначати події кольором їхнього календаря замість фото людини.",
+  "calendarWidgetShowEvents": "Показувати події календаря",
+  "calendarWidgetShowTodos": "Показувати елементи списків справ",
+  "calendarWidgetShowTodosHint": "Рядок із кількістю елементів на сьогодні та прострочених.",
+  "calendarWidgetTodoToday": "Справ на сьогодні: {count}",
   "calendarVoiceSection": "Голосовий календар",
   "calendarVoiceManage": "Керувати календарем через Voice Satellite",
   "calendarVoiceHint": "Потрібні blueprint календаря Kiosk Satellite і агент розмови LLM у Home Assistant.",
@@ -96,5 +102,7 @@
   "calendarScopeThis": "Ця подія",
   "calendarScopeFollowing": "Ця й наступні події",
   "calendarScopeAll": "Усі події",
-  "calendarEditingSection": "Редагування"
+  "calendarEditingSection": "Редагування",
+  "calendarTodoAllLists": "Усі списки",
+  "calendarUpNextFor": "Далі за планом: {name}"
 }

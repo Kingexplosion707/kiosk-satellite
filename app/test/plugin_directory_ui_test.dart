@@ -384,4 +384,67 @@ void main() {
       await settle(tester);
     }
   });
+
+  testWidgets('a plugin with device owner access says so on its review', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    late BuildContext context;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (c) {
+            context = c;
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+    Map<String, Object?> preview(List<String> capabilities) => {
+      'manifest': {
+        'name': 'Wired ADB',
+        'author': 'Example',
+        'version': '1.0.0',
+        'license': 'MIT',
+        'capabilities': capabilities,
+      },
+      'readme': 'The README text.',
+      'compatible': true,
+    };
+    final notice = find.byKey(const ValueKey('plugin-device-owner-notice'));
+
+    unawaited(
+      showPluginPreview(context, preview(['entities', 'device.owner'])),
+    );
+    await settle(tester);
+    expect(notice, findsOneWidget);
+    expect(find.text(pluginDeviceOwnerNotice), findsOneWidget);
+    // Above the trust notice, beside the other review notices.
+    expect(
+      tester.getTopLeft(notice).dy,
+      lessThan(tester.getTopLeft(find.text(pluginTrustNotice)).dy),
+    );
+    await tester.tap(find.text('Cancel'));
+    await settle(tester);
+
+    unawaited(showPluginPreview(context, preview(['entities'])));
+    await settle(tester);
+    expect(notice, findsNothing);
+    expect(find.text(pluginTrustNotice), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await settle(tester);
+
+    // A plugin with no code says so in place of the trust notice.
+    unawaited(
+      showPluginPreview(context, {...preview(const []), 'dataOnly': true}),
+    );
+    await settle(tester);
+    expect(find.byKey(const ValueKey('plugin-no-code-notice')), findsOneWidget);
+    expect(find.text(pluginNoCodeNotice), findsOneWidget);
+    expect(find.text(pluginTrustNotice), findsNothing);
+    await tester.tap(find.text('Cancel'));
+    await settle(tester);
+  });
 }

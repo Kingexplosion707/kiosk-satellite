@@ -11,8 +11,9 @@ import 'realtime_tools.dart';
 ///
 /// Gemini keeps the turns: its own voice activity detection decides when
 /// the user is done and stops an answer the user talks over. It reports
-/// neither the start nor the end of speech, only the transcript as it
-/// grows, so the session's listening and thinking states come from that.
+/// the start and end of speech as voiceActivity, and the transcript only
+/// once the user stops talking, so the session's listening and thinking
+/// states come from both.
 /// It has no way to cut an answer short from the kiosk either: the session
 /// holds the microphone back while an answer plays, as it does for xAI.
 class GeminiLiveBackend implements RealtimeBackend {
@@ -22,10 +23,16 @@ class GeminiLiveBackend implements RealtimeBackend {
     RealtimeConnector? connector,
     this.log,
     this.readyTimeout = const Duration(seconds: 10),
+    this.speakerInSetup = false,
   }) : _connector = connector ?? connectRealtimeSocket;
 
   final RealtimeConfig config;
   final RealtimeToolbox toolbox;
+
+  /// Who is talking goes in the setup's instructions only, waited for
+  /// there ([RealtimeStart.speaker]): the Vercel AI Gateway takes no note
+  /// mid-conversation ([speaker]) for Gemini.
+  final bool speakerInSetup;
 
   final RealtimeConnector _connector;
   final void Function(String line)? log;
@@ -42,6 +49,10 @@ class GeminiLiveBackend implements RealtimeBackend {
   /// it, never the user starting to talk over the answer still playing.
   static const lateTranscript = Duration(seconds: 1);
 
+  /// Speech Gemini says started and never says ended counts as over after
+  /// this long, so a lost end does not hold the conversation open.
+  static const activityLimit = Duration(seconds: 30);
+
   final _events = StreamController<RealtimeEvent>();
   RealtimeSocket? _socket;
   StreamSubscription<Object?>? _sub;
@@ -57,8 +68,14 @@ class GeminiLiveBackend implements RealtimeBackend {
   DateTime? _answerEnded;
   final _answer = StringBuffer();
 
-  /// The user is talking, as far as the transcript shows.
+  /// The user is talking, as far as the transcript or Gemini's voice
+  /// activity shows.
   bool _hearing = false;
+
+  /// Gemini said speech started and has not said it ended. Its transcript
+  /// comes only after the user stops, so a quiet transcript means nothing
+  /// while this is on.
+  bool _activity = false;
   final _heard = StringBuffer();
 
   /// Calls Gemini took back: their outputs are not sent.
@@ -82,6 +99,7 @@ class GeminiLiveBackend implements RealtimeBackend {
     'goAway',
     'sessionResumptionUpdate',
     'usageMetadata',
+    'voiceActivity',
   };
 
   @override
@@ -143,18 +161,25 @@ class GeminiLiveBackend implements RealtimeBackend {
         }
       },
     );
-    _send(setupMessage(start, tools));
+    // With no notes mid-conversation, the setup is the only way to tell
+    // the model who is talking. The socket is open while it waits.
+    final speaker = speakerInSetup ? await start.speaker?.call() ?? '' : '';
+    if (_closing || _events.isClosed) return;
+    _toldSpeaker = speaker;
+    _send(setupMessage(start, tools, speaker: speaker));
     _readyTimer = Timer(readyTimeout, () {
       if (!_ready) _finish(error: 'no answer from the provider');
     });
   }
 
   /// The first message: the model, its voice, the instructions with the
-  /// kiosk's place and the earlier exchanges, and the tools.
+  /// kiosk's place, the earlier exchanges and who is talking ([speaker],
+  /// empty when not known), and the tools.
   Map<String, Object?> setupMessage(
     RealtimeStart start,
-    List<RealtimeToolSpec> tools,
-  ) {
+    List<RealtimeToolSpec> tools, {
+    String speaker = '',
+  }) {
     final added = realtimeContextText(
       context: start.context,
       history: start.history,
@@ -164,6 +189,7 @@ class GeminiLiveBackend implements RealtimeBackend {
           ? OpenAiRealtimeBackend.defaultInstructions
           : config.instructions.trim(),
       if (added.isNotEmpty) added,
+      if (speaker.isNotEmpty) realtimeSpeakerText(speaker),
     ].join('\n\n');
     final model = config.effectiveModel;
     final declarations = [for (final tool in tools) functionDeclaration(tool)];
@@ -324,22 +350,63 @@ class GeminiLiveBackend implements RealtimeBackend {
   /// speech while Ground Control follows them, and the end of the audio
   /// stream flushes the turn. Its client activity signals were reported
   /// to answer too early on Gemini 3.1.
+  ///
+  /// Ground Control sends a turn's speech at once as it ends, and Gemini
+  /// given that with the end of the stream right after it never ended the
+  /// turn: the answer waited for the user to talk again. Silence after the
+  /// speech lets its detection see the user stop. In a live test
+  /// (2026-11-25) 1 s of it still missed 2 turns in 6 and 1.5 s none.
   @override
   void endTurn() {
     if (!_ready) return;
+    _send({
+      'realtimeInput': {
+        'audio': {
+          'data': base64Encode(
+            Uint8List(inputRate * 2 * turnSilenceMs ~/ 1000),
+          ),
+          'mimeType': 'audio/pcm;rate=$inputRate',
+        },
+      },
+    });
     _send({
       'realtimeInput': {'audioStreamEnd': true},
     });
   }
 
+  /// The silence [endTurn] sends after the user's speech.
+  static const turnSilenceMs = 2000;
+
   /// Nothing to switch back: its speech detection never went off.
   @override
   void autoTurns() {}
 
-  /// Gemini has no system items mid-conversation and a typed turn would
-  /// get an answer: the speaker stays out of its context.
+  /// The speaker the model was last told about, so a voice matched again
+  /// sends no new note: a note cuts off an answer still being made.
+  String _toldSpeaker = '';
+
+  /// A note in the conversation that does not complete the turn: Gemini
+  /// has no system items mid-conversation, and a typed turn would get an
+  /// answer. In a live test (2026-12-05) it said nothing for the note and
+  /// went by it for the next question, a change of speaker too.
   @override
-  void speaker(String name) {}
+  void speaker(String name) {
+    if (!_ready || speakerInSetup || name == _toldSpeaker) return;
+    _toldSpeaker = name;
+    _send({
+      'clientContent': {
+        'turns': [
+          {
+            'role': 'user',
+            'parts': [
+              {'text': realtimeSpeakerText(name)},
+            ],
+          },
+        ],
+        'turnComplete': false,
+      },
+    });
+  }
 
   /// A typed turn asking for the line. Gemini has no instructions per
   /// answer.
@@ -368,20 +435,16 @@ class GeminiLiveBackend implements RealtimeBackend {
       }
     }
     if (msg.containsKey('setupComplete')) _markReady();
+    if (msg['voiceActivity'] case final Map activity) _onActivity(activity);
     if (msg['serverContent'] case final Map content) _onContent(content);
     if (msg['toolCall'] case final Map call) {
       _beginAnswer();
-      for (final fc in (call['functionCalls'] as List? ?? const [])) {
-        if (fc is! Map) continue;
-        final args = fc['args'];
-        unawaited(
-          _runTool(
-            '${fc['id'] ?? ''}',
-            '${fc['name'] ?? ''}',
-            args is Map ? args.cast<String, Object?>() : const {},
-          ),
-        );
-      }
+      unawaited(
+        _runTools([
+          for (final fc in (call['functionCalls'] as List? ?? const []))
+            if (fc is Map) fc,
+        ]),
+      );
     }
     if (msg['toolCallCancellation'] case final Map cancel) {
       for (final id in (cancel['ids'] as List? ?? const [])) {
@@ -409,7 +472,7 @@ class GeminiLiveBackend implements RealtimeBackend {
         _heard.write(text);
         final so = _heard.toString().trim();
         if (so.isNotEmpty) _emit(RealtimeUserText(so, complete: false));
-        if (_hearing) {
+        if (_hearing && !_activity) {
           _quietTimer?.cancel();
           _quietTimer = Timer(speechQuiet, _stoppedTalking);
         }
@@ -447,6 +510,32 @@ class GeminiLiveBackend implements RealtimeBackend {
     }
   }
 
+  /// Gemini's own speech detection. It says speech started a fraction of a
+  /// second after the user starts talking, while the transcript comes only
+  /// after they stop: measured on 2026-11-21, a 2.5 s follow-up started
+  /// 1 s after an answer got its transcript 4.7 s after that answer, past
+  /// a 3 s End after silence (#1543). A start while an answer is open or
+  /// just after one is skipped by the transcript's rule.
+  void _onActivity(Map activity) {
+    switch ('${activity['type'] ?? ''}') {
+      case 'ACTIVITY_START':
+        final late =
+            _answerEnded != null &&
+            DateTime.now().difference(_answerEnded!) < lateTranscript;
+        if (_responding || late) return;
+        _activity = true;
+        _hear();
+        _quietTimer?.cancel();
+        _quietTimer = Timer(activityLimit, _stoppedTalking);
+      case 'ACTIVITY_END':
+        if (!_activity) return;
+        _activity = false;
+        // The transcript and the answer follow: the transcript's own wait.
+        _quietTimer?.cancel();
+        if (_hearing) _quietTimer = Timer(speechQuiet, _stoppedTalking);
+    }
+  }
+
   /// The exchange is over: what the user said and the answer, in that
   /// order. The user's transcript comes in apart from the answer and can
   /// still grow after the answer starts, so it is only final here.
@@ -471,6 +560,7 @@ class GeminiLiveBackend implements RealtimeBackend {
   /// the transcript went quiet.
   void _stoppedTalking() {
     _quietTimer?.cancel();
+    _activity = false;
     if (!_hearing) return;
     _hearing = false;
     _emit(const RealtimeSpeechStopped());
@@ -500,36 +590,75 @@ class GeminiLiveBackend implements RealtimeBackend {
     _emit(const RealtimeReady());
   }
 
-  Future<void> _runTool(
-    String id,
-    String name,
-    Map<String, Object?> args,
-  ) async {
-    if (name.isEmpty) return;
+  /// Runs the calls of one toolCall message together and answers them in
+  /// one message, once the last of them is back.
+  ///
+  /// Gemini starts a turn of its own for every toolResponse it gets, and
+  /// does not wait for the outputs still to come. With one message for
+  /// each output, a request for two actions got its answer after the first
+  /// output and one more turn after the second: the answer spoken again,
+  /// or a call to end the conversation the user never asked for. Measured
+  /// on 2026-12-10 with gemini-3.8-live and two calls in one toolCall: an
+  /// extra turn in 15 of 16 exchanges with a message for each output, the
+  /// answer twice in 8 of them, and none in 22 with both outputs in one
+  /// message.
+  Future<void> _runTools(List<Map> calls) async {
+    final results = await Future.wait([
+      for (final fc in calls)
+        _runTool(
+          '${fc['id'] ?? ''}',
+          '${fc['name'] ?? ''}',
+          fc['args'] is Map
+              ? (fc['args'] as Map).cast<String, Object?>()
+              : const {},
+        ),
+    ]);
+    if (_closing) return;
+    // Gemini waits for the output of every call it did not take back, the
+    // one that ends the conversation too: without it the turn never
+    // completes.
+    final responses = [
+      for (final result in results)
+        if (result != null && !_cancelled.remove(result.id)) result.response,
+    ];
+    if (responses.isNotEmpty) {
+      _send({
+        'toolResponse': {'functionResponses': responses},
+      });
+    }
+    if (results.any((result) => result?.endConversation ?? false)) {
+      _emit(const RealtimeEndRequested());
+    }
+  }
+
+  /// Runs one call. Its output goes out with the others of its toolCall
+  /// ([_runTools]).
+  Future<({String id, Map<String, Object?> response, bool endConversation})?>
+  _runTool(String id, String name, Map<String, Object?> args) async {
+    if (name.isEmpty) return null;
     final display = toolbox.originalName(name);
     _emit(RealtimeToolActivity(display));
-    final output = await toolbox.call(name, args);
+    RealtimeToolOutput output;
+    try {
+      output = await toolbox.call(name, args);
+    } catch (e) {
+      // One call that throws must not keep the others' outputs back.
+      output = RealtimeToolOutput(jsonEncode({'error': '$e'}), error: true);
+    }
     if (output.error) {
       log?.call('tool $display failed: ${realtimeLogText(output.text)}');
     }
-    if (_closing) return;
+    if (_closing) return null;
     _emit(RealtimeToolActivity(display, done: true, error: output.error));
-    // Gemini waits for every call's output before it goes on, the one that
-    // ends the conversation too: without it the turn never completes.
-    if (!_cancelled.remove(id)) {
-      _send({
-        'toolResponse': {
-          'functionResponses': [
-            {
-              if (id.isNotEmpty) 'id': id,
-              'name': name,
-              'response': {output.error ? 'error' : 'result': output.text},
-            },
-          ],
-        },
-      });
-    }
-    if (output.endConversation) _emit(const RealtimeEndRequested());
+    return (
+      id: id,
+      response: {
+        if (id.isNotEmpty) 'id': id,
+        'name': name,
+        'response': {output.error ? 'error' : 'result': output.text},
+      },
+      endConversation: output.endConversation,
+    );
   }
 
   void _finish({String? error}) {

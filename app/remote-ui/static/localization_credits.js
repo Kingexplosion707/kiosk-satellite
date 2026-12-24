@@ -24,10 +24,28 @@ export const localizationCredits = {
       "login": "Limoniak"
     }
   ],
+  "hu": [
+    {
+      "name": "gnagy78",
+      "login": "gnagy78"
+    }
+  ],
+  "it": [
+    {
+      "name": "spita90",
+      "login": "spita90"
+    }
+  ],
   "nl": [
     {
       "name": "rononline",
       "login": "rononline"
+    }
+  ],
+  "pl": [
+    {
+      "name": "ThePnx",
+      "login": "ThePnx"
     }
   ],
   "ru": [
@@ -36,10 +54,22 @@ export const localizationCredits = {
       "login": "MrYadro"
     }
   ],
+  "sl": [
+    {
+      "name": "vednolacni",
+      "login": "vednolacni"
+    }
+  ],
   "uk": [
     {
       "name": "kdinya",
       "login": "kdinya"
+    }
+  ],
+  "vi": [
+    {
+      "name": "Tan Tran",
+      "login": "vinhtantran"
     }
   ],
   "zh-CN": [
@@ -49,4 +79,4 @@ export const localizationCredits = {
     }
   ]
 };
-export const localizationLanguageNames = {"de": "Deutsch", "en": "English", "es": "Español", "fr": "Français", "nl": "Nederlands", "ru": "Русский", "uk": "Українська", "zh-CN": "简体中文"};
+export const localizationLanguageNames = {"de": "Deutsch", "en": "English", "es": "Español", "fr": "Français", "hu": "Magyar", "it": "Italiano", "nl": "Nederlands", "pl": "Polski", "ru": "Русский", "sl": "Slovenščina", "uk": "Українська", "vi": "Tiếng Việt", "zh-CN": "简体中文"};

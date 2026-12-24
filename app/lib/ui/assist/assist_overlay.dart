@@ -15,9 +15,12 @@ import '../../managers/settings/definitions.dart' as defs;
 import '../../managers/voice/assist_view.dart';
 import '../../managers/voice/voice_manager.dart';
 import '../../managers/voice/voice_notice.dart';
+import '../recognition_card_overlay.dart' show PersonDisc;
 import '../text_snapshot.dart';
 import '../theme.dart';
 import '../toast.dart';
+import '../voice_match_enroll_overlay.dart' show personColor;
+import 'art_aurora.dart';
 import 'art_hal.dart';
 import 'art_ink_blobs.dart';
 import 'art_jarvis.dart';
@@ -81,7 +84,7 @@ class AssistPluginSkinTouch extends StatelessWidget {
 }
 
 class _AssistOverlayState extends State<AssistOverlay>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   AppContainer get c => widget.container;
 
   StreamSubscription<SettingChanged>? _settingsSub;
@@ -98,6 +101,17 @@ class _AssistOverlayState extends State<AssistOverlay>
 
   /// An opened result: ('image', url) or ('video', YouTube id).
   (String, String)? _lightbox;
+
+  /// A video plays in the lightbox. The skin stops drawing until it closes:
+  /// on some tablets the video drops frames while the art under it draws
+  /// every frame.
+  bool get _videoOpen => _lightbox?.$1 == 'video';
+
+  void _setLightbox((String, String)? opened) {
+    _lightbox = opened;
+    _clock.paused = _videoOpen;
+    _glide.paused = _videoOpen;
+  }
 
   /// Where the docked bubble sits, fractions of the room around it.
   double _dockX = .5, _dockY = 1;
@@ -127,14 +141,35 @@ class _AssistOverlayState extends State<AssistOverlay>
   /// still shows through it, so it cannot be hidden yet.
   bool _fadedIn = false;
 
+  /// A covering overlay's hide starts with the words: the command, the
+  /// answer and the result panels fade out over the backdrop, and only
+  /// then does the overlay stop covering and fade out itself.
+  ///
+  /// While it covers, Flutter draws into its SurfaceView. The hide moves it
+  /// back to the image view, and the paused SurfaceView keeps its last
+  /// frame until the next covering turn draws into it again. On some
+  /// devices (an Android 8.1 Lenovo ThinkSmart View on the legacy renderer)
+  /// that old frame shows for a refresh when the next turn switches back.
+  /// With the words gone first, it is the backdrop and the bar, much like
+  /// the new turn at that moment, instead of the previous answer.
+  bool _clearing = false;
+  int _clearGen = 0;
+  late final AnimationController _words = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 150),
+    value: 1,
+  );
+
   /// Whether the backdrop hides the screen under it: opaque, or blurred
-  /// once the capture is in place. Lens Flares and the plugin skins draw
-  /// over the live screen, and a docked bubble sits on it.
+  /// once the capture is in place. Lens Flares draws over the live screen
+  /// and a docked bubble sits on it. A plugin skin draws over the live
+  /// screen too, unless its full screen overlay says it is opaque and is
+  /// on screen in full (issue #1999).
   bool _backdropCovers(AssistView view) {
-    if (view.docked || _pluginSkin(view)) return false;
-    final skin = assistSkinById(
-      c.settings.get(defs.voiceSkinOf(view.assistant)),
-    );
+    if (view.docked) return false;
+    final id = c.settings.get(defs.voiceSkinOf(view.assistant));
+    if (c.plugins.voiceSkinRunning(id)) return c.plugins.voiceSkinCovers(id);
+    final skin = assistSkinById(id);
     final chosen = c.settings.get(defs.voiceBackgroundOpacity).toDouble();
     final opacity = chosen < 0 ? skin.light.opacity : chosen / 100;
     return opacity >= 0.99 || (skin.blur > 0 && _frozen != null);
@@ -143,11 +178,12 @@ class _AssistOverlayState extends State<AssistOverlay>
   /// Reports whether the overlay hides the screen: the kiosk screen drops
   /// the dashboard's platform view from the frame and the browser stops
   /// compositing it. Hiding waits for the fade in; the report that it no
-  /// longer covers goes out the moment a hide starts, so the dashboard is
-  /// drawing again under the fade out.
+  /// longer covers goes out once the words have faded ([_clearing]), as the
+  /// fade out starts, so the dashboard is drawing again under the fade out.
   void _syncCovers() {
-    final view = c.voice.view.value;
-    final covers = _fadedIn && view.visible && _backdropCovers(view);
+    final view = _clearing ? _shown : c.voice.view.value;
+    final covers =
+        _fadedIn && (view.visible || _clearing) && _backdropCovers(view);
     if (c.voice.covers.value == covers) return;
     c.voice.covers.value = covers;
     c.browser.setCovered('voice', covered: covers);
@@ -204,6 +240,8 @@ class _AssistOverlayState extends State<AssistOverlay>
     c.voice.view.addListener(_onView);
     c.plugins.installed.addListener(_onPlugins);
     c.plugins.enabled.addListener(_onPlugins);
+    c.plugins.overlays.addListener(_syncCovers);
+    c.plugins.opaqueOverlaysShown.addListener(_syncCovers);
     _readDockPosition();
     _settingsSub = c.bus.on<SettingChanged>().listen((e) {
       if (!e.key.startsWith('voice.') || !mounted) return;
@@ -221,11 +259,15 @@ class _AssistOverlayState extends State<AssistOverlay>
     c.voice.view.removeListener(_onView);
     c.plugins.installed.removeListener(_onPlugins);
     c.plugins.enabled.removeListener(_onPlugins);
+    c.plugins.overlays.removeListener(_syncCovers);
+    c.plugins.opaqueOverlaysShown.removeListener(_syncCovers);
     _watchFrames(false);
     _fadedIn = false;
     _syncCovers();
     _frozenGen++;
     _frozen?.dispose();
+    _clearGen++;
+    _words.dispose();
     _settingsSub?.cancel();
     _errorSub?.cancel();
     _clearedSub?.cancel();
@@ -249,7 +291,67 @@ class _AssistOverlayState extends State<AssistOverlay>
   void _onView() {
     final next = c.voice.view.value;
     if (!mounted) return;
+    if (next.visible) {
+      _stopClearing();
+    } else if (_clearing) {
+      return;
+    } else if (_shown.visible && c.voice.covers.value) {
+      _clearWords();
+      return;
+    }
+    _applyView(next);
+  }
+
+  /// The words fade out while the overlay still covers ([_clearing]), and
+  /// the hide carries on once a frame without them has been drawn.
+  void _clearWords() {
+    final gen = ++_clearGen;
+    setState(() {
+      _clearing = true;
+      _setLightbox(null);
+    });
+    _words.reverse().then((_) async {
+      // The frame the fade ended on goes to the screen before the next.
+      await SchedulerBinding.instance.endOfFrame;
+      if (gen != _clearGen || !mounted) return;
+      _clearing = false;
+      _applyView(c.voice.view.value);
+    });
+  }
+
+  /// A turn came back before the words had gone: it shows as it is.
+  void _stopClearing() {
+    _clearGen++;
+    _words.value = 1;
+    _clearing = false;
+  }
+
+  /// The Home Assistant pictures of the people on the overlay, by person
+  /// entity. Null while one is looked up and for someone without one.
+  final _pictures = <String, String?>{};
+
+  /// Looks up the pictures of the people in [view] not looked up yet.
+  void _loadPictures(AssistView view) {
+    if (!_showPicture) return;
+    for (final person in {
+      view.speakerPerson,
+      for (final turn in view.earlier) turn.speakerPerson,
+    }) {
+      if (person.isEmpty || _pictures.containsKey(person)) continue;
+      _pictures[person] = null;
+      unawaited(
+        c.groundControl.pictureOfPerson(person).then((url) {
+          if (url != null && mounted) setState(() => _pictures[person] = url);
+        }),
+      );
+    }
+  }
+
+  void _applyView(AssistView next) {
     _watchFrames(next.visible);
+    // The next conversation looks again: a picture can change.
+    if (next.visible && !_shown.visible) _pictures.clear();
+    _loadPictures(next);
     if (next.visible) _clock.running = true;
     if (!next.visible) {
       _fadedIn = false;
@@ -271,7 +373,7 @@ class _AssistOverlayState extends State<AssistOverlay>
       if (next.visible) {
         _shown = next;
       } else {
-        _lightbox = null;
+        _setLightbox(null);
       }
     });
     _syncCovers();
@@ -369,7 +471,7 @@ class _AssistOverlayState extends State<AssistOverlay>
 
   @override
   Widget build(BuildContext context) {
-    final visible = c.voice.view.value.visible;
+    final visible = c.voice.view.value.visible || _clearing;
     return IgnorePointer(
       ignoring: !visible,
       child: AnimatedOpacity(
@@ -529,56 +631,92 @@ class _AssistOverlayState extends State<AssistOverlay>
     return Stack(
       fit: StackFit.expand,
       children: [
-        // Lens Flares paints its own black over everything under it.
-        if (skin.art != SkinArt.lensFlares) backdrop,
-        if (skin.art == SkinArt.waveform)
-          WaveformArt(
-            dark: dark,
-            mode: mode,
-            reactive: reactive,
-            level: c.voice.level,
-          ),
-        if (skin.art == SkinArt.inkBlobs)
-          InkBlobsArt(
-            dark: dark,
-            mode: mode,
-            reactive: reactive,
-            level: c.voice.level,
-          ),
-        if (skin.art == SkinArt.lensFlares)
-          LensFlaresArt(mode: mode, reactive: reactive, level: c.voice.level),
-        // Jarvis's reactor, KITT's voice box and HAL's eye give way to a
-        // result panel standing over them in portrait.
-        if (skin.art.hasTopSlot)
-          IgnorePointer(
-            child: AnimatedOpacity(
-              opacity: _panelAbove(context, view) ? 0 : 1,
-              duration: const Duration(milliseconds: 300),
-              child: _topArt(
-                skin,
-                mode,
-                reactive,
-                box: _topBox(context, skin, scale, view, reactive),
+        // A playing video mutes the tickers under it: the art's own and the
+        // answer's scroll. The clock and the level pause with [_lightbox].
+        TickerMode(
+          enabled: !_videoOpen,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // Lens Flares paints its own black over everything under it.
+              if (skin.art != SkinArt.lensFlares) backdrop,
+              if (skin.art == SkinArt.waveform)
+                WaveformArt(
+                  dark: dark,
+                  mode: mode,
+                  reactive: reactive,
+                  level: c.voice.level,
+                ),
+              if (skin.art == SkinArt.inkBlobs)
+                InkBlobsArt(
+                  dark: dark,
+                  mode: mode,
+                  reactive: reactive,
+                  level: c.voice.level,
+                ),
+              if (skin.art == SkinArt.lensFlares)
+                LensFlaresArt(
+                  mode: mode,
+                  reactive: reactive,
+                  level: c.voice.level,
+                ),
+              if (skin.art == SkinArt.aurora)
+                IgnorePointer(
+                  child: AuroraArt(
+                    dark: dark,
+                    mode: mode,
+                    reactive: reactive,
+                    level: _glide,
+                    clock: _clock,
+                  ),
+                ),
+              // Jarvis's reactor, KITT's voice box and HAL's eye give way to a
+              // result panel standing over them in portrait.
+              if (skin.art.hasTopSlot)
+                IgnorePointer(
+                  child: AnimatedOpacity(
+                    opacity: _panelAbove(context, view) ? 0 : 1,
+                    duration: const Duration(milliseconds: 300),
+                    child: _topArt(
+                      skin,
+                      mode,
+                      reactive,
+                      box: _topBox(context, skin, scale, view, reactive),
+                    ),
+                  ),
+                ),
+              SkinBarLayer(
+                skin: skin,
+                mode: mode,
+                reactive: reactive,
+                level: _glide,
+                clock: _clock,
               ),
-            ),
+              // The words, which a covering hide fades out first ([_clearing]).
+              Positioned.fill(
+                child: FadeTransition(
+                  key: assistWordsKey,
+                  opacity: _words,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (view.phase == AssistPhase.announcement)
+                        _announcement(context, skin, palette, scale, view)
+                      else ...[
+                        // With the whole conversation hidden, Jarvis, KITT and
+                        // HAL show only their art: no thinking dots either.
+                        if (!skin.art.hasTopSlot || !_conversationHidden)
+                          _chat(context, skin, palette, scale, view, reactive),
+                        if (primaryResult(view.results) case final result?)
+                          _panel(context, skin, dark, scale, result),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
-        SkinBarLayer(
-          skin: skin,
-          mode: mode,
-          reactive: reactive,
-          level: _glide,
-          clock: _clock,
         ),
-        if (view.phase == AssistPhase.announcement)
-          _announcement(context, skin, palette, scale, view)
-        else ...[
-          // With the whole conversation hidden, Jarvis, KITT and HAL show
-          // only their art: no thinking dots either.
-          if (!skin.art.hasTopSlot || !_conversationHidden)
-            _chat(context, skin, palette, scale, view, reactive),
-          if (primaryResult(view.results) case final result?)
-            _panel(context, skin, dark, scale, result),
-        ],
         if (_lightbox case (final kind, final value))
           Positioned.fill(child: _lightboxView(context, kind, value)),
       ],
@@ -749,6 +887,9 @@ class _AssistOverlayState extends State<AssistOverlay>
     final showAnswer = settings.get(defs.voiceShowAnswer);
     final tools = settings.get(defs.voiceShowTools) ? view.tools : const [];
     final thinking = view.phase == AssistPhase.thinking && view.answer.isEmpty;
+    // Aurora's glow fills the bottom of the bubble, under centered text.
+    final aurora = skin.art == SkinArt.aurora;
+    final lineAlign = aurora ? TextAlign.center : null;
     final said =
         (showCommand && view.command.isNotEmpty) ||
         (showAnswer && view.answer.isNotEmpty) ||
@@ -767,10 +908,11 @@ class _AssistOverlayState extends State<AssistOverlay>
               palette.userShadows,
             ),
             '',
-            view.speaker,
-            view.speakerColor,
+            view.turn,
             rest: voiceText(context, 'Listening…'),
+            textAlign: lineAlign,
           ),
+          content: _lineContent(view.turn),
         ),
       // A realtime transcript arrives as it is spoken, so it wraps: one line
       // would hide the words coming in.
@@ -786,12 +928,13 @@ class _AssistOverlayState extends State<AssistOverlay>
               palette.userShadows,
             ),
             view.command,
-            view.speaker,
-            view.speakerColor,
+            view.turn,
+            textAlign: lineAlign,
           ),
+          content: _lineContent(view.turn),
         ),
       for (final tool in tools) _toolLine(skin, palette, lineScale, tool),
-      if (thinking && tools.isEmpty)
+      if (thinking && skin.thinkingDots && tools.isEmpty)
         ThinkingDots(
           skin: skin,
           colors: palette.dots,
@@ -822,7 +965,7 @@ class _AssistOverlayState extends State<AssistOverlay>
               skin.answerWeight,
               palette.answerShadows,
             ),
-            textAlign: TextAlign.left,
+            textAlign: aurora ? TextAlign.center : TextAlign.left,
           ),
         ),
     ];
@@ -840,7 +983,7 @@ class _AssistOverlayState extends State<AssistOverlay>
     );
     final decoration = BoxDecoration(
       color: bubble,
-      borderRadius: BorderRadius.circular(20),
+      borderRadius: BorderRadius.circular(aurora ? 36 : 20),
       border: Border.all(color: palette.answer.withValues(alpha: 0.16)),
       boxShadow: const [
         BoxShadow(
@@ -914,6 +1057,46 @@ class _AssistOverlayState extends State<AssistOverlay>
                 level: _glide,
                 clock: _clock,
                 fade: c.voice.dockCountdown,
+              ),
+            ),
+          )
+        : aurora
+        ? AnimatedSize(
+            duration: const Duration(milliseconds: 250),
+            curve: Curves.ease,
+            alignment: Alignment.bottomCenter,
+            child: Container(
+              width: width,
+              clipBehavior: Clip.antiAlias,
+              decoration: decoration,
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: AuroraArt(
+                        dark: dark,
+                        mode: mode,
+                        reactive: reactive,
+                        level: _glide,
+                        clock: _clock,
+                        reach: _dockedAuroraReach,
+                        countdown: c.voice.dockCountdown,
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(28, 22, 28, 100),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: 6,
+                      children: [
+                        for (final line in lines)
+                          line is Row ? Center(child: line) : line,
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
           )
@@ -1035,7 +1218,7 @@ class _AssistOverlayState extends State<AssistOverlay>
     if (value.isEmpty) return;
     // Looking at a result keeps it up, and a video talks over nothing.
     c.voice.holdResults(silence: kind == 'video');
-    setState(() => _lightbox = (kind, value));
+    setState(() => _setLightbox((kind, value)));
   }
 
   Widget _panel(
@@ -1079,7 +1262,7 @@ class _AssistOverlayState extends State<AssistOverlay>
     final size = MediaQuery.sizeOf(context);
     final close = GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () => setState(() => _lightbox = null),
+      onTap: () => setState(() => _setLightbox(null)),
       child: const ColoredBox(color: Color(0xEB000000)),
     );
     if (kind == 'image') {
@@ -1143,6 +1326,9 @@ class _AssistOverlayState extends State<AssistOverlay>
                   transparentBackground: true,
                   supportZoom: false,
                 ),
+                // A renderer that ends leaves an empty frame rather than
+                // taking the app down with it.
+                onRenderProcessGone: (_, _) {},
               ),
             ),
           ),
@@ -1156,27 +1342,88 @@ class _AssistOverlayState extends State<AssistOverlay>
   String _commandText(AssistSkin skin, String command) =>
       '${skin.prefix}${command.trim().replaceAll(RegExp(r'\s+'), ' ')}';
 
-  /// Whether the command lines name who is talking (Show who is talking).
+  /// Whether the command lines show who is talking (Show who is talking).
   bool get _showSpeaker =>
       c.settings.get(defs.groundControlEnabled) &&
       c.settings.get(defs.voiceMatchEnabled) &&
       c.settings.get(defs.voiceMatchShowSpeaker);
 
-  /// A command line: who said it in their color, when Voice Match knows,
-  /// then the command. [rest] stands in for the command while there is
-  /// none yet (Listening… on the docked bubble).
+  /// Appearance > Ground Control Voice Match: their name and their picture.
+  bool get _showName =>
+      _showSpeaker && c.settings.get(defs.voiceShowSpeakerName);
+  bool get _showPicture =>
+      _showSpeaker && c.settings.get(defs.voiceShowSpeakerPicture);
+
+  /// What a command line of [turn] draws of its speaker, for the snapshot
+  /// around it.
+  Object _lineContent(AssistTurn turn) => (
+    turn.command,
+    turn.speaker,
+    turn.speakerColor,
+    _showName,
+    _showPicture,
+    _pictures[turn.speakerPerson],
+  );
+
+  /// The picture of who said [turn], or their initial, in a ring of their
+  /// color: part of the command line, sized to its text.
+  InlineSpan _speakerPicture(AssistTurn turn, double fontSize) {
+    final color = personColor(turn.speakerColor, const Color(0xFF6B7280));
+    return WidgetSpan(
+      alignment: PlaceholderAlignment.middle,
+      child: ExcludeSemantics(
+        child: Padding(
+          padding: EdgeInsets.only(right: fontSize * 0.4),
+          // The span is scaled with the text around it already.
+          child: MediaQuery.withNoTextScaling(
+            child: PersonDisc(
+              name: turn.speaker,
+              color: color,
+              size: fontSize * _pictureScale,
+              ring: fontSize * _pictureScale / 18,
+              picture: _pictures[turn.speakerPerson],
+              token: c.settings.get(defs.haToken),
+              frameBuilder: (context, child, frame, _) =>
+                  _pictureFrame(context, child, frame, color),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The picture in its circle, the circle in the person's color until it
+  /// has loaded. The docked bubble's lines are images of themselves, which
+  /// are taken again once it has.
+  static Widget _pictureFrame(
+    BuildContext context,
+    Widget child,
+    int? frame,
+    Color color,
+  ) {
+    if (frame == null) return ColoredBox(color: color);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (context.mounted) TextSnapshot.refresh(context);
+    });
+    return child;
+  }
+
+  /// A command line: who said it, their picture and their name in their
+  /// color, when Voice Match knows, then the command. [rest] stands in for
+  /// the command while there is none yet (Listening… on the docked bubble).
   Text _commandLine(
     AssistSkin skin,
     TextStyle style,
     String command,
-    String speaker,
-    String? color, {
+    AssistTurn turn, {
     String rest = '',
     TextAlign? textAlign,
     int? maxLines,
   }) {
     final overflow = maxLines == null ? null : TextOverflow.ellipsis;
-    if (speaker.isEmpty || !_showSpeaker) {
+    final named = _showName;
+    final pictured = _showPicture;
+    if (turn.speaker.isEmpty || !(named || pictured)) {
       return Text(
         command.isEmpty ? rest : _commandText(skin, command),
         textAlign: textAlign,
@@ -1192,19 +1439,24 @@ class _AssistOverlayState extends State<AssistOverlay>
       TextSpan(
         children: [
           if (skin.prefix.isNotEmpty) TextSpan(text: skin.prefix),
-          TextSpan(
-            text: speaker,
-            style: TextStyle(
-              color: speakerTextColor(color, style.color ?? Colors.white),
-              fontWeight: FontWeight.w600,
-              fontVariations: fontVariationsFor(
-                skin.font,
-                style.fontSize ?? 14,
-                FontWeight.w600,
+          if (pictured) _speakerPicture(turn, style.fontSize ?? 14),
+          if (named)
+            TextSpan(
+              text: turn.speaker,
+              style: TextStyle(
+                color: speakerTextColor(
+                  turn.speakerColor,
+                  style.color ?? Colors.white,
+                ),
+                fontWeight: FontWeight.w600,
+                fontVariations: fontVariationsFor(
+                  skin.font,
+                  style.fontSize ?? 14,
+                  FontWeight.w600,
+                ),
               ),
             ),
-          ),
-          if (after.isNotEmpty) TextSpan(text: '  $after'),
+          if (after.isNotEmpty) TextSpan(text: named ? '  $after' : after),
         ],
       ),
       textAlign: textAlign,
@@ -1373,10 +1625,16 @@ class _AssistOverlayState extends State<AssistOverlay>
       palette.userShadows,
     );
     final textScaler = MediaQuery.textScalerOf(context);
-    final bottom = reactive ? skin.chatBottomReactive : skin.chatBottom;
     // In portrait a result panel stands at the top, down to half the
     // screen at most: the chat stays under it rather than running across.
     final underPanel = portrait && result != null;
+    // Aurora's chat stands clear of the arc, which grows with the screen.
+    // Under a panel it comes down into the glow for the room.
+    final bottom = skin.art == SkinArt.aurora
+        ? auroraReach(size) * (underPanel ? 0.8 : 1.2)
+        : reactive
+        ? skin.chatBottomReactive
+        : skin.chatBottom;
     // Jarvis's, KITT's and HAL's chat starts under their art, so no line
     // crosses it.
     final underArt = skin.art.hasTopSlot && !underPanel;
@@ -1391,7 +1649,9 @@ class _AssistOverlayState extends State<AssistOverlay>
 
     /// How tall the lines above a turn's answer stand: its command and
     /// tool lines, each with its padding and the gap after it.
-    final showSpeaker = _showSpeaker;
+    final showName = _showName;
+    final showPicture = _showPicture;
+    final showSpeaker = showName || showPicture;
     // The command's line: the command, or who is talking before it is in.
     bool commandLine(AssistTurn turn) =>
         showCommand &&
@@ -1401,7 +1661,10 @@ class _AssistOverlayState extends State<AssistOverlay>
       var height = 0.0;
       if (commandLine(turn)) {
         final line = textScaler.scale(skin.userSize * lineScale);
-        height += line * skin.lineHeight + 8 + skin.gap;
+        height += showPicture && turn.speaker.isNotEmpty
+            ? math.max(line * skin.lineHeight, line * _pictureScale)
+            : line * skin.lineHeight;
+        height += 8 + skin.gap;
       }
       if (showTools) {
         final line = textScaler.scale(skin.toolSize * lineScale) * 1.3;
@@ -1432,8 +1695,7 @@ class _AssistOverlayState extends State<AssistOverlay>
               skin,
               userStyle,
               turn.command,
-              turn.speaker,
-              turn.speakerColor,
+              turn,
               textAlign: textAlign,
               maxLines: 1,
             ),
@@ -1452,7 +1714,10 @@ class _AssistOverlayState extends State<AssistOverlay>
               child: _toolLine(skin, palette, lineScale, tool),
             ),
           ),
-        if (current && view.phase == AssistPhase.thinking && tools.isEmpty)
+        if (current &&
+            skin.thinkingDots &&
+            view.phase == AssistPhase.thinking &&
+            tools.isEmpty)
           _msg(
             skin,
             chatWidth,
@@ -1563,8 +1828,17 @@ Color speakerTextColor(String? hex, Color text) {
       : color;
 }
 
+/// The full-screen overlay's words, for tests.
+const assistWordsKey = ValueKey('assist-words');
+
+/// The speaker's picture on a command line, in sizes of its text.
+const _pictureScale = 1.6;
+
 /// The docked caption's text against the skin's full-screen sizes.
 const dockedTextScale = 0.55;
+
+/// The height unit of Aurora's glow in the docked bubble ([auroraReach]).
+const _dockedAuroraReach = 100.0;
 
 /// The command and tool lines' size for a Text size of [scale]. Above 100%
 /// they grow at half the answer's rate, so a short screen keeps its height
@@ -1636,8 +1910,9 @@ class _RevealText extends StatefulWidget {
 /// [text] painted once into an image while its shadows blur. Impeller keeps
 /// no raster cache, so every blurred shadow on screen otherwise goes
 /// through offscreen passes again on every frame the bar or the art moves.
-/// Text without a blurred shadow stays as it is.
-Widget _shadowSnapshot(Text text) {
+/// Text without a blurred shadow stays as it is. [content] stands for what
+/// the text shows where its spans hold widgets, which never compare equal.
+Widget _shadowSnapshot(Text text, {Object? content}) {
   var bleed = 0.0;
   for (final s in text.style?.shadows ?? const <Shadow>[]) {
     if (s.blurRadius <= 0) continue;
@@ -1648,7 +1923,11 @@ Widget _shadowSnapshot(Text text) {
   }
   if (bleed == 0) return text;
   return TextSnapshot(
-    content: (text.data ?? text.textSpan, text.style, text.textAlign),
+    content: (
+      content ?? text.data ?? text.textSpan,
+      text.style,
+      text.textAlign,
+    ),
     bleed: bleed.ceilToDouble(),
     child: text,
   );

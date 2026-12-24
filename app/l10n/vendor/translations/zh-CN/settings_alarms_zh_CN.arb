@@ -12,8 +12,12 @@
   "settingAlarmsToneDescription": "以闹钟音量播放。",
   "settingAlarmsSnoozeMinutesTitle": "稍后提醒间隔",
   "settingAlarmsSnoozeMinutesDescription": "选择“稍后提醒”后延迟响铃的时长。",
+  "settingAlarmsStopWordTitle": "停止词操作",
+  "settingAlarmsStopWordDescription": "闹钟响铃时说出“stop”后的操作。需要开启“停止词打断”。",
   "settingAlarmsSilenceAfterMinutesTitle": "自动静音时间",
   "settingAlarmsSilenceAfterMinutesDescription": "闹钟响铃达到设定时长后，如果仍无人关闭，就会自动停止响铃。",
+  "settingAlarmsSunriseOnNewTitle": "新闹钟启用模拟日出",
+  "settingAlarmsSunriseOnNewDescription": "为每个新闹钟开启模拟日出，包括语音设置的闹钟。",
   "settingAlarmsSunriseMinutesTitle": "模拟日出时长",
   "settingAlarmsSunriseMinutesDescription": "模拟日出闹钟响铃前，屏幕逐渐变亮所需的时长。",
   "settingAlarmsSkipMinutesTitle": "“跳过”按钮",
@@ -39,5 +43,7 @@
   "settingAlarmsTtsVoiceTitle": "声音",
   "settingAlarmsTtsVoiceDescription": "用于播报闹钟的声音。",
   "settingAlarmsMusicTitle": "闹钟音乐",
-  "settingAlarmsMusicDescription": "代替铃声播放。音乐无法播放时，会响起铃声。"
+  "settingAlarmsMusicDescription": "代替铃声播放。音乐无法播放时，会响起铃声。",
+  "settingAlarmsKeepMusicTitle": "停止闹钟后继续播放音乐",
+  "settingAlarmsKeepMusicDescription": "停止闹钟后让闹钟音乐继续播放。稍后提醒和自动静音时间仍会停止音乐。"
 }

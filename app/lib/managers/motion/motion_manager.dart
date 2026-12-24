@@ -10,6 +10,9 @@ import '../../core/events.dart';
 import '../../core/manager.dart';
 import '../../core/permissions.dart';
 import '../device_camera/native_camera.dart' show snapshotResolution;
+import '../ground_control/face_enroll.dart';
+import '../ground_control/face_light.dart';
+import '../ground_control/vision_match_client.dart';
 import '../device_camera/camera_resolutions.dart';
 import '../gestures/gesture_mappings.dart';
 import '../settings/definitions.dart' as defs;
@@ -18,6 +21,7 @@ import 'native_motion.dart';
 import 'native_rtsp.dart';
 import 'rtsp_audio.dart';
 import 'camera_diagnostics.dart';
+import 'vision_presence.dart';
 import 'vision_support.dart';
 
 /// Camera-based motion detection.
@@ -84,6 +88,7 @@ class MotionManager extends Manager {
     this._selfLightQuiet = const Duration(milliseconds: 2500),
     this._retryFloor = const Duration(seconds: 5),
     this._pauseCeiling = const Duration(minutes: 3),
+    this._maxStartFailures = 4,
   });
 
   final SettingsManager _settings;
@@ -124,6 +129,7 @@ class MotionManager extends Manager {
       'audio': _settings.get(defs.cameraRtspAudio),
       'dateTime': _settings.get(defs.cameraRtspDateTime),
       'dateTimeBackground': _settings.get(defs.cameraRtspDateTimeBackground),
+      'dateTime24h': _settings.get(defs.cameraRtspDateTime24h),
       'port': _settings
           .get(
             _settings.get(defs.cameraStreamingProtocol) == 'onvif'
@@ -147,10 +153,12 @@ class MotionManager extends Manager {
         mapEquals(
           Map.of(config)
             ..remove('dateTime')
-            ..remove('dateTimeBackground'),
+            ..remove('dateTimeBackground')
+            ..remove('dateTime24h'),
           Map.of(_lastRtspConfig!)
             ..remove('dateTime')
-            ..remove('dateTimeBackground'),
+            ..remove('dateTimeBackground')
+            ..remove('dateTime24h'),
         );
     _lastRtspConfig = config;
     if (!overlayOnly) {
@@ -255,8 +263,12 @@ class MotionManager extends Manager {
   /// camera or from a Home Assistant entity. With motion effectively on,
   /// the face leg is idle, which the settings pages say under the switch.
   bool get faceEnabled =>
-      _vision.faces &&
-      !_dismissOnMotion &&
+      _support.faces &&
+      // Only chosen people dismiss it: motion does nothing then, so the
+      // faces are looked for beside it.
+      (!_dismissOnMotion ||
+          (_settings.visible(defs.screensaverFaceLock) &&
+              _settings.get(defs.screensaverFaceLock))) &&
       (_faceSchedulePolicy ?? _settings.get(defs.screensaverDismissOnFace)) &&
       _settings.get(defs.cameraEnabled);
 
@@ -266,26 +278,53 @@ class MotionManager extends Manager {
   /// schedule overrides, and the same precedence: Dismiss on motion on
   /// means the face legs are idle, this one included.
   bool get _postponeFaceEnabled =>
-      _vision.faces &&
+      _support.faces &&
       _settings.get(defs.screensaverPostponeOnFace) &&
       _settings.get(defs.screensaverDismissOnFace) &&
       !_settings.get(defs.screensaverDismissOnMotion) &&
       _settings.get(defs.screensaverEnabled) &&
       _settings.get(defs.cameraEnabled);
 
-  /// The hand leg: a gesture mapping wants a raised hand, the camera is
-  /// on, and gestures are not suppressed (Lockdown Mode, kiosk mode's
-  /// Disable Gestures). Screen-on is applied where the leg is consulted,
-  /// like the postpone legs: nobody raises a hand at a dark panel.
+  /// The hand leg: a gesture mapping wants a raised hand and the camera
+  /// is on. Screen-on is applied where the leg is consulted, like the
+  /// postpone legs: nobody raises a hand at a dark panel. Lockdown Mode
+  /// and kiosk mode's Disable Gestures only hold it ([_handsHeld]).
   bool get palmEnabled =>
-      _vision.hands &&
+      _support.hands &&
       hasFingersTrigger(
         decodeGestureMappings(_settings.get(defs.gestureMappings)),
       ) &&
-      _settings.get(defs.cameraEnabled) &&
-      !_settings.get(defs.lockdownEnabled) &&
-      !(_settings.get(defs.kioskEnabled) &&
-          _settings.get(defs.kioskDisableGestures));
+      _settings.get(defs.cameraEnabled);
+
+  /// Optional multi-user override deciding whether hand looks are suppressed.
+  bool Function()? handsHeldOverride;
+
+  /// Lockdown Mode or kiosk mode's Disable Gestures (or the active role when
+  /// Users & Roles is configured) suppresses the finger gestures. A session set
+  /// up for hands keeps that setup and the native side stops looking
+  /// (NativeMotion.setHandsHeld), so turning either off costs no camera
+  /// restart.
+  bool get _handsHeld =>
+      _settings.get(defs.lockdownEnabled) ||
+      (handsHeldOverride != null ? handsHeldOverride!() : false);
+
+  /// What the running session was last told about [_handsHeld].
+  bool _streamHandsHeld = false;
+
+  void _syncHandsHeld() {
+    final held = _handsHeld;
+    if (_camera == null || held == _streamHandsHeld) return;
+    _streamHandsHeld = held;
+    log.info(name, held ? 'hand looks held' : 'hand looks released');
+    unawaited(
+      NativeMotion.setHandsHeld(held).catchError((Object e) {
+        log.debug(name, 'setHandsHeld($held) failed: $e');
+      }),
+    );
+    if (held && _streamPalms) {
+      bus.publish(const PalmDetected(hands: 0, fingers: null));
+    }
+  }
 
   /// What the running native stream was asked to emit, so a change in
   /// any (the screensaver starting under a face-only setup while the
@@ -301,7 +340,9 @@ class MotionManager extends Manager {
       _sensorEnabled ||
       (_screensaverActive ? enabled : _postponeEnabled && _screenOn);
   bool get _wantFaces =>
-      _screensaverActive ? faceEnabled : _postponeFaceEnabled;
+      (_screensaverActive ? faceEnabled : _postponeFaceEnabled) ||
+      (_recognize && _screenOn) ||
+      _presenceSensors;
 
   /// The camera preview (discussion #371): the latest frame the native
   /// side handed over while a preview is showing, null otherwise. The
@@ -309,6 +350,15 @@ class MotionManager extends Manager {
   /// sensor orientation with their rotation and mirroring alongside
   /// (see [FacePreviewFrame]).
   final facePreview = ValueNotifier<FacePreviewFrame?>(null);
+
+  /// A camera preview is on its way or showing, from the moment a face
+  /// asks for one until it ends. The recognition cards step aside for it
+  /// before its first frame lands, so a card never shows in its corner
+  /// and beside the preview at once. It goes back to false when no frame
+  /// comes within [previewFirstFrame].
+  final previewComing = ValueNotifier<bool>(false);
+  Timer? _previewWait;
+  static const previewFirstFrame = Duration(seconds: 1);
 
   /// Whether a session should ask for the preview: the switch, on a
   /// session that looks for faces (the only thing that can open the
@@ -330,11 +380,24 @@ class MotionManager extends Manager {
   /// [handTest] instead of the gestures manager, so trying counts fires
   /// nothing. Null between hands and while the tester is closed.
   final handTest = ValueNotifier<HandTestReading?>(null);
+
+  /// Face Recognition's guided capture while it runs, then its result for a
+  /// few seconds. The kiosk screen's FaceEnrollOverlay shows it.
+  final faceEnrollment = ValueNotifier<FaceEnrollState?>(null);
+  FaceEnrollSocket? _enrollSocket;
+  bool _streamEnroll = false;
+  Timer? _enrollClear;
+  bool get _enrolling => _enrollSocket != null;
   bool _handTesting = false;
   bool get handTesting => _handTesting;
   bool get _handTestWanted =>
-      _handTesting && _vision.hands && _settings.get(defs.cameraEnabled);
+      _handTesting && _support.hands && _settings.get(defs.cameraEnabled);
   bool get _wantPalms => (palmEnabled || _handTestWanted) && _screenOn;
+
+  /// A session that looks for faces or hands looks through Ground Control
+  /// when Vision Match is on.
+  bool get _wantRemoteFaces => _remoteFaces && _wantFaces;
+  bool get _wantRemoteHands => _remoteHands && _wantPalms;
 
   /// The plugin holding the camera (the SDK's openCamera): the analysis
   /// size and lens it asked for, and who hears when the camera goes. It
@@ -455,6 +518,28 @@ class MotionManager extends Manager {
   final Duration _retryFloor;
   static const _retryCeiling = Duration(seconds: 60);
 
+  /// Consecutive starts that failed without delivering a single frame before
+  /// retries pause until camera settings change.
+  final int _maxStartFailures;
+  int _startFailures = 0;
+  bool _sessionFramed = false;
+
+  /// True once the selected camera failed [_maxStartFailures] times in a row
+  /// without delivering any frames. Shown in Camera settings and cleared when
+  /// frames arrive or camera settings change.
+  final cameraFailed = ValueNotifier<bool>(false);
+
+  void _setCameraFailed(bool value) {
+    if (cameraFailed.value == value) return;
+    cameraFailed.value = value;
+    bus.publish(const RemoteStatusChanged('camera-analysis'));
+  }
+
+  void _resetCameraFailure() {
+    _startFailures = 0;
+    _setCameraFailed(false);
+  }
+
   /// A voice interaction is running (see the class comment). Mirrors the
   /// wake-word manager's suspended state, entered a beat earlier on the
   /// detection itself.
@@ -480,6 +565,95 @@ class MotionManager extends Manager {
   /// so a device without a runtime never binds the camera for a leg
   /// that cannot see, and never prompts for the camera over it either.
   VisionSupport _vision = VisionSupport.unknown;
+
+  /// Vision Match: a feature on Ground Control works here whether or not
+  /// its on-device runtime can load.
+  bool get _visionMatch =>
+      _settings.get(defs.visionMatchEnabled) &&
+      _settings.get(defs.groundControlEnabled);
+  bool get _remoteFaces =>
+      _visionMatch && _settings.get(defs.visionMatchFaceDetection);
+  bool get _remoteHands =>
+      _visionMatch && _settings.get(defs.visionMatchHandGestures);
+
+  /// Face Recognition: Ground Control names who is looking at the kiosk,
+  /// for the Face sensor. It rides on the face looks, so with it on they
+  /// also run whenever the screen is lit, still only after motion.
+  bool get _recognize =>
+      _remoteFaces &&
+      _settings.get(defs.cameraEnabled) &&
+      _settings.get(defs.visionMatchFaceRecognition);
+
+  /// Vision Match > Face light: Ground Control says when a light would
+  /// help name a dark face. [faceLight] turns it on.
+  bool get _faceLightOn =>
+      _recognize && _settings.get(defs.screensaverFaceLight);
+
+  /// Look for faces in the dark: face looks go to Ground Control with
+  /// nothing moving while the camera's frame is dark.
+  bool get _darkLooks =>
+      _remoteFaces && _settings.get(defs.screensaverFaceDarkLooks);
+
+  /// The face light, set by the container. Null in tests without one.
+  FaceLight? get faceLight => _faceLight;
+  FaceLight? _faceLight;
+  set faceLight(FaceLight? light) {
+    _faceLight = light;
+    // While the light is on the looks go on with nothing moving: its fade
+    // is a change the motion gate rejects as lighting.
+    light?.keepLooking = () => unawaited(_nudge(FaceLight.lookSpan));
+  }
+
+  /// How long a touch on a screensaver that waits for a face keeps the
+  /// face looks going.
+  static const touchLookSpan = Duration(seconds: 5);
+
+  /// Vision Match > Presence sensors: face looks go to Ground Control
+  /// after motion whatever the screen does, for the Presence and Looking at
+  /// the kiosk sensors.
+  bool get _presenceSensors =>
+      _remoteFaces &&
+      _settings.get(defs.cameraEnabled) &&
+      _settings.get(defs.visionMatchPresenceSensors);
+
+  late final _presence = VisionPresence((present, looking) {
+    log.info(
+      name,
+      present
+          ? 'someone is in front of the kiosk${looking ? ', looking at it' : ''}'
+          : 'nobody is in front of the kiosk',
+    );
+    bus.publish(VisionPresenceChanged(present: present, looking: looking));
+  });
+
+  VisionSupport get _support => VisionSupport(
+    faces: _remoteFaces || _vision.faces,
+    hands: _remoteHands || _vision.hands,
+    hint: _vision.hint,
+  );
+
+  /// What the running session was bound with: which looks go to Ground
+  /// Control.
+  bool _streamRemoteFaces = false;
+  bool _streamRemoteHands = false;
+  bool get _streamRemoteVision => _streamRemoteFaces || _streamRemoteHands;
+
+  /// When a postponed screensaver was last reported to Ground Control.
+  DateTime? _postponeReported;
+
+  /// Ground Control's address and this kiosk's ticket, from the control
+  /// connection (null while it isn't connected or approved).
+  String? _groundControlUrl;
+  String? _groundControlTicket;
+
+  /// The vision socket of the running session, and the timer that opens a
+  /// new one after one went.
+  VisionMatchSocket? _visionSocket;
+  Timer? _visionRetry;
+  int _visionRetrySeconds = 5;
+
+  /// Said once per outage: looks are waiting for Ground Control.
+  bool _visionDownSaid = false;
   bool _warnedFaces = false;
   bool _warnedHands = false;
 
@@ -490,7 +664,7 @@ class MotionManager extends Manager {
   void _warnUnsupported() {
     final hint = _vision.hint ?? 'Not available on this device.';
     final cameraOn = _settings.get(defs.cameraEnabled);
-    if (!_vision.faces &&
+    if (!_support.faces &&
         !_warnedFaces &&
         cameraOn &&
         _settings.get(defs.screensaverDismissOnFace)) {
@@ -501,7 +675,7 @@ class MotionManager extends Manager {
         'stays idle',
       );
     }
-    if (!_vision.hands &&
+    if (!_support.hands &&
         !_warnedHands &&
         cameraOn &&
         hasFingersTrigger(
@@ -588,6 +762,13 @@ class MotionManager extends Manager {
     // display: the change the camera is about to see is self-inflicted
     // (see _selfLightQuiet), the loop being a screensaver whose own dark
     // background reads as motion and dismisses it instantly.
+    bus.on<GroundControlServiceChanged>().listen((e) {
+      final changed =
+          e.baseUrl != _groundControlUrl || e.ticket != _groundControlTicket;
+      _groundControlUrl = e.baseUrl;
+      _groundControlTicket = e.ticket;
+      if (changed && _camera != null && _streamRemoteVision) _openVision();
+    });
     bus.on<ScreensaverStateChanged>().listen((e) {
       _selfLit();
       _screensaverActive = e.active;
@@ -611,7 +792,60 @@ class MotionManager extends Manager {
     // configured span, on the session that saw it. Published ahead of
     // the screensaver's stop, so the hold is up before the stop's
     // ScreensaverStateChanged runs [_sync].
-    bus.on<FaceDismissedScreensaver>().listen((_) => _showPreview());
+    bus.on<FaceEnrollRequested>().listen(_startFaceEnroll);
+    // What a recognized face let through, for Ground Control's vision
+    // session.
+    bus.on<FacePinSkipped>().listen((e) {
+      _visionSocket?.outcome(
+        'pin_skipped',
+        extra: {'mode': e.lockdown ? 'lockdown' : 'kiosk', 'name': e.name},
+      );
+    });
+    bus.on<FaceLockdownChanged>().listen((e) {
+      _visionSocket?.outcome(
+        e.locked ? 'lockdown_on' : 'lockdown_off',
+        extra: {'name': ?e.name},
+      );
+    });
+    bus.on<FaceEnrollStopRequested>().listen((_) {
+      if (_enrolling) {
+        log.info(name, 'face capture stopped from Ground Control');
+        stopFaceEnroll();
+      }
+    });
+    // A touch on a screensaver only chosen people dismiss: someone is
+    // there, so look for their face now.
+    bus.on<FaceLockTouched>().listen((_) => unawaited(_touched()));
+    bus.on<ActiveUserChanged>().listen((_) => _syncHandsHeld());
+    bus.on<FaceDismissedScreensaver>().listen((_) {
+      _showPreview();
+      if (_streamRemoteFaces) _visionSocket?.outcome('screensaver_dismissed');
+    });
+    // What the kiosk did with Ground Control's looks, for its vision
+    // session there. A postpone repeats with every face while someone
+    // stays: once every 10 seconds is enough.
+    bus.on<FacePostponedScreensaver>().listen((_) {
+      if (!_streamRemoteFaces) return;
+      final now = DateTime.now();
+      final last = _postponeReported;
+      if (last != null && now.difference(last) < const Duration(seconds: 10)) {
+        return;
+      }
+      _postponeReported = now;
+      _visionSocket?.outcome('screensaver_postponed');
+    });
+    bus.on<GestureDetected>().listen((e) {
+      if (!_streamRemoteHands) return;
+      final mapping = decodeGestureMappings(
+        _settings.get(defs.gestureMappings),
+      ).where((m) => m.id == e.id).firstOrNull;
+      if (mapping == null || mapping.triggerType != 'fingers') return;
+      _visionSocket?.outcome(
+        'gesture',
+        fingers: (mapping.trigger['fingers'] as num?)?.toInt() ?? 5,
+        action: describeGestureAction(mapping.action),
+      );
+    });
     // A voice interaction: idle the camera's analysis for its span. The
     // detection comes first (the page suspends wake detection a bridge
     // round trip later), the page's resume ends it.
@@ -640,6 +874,7 @@ class MotionManager extends Manager {
     });
     // The postpone leg follows the panel: a screen someone turned off has
     // no screensaver worth holding back, so the camera goes with it.
+    bus.on<BatterySaverChanged>().listen((_) => _sync());
     bus.on<ScreenStateChanged>().listen((e) {
       _selfLit();
       _screenOn = e.on;
@@ -663,21 +898,48 @@ class MotionManager extends Manager {
           e.key == defs.cameraEnabled.key) {
         _configureRtsp();
       }
+      // Face light only changes what the vision socket asks Ground Control
+      // for: a new socket says it, the camera stays as it is.
+      if (e.key == defs.screensaverFaceLight.key) {
+        if (_camera != null && _streamRemoteVision) _openVision();
+        return;
+      }
+      // Look for faces in the dark is a session option: a new session
+      // takes it.
+      if (e.key == defs.screensaverFaceDarkLooks.key) {
+        if (_camera != null && _streamRemoteFaces) {
+          _stop();
+          _sync();
+        }
+        return;
+      }
       final isGate =
           e.key == defs.screensaverDismissOnMotion.key ||
           e.key == defs.screensaverPostponeOnMotion.key ||
           e.key == defs.screensaverDismissOnFace.key ||
           e.key == defs.screensaverPostponeOnFace.key ||
+          e.key == defs.screensaverFaceWho.key ||
+          e.key == defs.screensaverFaceLock.key ||
           e.key == defs.motionSensor.key ||
           e.key == defs.motionUseEntity.key ||
           e.key == defs.screensaverEnabled.key ||
           e.key == defs.cameraEnabled.key ||
+          // Vision Match moves the looks to Ground Control and back.
+          e.key == defs.visionMatchEnabled.key ||
+          e.key == defs.visionMatchFaceDetection.key ||
+          e.key == defs.visionMatchFaceRecognition.key ||
+          e.key == defs.visionMatchPresenceSensors.key ||
+          e.key == defs.visionMatchHandGestures.key ||
+          e.key == defs.groundControlEnabled.key ||
           // The hand leg's gates: the mappings themselves and the
           // gesture suppressions.
           e.key == defs.gestureMappings.key ||
           e.key == defs.lockdownEnabled.key ||
           e.key == defs.kioskEnabled.key ||
-          e.key == defs.kioskDisableGestures.key;
+          e.key == defs.usersDirectory.key ||
+          e.key == defs.usersRoles.key;
+      // The Presence sensors turned off or can't run: nobody is reported.
+      if (isGate && !_presenceSensors) _presence.clear();
       // Entity-side only (the ESPHome sensor times its own clear): no
       // reason to restart the camera over it.
       if (e.key == defs.motionSensorOffDelay.key) return;
@@ -695,6 +957,7 @@ class MotionManager extends Manager {
           !e.key.startsWith('motion.') &&
           !e.key.startsWith('face.') &&
           e.key != defs.cameraDevice.key &&
+          e.key != defs.cameraRotation.key &&
           // The pre-bound snapshot capture is sized at bind time; a new
           // resolution needs a rebind to take effect mid-screensaver.
           e.key != defs.cameraSnapshotResolution.key) {
@@ -713,9 +976,35 @@ class MotionManager extends Manager {
               palmEnabled)) {
         unawaited(_ensurePermission());
       }
-      _stop();
+      // The hand leg's gates only change whether palms are wanted, which
+      // _sync's own check restarts the session for, or hold the hand looks,
+      // which a running session takes live ([_syncHandsHeld]). Restarting
+      // anyway cost a camera rebind and the names in view each time
+      // Lockdown Mode went off for a face, so the screensaver under it
+      // waited about 3 seconds for the next look.
+      final handGate =
+          e.key == defs.gestureMappings.key ||
+          e.key == defs.lockdownEnabled.key ||
+          e.key == defs.kioskEnabled.key ||
+          e.key == defs.usersDirectory.key ||
+          e.key == defs.usersRoles.key;
+      if (!handGate) {
+        _resetCameraFailure();
+        _stop();
+      }
       _sync();
+      _syncHandsHeld();
     });
+
+    commands.register(
+      Command(
+        name: 'getCameraAnalysisStatus',
+        description:
+            'Whether the selected camera stopped retrying after failing to '
+            'deliver detection frames.',
+        handler: (_) async => CommandResult.ok({'failed': cameraFailed.value}),
+      ),
+    );
 
     commands.register(
       Command(
@@ -768,6 +1057,9 @@ class MotionManager extends Manager {
     _pauseTimer?.cancel();
     _pauseTimer = null;
     if (on) {
+      // Nothing looks for faces during the turn, so the page is not left
+      // following a position that stopped updating.
+      _setFacePosition(null);
       _pauseTimer = Timer(_pauseCeiling, () {
         _pauseTimer = null;
         if (!_voiceTurn) return;
@@ -803,19 +1095,27 @@ class MotionManager extends Manager {
       !_scannerHeld &&
       ((_rtspDemand && _rtspEnabled) ||
           (_intercomVideo != null && _settings.get(defs.cameraEnabled)) ||
-          _plugin != null ||
-          _sensorEnabled ||
-          _wantPalms ||
-          _previewHolding ||
-          (_screensaverActive
-              ? enabled || faceEnabled
-              : (_postponeEnabled || _postponeFaceEnabled) && _screenOn));
+          (!_settings.batterySaverState.pauseCamera &&
+              (_plugin != null ||
+                  _enrolling ||
+                  _sensorEnabled ||
+                  (_wantPalms && !_handsHeld) ||
+                  _previewHolding ||
+                  (_recognize && _screenOn) ||
+                  _presenceSensors ||
+                  (_screensaverActive
+                      ? enabled || faceEnabled
+                      : (_postponeEnabled || _postponeFaceEnabled) &&
+                            _screenOn))));
 
   void _sync() {
     if (_disposed) return;
     _warnUnsupported();
     if (!_shouldRun) {
       _stop();
+      return;
+    }
+    if (cameraFailed.value && _rtspDemand == false && _intercomVideo == null) {
       return;
     }
     // A preview in progress keeps the session it is drawn from as it
@@ -833,7 +1133,10 @@ class MotionManager extends Manager {
         (_streamMotion != _wantMotion ||
             _streamFaces != _wantFaces ||
             _streamPalms != _wantPalms ||
+            _streamRemoteFaces != _wantRemoteFaces ||
+            _streamRemoteHands != _wantRemoteHands ||
             _streamPreview != _wantPreview ||
+            _streamEnroll != _enrolling ||
             _streamRtsp != _rtspDemand ||
             !mapEquals(_streamIntercom, _intercomVideo) ||
             _streamPlugin != _plugin)) {
@@ -880,6 +1183,8 @@ class MotionManager extends Manager {
       final motion = _wantMotion;
       final faces = _wantFaces;
       final palms = _wantPalms;
+      final remoteFaces = faces && _remoteFaces;
+      final remoteHands = palms && _remoteHands;
       final preview = _wantPreview;
       final faceMinWidth = faceMinWidthFor(
         _settings.get(defs.faceSensitivity).toInt(),
@@ -887,27 +1192,40 @@ class MotionManager extends Manager {
       _streamMotion = motion;
       _streamFaces = faces;
       _streamPalms = palms;
+      _streamHandsHeld = _handsHeld;
+      _streamRemoteFaces = remoteFaces;
+      _streamRemoteHands = remoteHands;
+      _streamEnroll = _enrolling;
       _streamPreview = preview;
       _streamRtsp = _rtspDemand;
       _streamIntercom = _intercomVideo;
       _streamPlugin = plugin;
       _boundBlind = !_screenOn;
+      _sessionFramed = false;
       log.info(
         name,
         'camera on (fps=$fps sensitivity=$sensitivity cam=$camera'
         '${startDelay > 0 ? ' delay=${startDelay}s' : ''}'
         '${faces ? ' faces>=${(faceMinWidth * 100).round()}%' : ''}'
-        '${palms ? ' hands' : ''}'
+        '${palms ? (_streamHandsHeld ? ' hands held' : ' hands') : ''}'
+        '${remoteFaces ? ' faces on Ground Control' : ''}'
+        '${remoteHands ? ' hands on Ground Control' : ''}'
+        '${remoteFaces && _darkLooks ? ' looks in the dark' : ''}'
         '${preview ? ' preview' : ''}'
+        '${_streamEnroll ? ' face capture' : ''}'
         '${plugin == null ? '' : ' plugin ${plugin.width}x${plugin.height}'}'
         '${motion ? '' : ' motion off'}'
         '${_boundBlind ? ', panel off: restart on wake unless frames flow' : ''})',
       );
+      if (remoteFaces || remoteHands) _openVision();
       _camera =
           NativeMotion.stream(
             fps: fps,
             sensitivity: sensitivity,
             camera: camera,
+            rotation: defs.cameraRotationDegrees(
+              _settings.get(defs.cameraRotation),
+            ),
             snapshotWidth: snapW,
             snapshotHeight: snapH,
             startDelayMs: startDelay * 1000,
@@ -915,7 +1233,12 @@ class MotionManager extends Manager {
             faces: faces,
             faceMinWidth: faceMinWidth,
             fingers: palms,
+            remoteFaces: remoteFaces,
+            enroll: _streamEnroll,
+            remoteHands: remoteHands,
+            darkLooks: remoteFaces && _darkLooks,
             paused: _voiceTurn,
+            handsHeld: _streamHandsHeld,
             preview: preview,
             rtsp: _streamRtsp,
             intercom: _streamIntercom,
@@ -926,8 +1249,22 @@ class MotionManager extends Manager {
             (tick) {
               // Frames flowing again: the session is healthy, forget any
               // accumulated rebind backoff and any blind-bind suspicion.
+              _sessionFramed = true;
+              _resetCameraFailure();
               _retryDelay = _retryFloor;
               _boundBlind = false;
+              if (tick.isReady) return;
+              // A frame for Ground Control (Vision Match): every look gets
+              // an answer, a failed one during a voice turn.
+              if (tick.isVision) {
+                final look = tick.vision!;
+                if (look.enroll) {
+                  _sendEnrollFrame(look);
+                } else {
+                  _sendVision(look);
+                }
+                return;
+              }
               // The native side emits nothing during a voice interaction;
               // this catches what was already on its way across.
               if (_voiceTurn) {
@@ -940,6 +1277,10 @@ class MotionManager extends Manager {
               // way across when the hold ends is not worth drawing.
               if (tick.isPreview) {
                 if (_previewHolding) facePreview.value = tick.preview;
+                return;
+              }
+              if (tick.isFacePosition) {
+                _setFacePosition(tick.facePosition);
                 return;
               }
               // A face is not a lighting change, so the self-light quiet
@@ -1005,10 +1346,12 @@ class MotionManager extends Manager {
               if (_intercomVideo != null) {
                 bus.publish(const IntercomCameraLost());
               }
+              final details = e is PlatformException ? e.details : null;
+              final transient = details is Map && details['transient'] == true;
               // The plugin hears it and decides whether to open again;
               // the other legs rebind on the backoff.
               _losePlugin('camera_failed');
-              _onCameraLost();
+              _onCameraLost(transient: transient);
             },
           );
     } finally {
@@ -1023,15 +1366,33 @@ class MotionManager extends Manager {
   /// when the panel is off — rebinding under a dark panel is refused the
   /// same way the eviction happened, so the ScreenStateChanged listener
   /// owns that case.
-  void _onCameraLost({bool detached = false}) {
+  void _onCameraLost({bool detached = false, bool transient = false}) {
     final dead = _camera;
+    final framed = _sessionFramed;
+    _sessionFramed = false;
     if (dead == null) return;
     _camera = null;
+    _setFacePosition(null);
+    _closeVision();
     unawaited(dead.cancel());
     if (detached || !_shouldRun) return;
     if (!_screenOn) {
       log.info(name, 'camera revoked with the screen off; rebinding on wake');
       return;
+    }
+    if (framed) {
+      _startFailures = 0;
+    } else if (!transient) {
+      _startFailures++;
+      if (_startFailures >= _maxStartFailures) {
+        _setCameraFailed(true);
+        log.warn(
+          name,
+          'camera failed $_startFailures times in a row without delivering '
+          'a frame; pausing retries until camera settings change',
+        );
+        return;
+      }
     }
     final delay = _retryDelay;
     final doubled = _retryDelay * 2;
@@ -1044,16 +1405,402 @@ class MotionManager extends Manager {
     });
   }
 
+  /// Vision Match: open the running session's vision socket. Without an
+  /// address or a ticket yet, the control connection's next change opens
+  /// it (see the GroundControlServiceChanged listener).
+  void _openVision() {
+    _visionRetry?.cancel();
+    _visionRetry = null;
+    unawaited(_visionSocket?.close());
+    _visionSocket = null;
+    final url = _groundControlUrl;
+    if (url == null || url.isEmpty) return;
+    final s = _settings;
+    final deviceName = s.get(defs.deviceName).trim();
+    late final VisionMatchSocket socket;
+    socket = VisionMatchSocket.open(
+      baseUrl: url,
+      token: s.get(defs.haToken),
+      ticket: _groundControlTicket,
+      deviceId: defs.groundControlDeviceId(
+        s.get(defs.deviceHostname),
+        deviceName,
+        s.get(defs.fleetId),
+      ),
+      deviceName: deviceName,
+      want: [if (_streamRemoteFaces) 'face', if (_streamRemoteHands) 'hands'],
+      recognize: _streamRemoteFaces && _recognize,
+      onPerson: _inView,
+      light: _streamRemoteFaces && _faceLightOn,
+      onLight: () => unawaited(_lightFace(socket)),
+      onReady: (face, hands) {
+        _visionRetrySeconds = 5;
+        if (_visionDownSaid) {
+          log.info(name, 'Ground Control is answering vision looks again');
+        }
+        _visionDownSaid = false;
+        log.info(
+          name,
+          'vision on Ground Control: $face face and $hands hand looks a '
+          'second',
+        );
+        unawaited(_native(() => NativeMotion.visionReady(face, hands)));
+      },
+      onResult: (answer) {
+        if (_presenceSensors) _presence.look(answer);
+        final faces = answer['faces'];
+        if (faces is List) {
+          faceLight?.look(
+            facing: faces.any((f) => f is Map && f['frontal'] == true),
+          );
+        }
+        unawaited(_native(() => NativeMotion.visionResult(answer)));
+      },
+      onLost: () {
+        if (!identical(_visionSocket, socket)) return;
+        _visionSocket = null;
+        _inView(null);
+        _visionDown('the vision socket closed');
+        if (_camera == null || !_streamRemoteVision) return;
+        _visionRetry = Timer(Duration(seconds: _visionRetrySeconds), () {
+          _visionRetry = null;
+          if (_camera != null && _streamRemoteVision) _openVision();
+        });
+        _visionRetrySeconds = (_visionRetrySeconds * 2).clamp(5, 60);
+      },
+      log: (line) => log.info(name, line),
+    );
+    _visionSocket = socket;
+  }
+
+  /// Keep the face looks of the running session going for [span] with
+  /// nothing moving. Answers the frame's average brightness out of 255, or
+  /// null without a session that looks for faces.
+  Future<int?> _nudge(Duration span) async {
+    if (_camera == null || !_streamFaces) return null;
+    try {
+      return await NativeMotion.visionNudge(span);
+    } on Object {
+      return null;
+    }
+  }
+
+  /// Someone touched a screensaver only chosen people dismiss. The motion
+  /// gate needs a change a person standing in the dark does not make, so
+  /// the looks start from the touch. In a dark room the face light comes
+  /// on with them: a face the detector cannot see gets no look that finds
+  /// it.
+  Future<void> _touched() async {
+    final mean = await _nudge(touchLookSpan);
+    if (mean == null || mean >= NativeMotion.darkFrameMean) return;
+    if (!_faceLightOn || !_streamRemoteFaces || _enrolling) return;
+    final light = await faceLight?.touched();
+    if (light == null) return;
+    log.info(name, 'touched in the dark (frame $mean of 255): face light on');
+    _visionSocket?.outcome('face_light', extra: {'light': light});
+  }
+
+  /// Ground Control says a light would help name the face looking at the
+  /// kiosk: turn the face light on and tell Ground Control which light it
+  /// was, for its vision session. A guided capture has its own hints and
+  /// its own screen, so it gets no light.
+  Future<void> _lightFace(VisionMatchSocket socket) async {
+    if (_enrolling) return;
+    final light = await faceLight?.wanted();
+    if (light == null || !identical(_visionSocket, socket)) return;
+    socket.outcome('face_light', extra: {'light': light});
+  }
+
+  // ── Face Recognition's guided capture ──────────────────────────────────
+
+  void _startFaceEnroll(FaceEnrollRequested e) {
+    if (_enrolling) {
+      log.info(name, 'face capture for ${e.name} ignored: one is running');
+      return;
+    }
+    _enrollClear?.cancel();
+    final url = _groundControlUrl;
+    final state = FaceEnrollState(
+      phase: FaceEnrollPhase.starting,
+      name: e.name,
+      color: e.color,
+    );
+    if (url == null || url.isEmpty || !_recognize) {
+      _endFaceEnroll(
+        state.copyWith(phase: FaceEnrollPhase.failed, error: 'unavailable'),
+      );
+      return;
+    }
+    final s = _settings;
+    final deviceName = s.get(defs.deviceName).trim();
+    log.info(name, 'face capture for ${e.name} starting');
+    faceEnrollment.value = state;
+    _holdForEnroll(true);
+    _enrollSocket = FaceEnrollSocket.open(
+      baseUrl: url,
+      token: s.get(defs.haToken),
+      ticket: _groundControlTicket,
+      deviceId: defs.groundControlDeviceId(
+        s.get(defs.deviceHostname),
+        deviceName,
+        s.get(defs.fleetId),
+      ),
+      deviceName: deviceName,
+      personId: e.personId,
+      name: e.personId == null ? e.name : null,
+      onEvent: _onEnrollEvent,
+      onAnswered: (id) => unawaited(
+        _native(() => NativeMotion.visionResult({'id': id, 'failed': true})),
+      ),
+      log: (line) => log.info(name, line),
+    );
+    _sync();
+  }
+
+  /// Stop the capture early. Ground Control keeps what it has when the
+  /// first step was done.
+  void stopFaceEnroll() {
+    final socket = _enrollSocket;
+    if (socket == null) {
+      faceEnrollment.value = null;
+      return;
+    }
+    socket.end();
+  }
+
+  void _sendEnrollFrame(VisionLook look) {
+    final state = faceEnrollment.value;
+    if (state != null && state.active) {
+      faceEnrollment.value = state.copyWith(
+        frame: look.jpeg,
+        rotation: look.rotation,
+        mirror: look.mirror,
+      );
+    }
+    final sent =
+        _enrollSocket?.send(
+          id: look.id,
+          rotation: look.rotation,
+          jpeg: look.jpeg,
+        ) ??
+        false;
+    if (!sent) {
+      unawaited(
+        _native(
+          () => NativeMotion.visionResult({'id': look.id, 'failed': true}),
+        ),
+      );
+    }
+  }
+
+  void _onEnrollEvent(Map<String, Object?> e) {
+    final state = faceEnrollment.value;
+    if (state == null) return;
+    switch (e['type']) {
+      case 'ready':
+        faceEnrollment.value = state.copyWith(phase: FaceEnrollPhase.capturing);
+      case 'progress':
+        faceEnrollment.value = state.copyWith(
+          phase: FaceEnrollPhase.capturing,
+          step: e['step'] as String?,
+          stepIndex: (e['step_index'] as num?)?.toInt(),
+          steps: (e['steps'] as num?)?.toInt(),
+          have: (e['have'] as num?)?.toInt(),
+          need: (e['need'] as num?)?.toInt(),
+          hint: e['hint'] as String?,
+        );
+      case 'saved':
+        log.info(
+          name,
+          'face capture for ${state.name} saved: ${e['crops']} pictures',
+        );
+        _endFaceEnroll(
+          state.copyWith(
+            phase: FaceEnrollPhase.saved,
+            crops: (e['crops'] as num?)?.toInt() ?? 0,
+            complete: e['complete'] == true,
+          ),
+        );
+      case 'error':
+        if (e['id'] != null) return;
+        log.warn(
+          name,
+          'face capture for ${state.name} not saved: ${e['code']} ${e['message'] ?? ''}',
+        );
+        _endFaceEnroll(
+          state.copyWith(
+            phase: FaceEnrollPhase.failed,
+            error: '${e['code'] ?? 'lost'}',
+          ),
+        );
+    }
+  }
+
+  /// The capture's screen covers the display and is read from a step
+  /// away: the screensaver goes, and its dimmed brightness with it, and
+  /// stays away until the capture ends. Only the idle clock stands still,
+  /// so music and the wake word carry on.
+  void _holdForEnroll(bool held) {
+    unawaited(
+      commands.execute('holdScreensaver', {
+        'holder': 'face_enroll',
+        'held': held,
+      }),
+    );
+    if (!held || Headless.active) return;
+    unawaited(() async {
+      await commands.execute('stopScreensaver', const {});
+      await commands.execute('bringToFront', const {});
+    }());
+  }
+
+  void _endFaceEnroll(FaceEnrollState result) {
+    final socket = _enrollSocket;
+    _enrollSocket = null;
+    if (socket != null) _holdForEnroll(false);
+    unawaited(socket?.close());
+    faceEnrollment.value = result;
+    _enrollClear?.cancel();
+    _enrollClear = Timer(const Duration(seconds: 6), () {
+      if (!(faceEnrollment.value?.active ?? false)) faceEnrollment.value = null;
+    });
+    _sync();
+  }
+
+  void _closeVision() {
+    _visionRetry?.cancel();
+    _visionRetry = null;
+    unawaited(_visionSocket?.close());
+    _visionSocket = null;
+    _inView(null);
+  }
+
+  /// Face Recognition: who Ground Control sees, said when it changes.
+  String _inViewKey = 'null|';
+
+  /// Who Face Recognition says is at the kiosk, for the camera preview's
+  /// name card. Null when nobody known is in view.
+  final atKiosk = ValueNotifier<FaceInViewChanged?>(null);
+
+  void _inView(
+    Map<String, Object?>? person, [
+    List<Map<String, Object?>> people = const [],
+  ]) {
+    final id = person?['id'] as String?;
+    final everyone = [
+      for (final p in people)
+        if (p['id'] is String)
+          (id: p['id'] as String, name: '${p['name'] ?? ''}'),
+    ];
+    final colors = <String, String>{
+      for (final p in [...people, ?person])
+        if (p['id'] is String && p['color'] is String)
+          p['id'] as String: p['color'] as String,
+    };
+    final scores = <String, double>{
+      for (final p in [...people, ?person])
+        if (p['id'] is String && p['score'] is num)
+          p['id'] as String: (p['score'] as num).toDouble(),
+    };
+    final key = '$id|${everyone.map((p) => p.id).join(',')}';
+    if (key == _inViewKey) return;
+    _inViewKey = key;
+    if (person == null && everyone.isEmpty) {
+      log.debug(name, 'nobody known in view');
+      atKiosk.value = null;
+      bus.publish(const FaceInViewChanged());
+      return;
+    }
+    final others = [
+      for (final p in everyone)
+        if (p.id != id) p.name,
+    ];
+    if (person != null) {
+      log.info(
+        name,
+        '${person['name']} is at the kiosk (${person['score']})'
+        '${others.isEmpty ? '' : ', also in view: ${others.join(', ')}'}',
+      );
+    }
+    final event = FaceInViewChanged(
+      id: id,
+      name: '${person?['name'] ?? ''}',
+      score: (person?['score'] as num?)?.toDouble(),
+      color: person?['color'] as String?,
+      people: everyone,
+      colors: colors,
+      scores: scores,
+    );
+    atKiosk.value = id == null ? null : event;
+    bus.publish(event);
+  }
+
+  /// One look off the analyzer: to Ground Control, or answered as failed
+  /// right away when it can't go, so the analyzer can send the next one.
+  void _sendVision(VisionLook look) {
+    final socket = _visionSocket;
+    final sent =
+        !_voiceTurn &&
+        socket != null &&
+        socket.send(
+          id: look.id,
+          rotation: look.rotation,
+          want: look.want,
+          jpeg: look.jpeg,
+          encodeMs: look.encodeMs,
+        );
+    if (sent) return;
+    if (!_voiceTurn) _visionDown('not connected to Ground Control');
+    unawaited(
+      _native(() => NativeMotion.visionResult({'id': look.id, 'failed': true})),
+    );
+  }
+
+  /// Whether a face position was last reported, so a face gone is
+  /// reported once and only after a face.
+  bool _facePositionShown = false;
+
+  /// Hand the largest face in view on to pages, or report it gone
+  /// ([position] null).
+  void _setFacePosition(FacePosition? position) {
+    if (position == null && !_facePositionShown) return;
+    _facePositionShown = position != null;
+    bus.publish(FacePositionChanged(position));
+  }
+
+  /// Once per outage: no fallback to the models on this device, so the
+  /// face and hand looks wait for Ground Control.
+  void _visionDown(String why) {
+    if (_visionDownSaid) return;
+    _visionDownSaid = true;
+    log.warn(
+      name,
+      'Ground Control is not answering vision looks ($why); face and hand '
+      'looks wait for it',
+    );
+  }
+
+  /// A native call that must never take the manager down (no plugin in
+  /// tests, an Activity going away).
+  Future<void> _native(Future<void> Function() call) async {
+    try {
+      await call();
+    } catch (_) {}
+  }
+
   void _stop() {
     _retry?.cancel();
     _retry = null;
     _retryDelay = _retryFloor;
     _boundBlind = false;
+    _sessionFramed = false;
     // A session torn down under a preview (the camera switched off, a
     // tuning change) takes the preview with it: its frames are gone. So
     // does the tester's reading: the hand it described is unseen now.
     _endPreview();
     handTest.value = null;
+    _closeVision();
+    _setFacePosition(null);
     if (_camera == null) return;
     bus.publish(const PalmDetected(hands: 0, fingers: null));
     _camera!.cancel();
@@ -1079,8 +1826,14 @@ class MotionManager extends Manager {
     _previewHold?.cancel();
     _previewHold = Timer(span, () {
       _previewHold = null;
-      facePreview.value = null;
+      _previewOver();
       _sync();
+    });
+    previewComing.value = true;
+    _previewWait?.cancel();
+    _previewWait = Timer(previewFirstFrame, () {
+      _previewWait = null;
+      if (facePreview.value == null) previewComing.value = false;
     });
     unawaited(
       NativeMotion.showPreview(span).catchError((Object e) {
@@ -1093,7 +1846,14 @@ class MotionManager extends Manager {
     if (_previewHold == null) return;
     _previewHold!.cancel();
     _previewHold = null;
+    _previewOver();
+  }
+
+  void _previewOver() {
+    _previewWait?.cancel();
+    _previewWait = null;
     facePreview.value = null;
+    previewComing.value = false;
   }
 
   /// Open the hand gesture tester: see [handTest]. A session already up
@@ -1135,8 +1895,12 @@ class MotionManager extends Manager {
     } catch (_) {}
     _pauseTimer?.cancel();
     _stop();
+    _previewWait?.cancel();
     facePreview.dispose();
+    previewComing.dispose();
     handTest.dispose();
+    cameraFailed.dispose();
+    _presence.dispose();
   }
 }
 

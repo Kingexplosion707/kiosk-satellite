@@ -100,6 +100,7 @@ internal object BluetoothProxyRuntime {
     private var gattEngine: GattEngine? = null
     private var entityHub: EntityHub? = null
     private var announcer: MdnsAnnouncer? = null
+    private var batterySaverPaused = false
     private val logRing = ArrayDeque<String>()
     private val nearby = NearbyDeviceTracker()
 
@@ -179,6 +180,7 @@ internal object BluetoothProxyRuntime {
         liveNodeName = identity.name
         liveMac = identity.macAddress
         engine = scanEngine
+        if (batterySaverPaused) scanEngine?.setBatterySaverPaused(true)
         gattEngine = connections
         entityHub = hub
         announcer = mdns
@@ -253,6 +255,8 @@ internal object BluetoothProxyRuntime {
 
     fun voiceSubscribed(): Boolean = server?.voiceSubscribed() == true
 
+    fun dropVoiceSession(): Boolean = server?.dropVoiceSession() == true
+
     fun sendVoiceRequest(
         start: Boolean,
         conversationId: String,
@@ -280,6 +284,12 @@ internal object BluetoothProxyRuntime {
     /** Switch the screen-off filter list. Does nothing without a scanner. */
     fun setScreenOffScan(enabled: Boolean) {
         engine?.setScreenOffScan(enabled)
+    }
+
+    /** Pause or resume BLE scanning for Battery Saver Mode. */
+    fun setBatterySaverPaused(paused: Boolean) {
+        batterySaverPaused = paused
+        engine?.setBatterySaverPaused(paused)
     }
 
     /**

@@ -22,6 +22,7 @@ class RealtimeOptions {
     this.historyHours = 0,
     this.follow = true,
     this.rejectChime = false,
+    this.fastEchoSettle = false,
   });
 
   /// The wake chime (Play chimes). Talk right after the wake word does not
@@ -52,12 +53,19 @@ class RealtimeOptions {
 
   /// With Voice Match on Ground Control: the provider hears only the
   /// user's speech and the session ends each turn when the user stops,
-  /// whatever a TV does (Leave other voices out).
+  /// whatever a TV does (Trimming).
   final bool follow;
 
   /// With Chosen people: a voice that is not chosen ends the
   /// conversation with the error chime instead of quietly.
   final bool rejectChime;
+
+  /// Verified 64-bit LocalVQE 200K is running with a locked acoustic delay:
+  /// echo is cancelled from the first words, so realtime settling can finish
+  /// after [RealtimeSession.fastSettleAtLeast] and
+  /// [RealtimeSession.fastSettledAfter] quiet chunks instead of waiting a full
+  /// second. Always false for AEC3, 49K GTCRN, vendor AEC, and unlocked starts.
+  final bool fastEchoSettle;
 }
 
 /// One realtime voice conversation: from the wake word until the user goes
@@ -89,6 +97,7 @@ class RealtimeSession {
     this.onTrace,
     this.location,
     this.voiceMatch,
+    this.fallbackSpeaker,
     this.onSpeaker,
     RealtimeHistory? history,
     DateTime Function()? now,
@@ -120,9 +129,13 @@ class RealtimeSession {
   /// Voice Match on Ground Control, null without it.
   final VoiceMatchPort? voiceMatch;
 
-  /// Who is talking, as Voice Match says (`name`, `color`), or null when a
+  /// Who Voice Match says is talking (`name`, `color`), or null when a
   /// conversation starts.
   final void Function(Map<String, Object?>? speaker)? onSpeaker;
+
+  /// Fallback speaker name when Voice Match is off and a non-Guest user is
+  /// active on the kiosk.
+  final String Function()? fallbackSpeaker;
 
   /// Where the kiosk is, for the instructions (see [RealtimeStart.context]).
   /// Waited on for at most [locationWait] while the wake chime plays.
@@ -169,6 +182,15 @@ class RealtimeSession {
   int _heldBytes = 0;
   bool _ready = false;
 
+  /// Ground Control ended the user's turn before the provider was ready.
+  /// The turn's audio is in [_held] and goes out when the provider is, so
+  /// the turn is ended then, after it. A short command said right after the
+  /// wake word is over before a slow connection is up (2.5 s to OpenAI in
+  /// one session): ended at once, its end reached a provider that had no
+  /// audio yet, the audio followed with nothing to end it and the answer
+  /// waited until the user said something more.
+  bool _turnEndHeld = false;
+
   /// The audio sent to the provider this session, in samples at [_inRate]:
   /// the clock the provider places speech on.
   int _sentSamples = 0;
@@ -202,6 +224,12 @@ class RealtimeSession {
   final _itemStart = <String, int>{};
   bool _wasPlaying = false;
   DateTime? _playEnded;
+
+  /// The answer is coming out of the speaker, as last told to Ground
+  /// Control (answer_start, answer_end), and why and how far in it was cut.
+  bool _answerOn = false;
+  String? _cutReason;
+  int? _cutHeardMs;
 
   /// Output levels, one per slice from [_levelBase] on.
   final _outLevels = <double>[];
@@ -272,6 +300,7 @@ class RealtimeSession {
     docked: true,
     speaker: _speakerName,
     speakerColor: _speakerColor,
+    speakerPerson: _speakerPerson,
   );
 
   // ── start ───────────────────────────────────────────────────────────────
@@ -396,6 +425,7 @@ class RealtimeSession {
             ? history.recent(Duration(minutes: minutes))
             : const [],
         manualTurns: _following,
+        speaker: () => _speakerAtStart(gen),
       ),
     );
   }
@@ -554,10 +584,20 @@ class RealtimeSession {
   /// Quiet chunks under a speaking voice that show the echo is out.
   static const settledAfter = 6;
 
+  /// Shorter quiet-chunk count when [RealtimeOptions.fastEchoSettle] is true
+  /// (verified 64-bit LocalVQE 200K with a locked acoustic delay): 3 x 80 ms
+  /// chunks confirm the first syllable's echo is already suppressed.
+  static const fastSettledAfter = 3;
+
   /// The settling never ends sooner: the echo of an answer's first words
   /// reaches the microphone a moment after they play, and a microphone
   /// still waiting for it is quiet for the wrong reason.
   static const settleAtLeast = Duration(seconds: 1);
+
+  /// Minimum settling wait when [RealtimeOptions.fastEchoSettle] is true:
+  /// covers playback-to-mic round-trip so at least one echoed chunk is
+  /// observed, while letting the user barge in within the first half-second.
+  static const fastSettleAtLeast = Duration(milliseconds: 350);
 
   /// How far back the voice counts as speaking for a quiet chunk: its echo
   /// comes back this much later.
@@ -792,12 +832,16 @@ class RealtimeSession {
         );
     _quietVoiced = quiet ? _quietVoiced + 1 : 0;
     final from = _answerFrom;
-    if (_quietVoiced >= settledAfter &&
+    final fast = options().fastEchoSettle;
+    final needChunks = fast ? fastSettledAfter : settledAfter;
+    final minWait = fast ? fastSettleAtLeast : settleAtLeast;
+    if (_quietVoiced >= needChunks &&
         from != null &&
-        _now().difference(from) >= settleAtLeast) {
+        _now().difference(from) >= minWait) {
       _settled = true;
       onTrace?.call(
-        'echo settled after ${_now().difference(from).inMilliseconds}ms',
+        'echo settled after ${_now().difference(from).inMilliseconds}ms'
+        '${fast ? ' (fast)' : ''}',
       );
     }
   }
@@ -888,6 +932,7 @@ class RealtimeSession {
         if (complete) {
           onTrace?.call('heard', text: text);
           history.add(user: true, text: text);
+          if (text.isNotEmpty) _match?.signal('transcript', {'text': text});
         }
         if (_newExchange) {
           _newExchange = false;
@@ -903,6 +948,7 @@ class RealtimeSession {
           _show(_docked(command: text));
         }
       case RealtimeResponseStarted():
+        if (!_responding) _match?.signal('response_start');
         _responding = true;
         _awaiting = false;
         _touch();
@@ -913,6 +959,7 @@ class RealtimeSession {
         if (complete) {
           onTrace?.call('answer', text: text);
           history.add(user: false, text: text);
+          if (text.isNotEmpty) _match?.signal('answer_text', {'text': text});
         }
         _show(_docked(answer: text, streaming: !complete));
       case RealtimeToolActivity(:final name, :final done):
@@ -951,7 +998,7 @@ class RealtimeSession {
           onError('realtime', error);
           await _end(gen, sound: 'error');
         } else {
-          await _end(gen, sound: 'done');
+          await _end(gen, sound: 'done', reason: 'closed');
         }
     }
   }
@@ -967,10 +1014,18 @@ class RealtimeSession {
     _ready = true;
     _touch();
     onTrace?.call('connected');
+    // Ground Control usually matches the voice on the wake word, while the
+    // connection is still opening, and the backend drops a speaker it gets
+    // before it is ready. The name goes out now, ahead of the held speech.
+    final initialSpeaker = _speakerName.isNotEmpty
+        ? _speakerName
+        : (!_following ? (fallbackSpeaker?.call().trim() ?? '') : '');
+    if (initialSpeaker.isNotEmpty) _backend?.speaker(initialSpeaker);
     if (_opening.isNotEmpty) {
       // Nobody has spoken yet: what the microphone held is only the room.
       _held.clear();
       _heldBytes = 0;
+      _turnEndHeld = false;
       // The chime has started by then. The line waits for it to end.
       await _chimed;
       final deaf = _deafUntil;
@@ -988,6 +1043,13 @@ class RealtimeSession {
     }
     _held.clear();
     _heldBytes = 0;
+    if (_turnEndHeld) {
+      // The turn that ended while the connection opened: its audio just went out.
+      _turnEndHeld = false;
+      onTrace?.call('voice match: ending the turn said while connecting');
+      _backend?.endTurn();
+      return;
+    }
     _show(_docked(reactive: true));
   }
 
@@ -1103,11 +1165,33 @@ class RealtimeSession {
 
   bool get _playing => _playerOpen && _playedEstimate < _written;
 
+  /// Tells Ground Control when the answer starts and stops coming out of
+  /// the speaker, for the session's page there: what the microphone hears
+  /// in between holds the kiosk's own voice. A cut answer says why and how
+  /// much of it played.
+  void _tellAnswer(bool on) {
+    if (on == _answerOn) return;
+    _answerOn = on;
+    if (on) {
+      _cutReason = null;
+      _cutHeardMs = null;
+      _match?.signal('answer_start');
+      return;
+    }
+    _match?.signal('answer_end', {
+      'reason': _cutReason ?? 'finished',
+      'heard_ms': ?_cutHeardMs,
+    });
+    _cutReason = null;
+    _cutHeardMs = null;
+  }
+
   /// The user talked over the answer: drop what is left of it and tell the
   /// model how much was heard.
   Future<void> _bargeIn(int gen) async {
     _logEcho();
     _cutByUser = true;
+    _cutReason ??= 'interrupted';
     _staged.clear();
     _stagedFrames = 0;
     _stagedSince = null;
@@ -1117,6 +1201,7 @@ class RealtimeSession {
     if (gen != _gen) return;
     final start = _itemStart[item] ?? heard;
     final ms = ((heard - start) * 1000 / _outRate).round();
+    _cutHeardMs = math.max(0, ms);
     onTrace?.call('interrupted after ${ms}ms');
     _written = heard;
     _playedKnown = heard;
@@ -1145,6 +1230,7 @@ class RealtimeSession {
     _poll(gen);
     final since = _stagedSince;
     if (since != null && now.difference(since) >= prebufferWait) _release();
+    _tellAnswer(_playing);
     final playing = _playing || _staged.isNotEmpty;
     if (_wasPlaying && !playing) {
       _logEcho();
@@ -1185,11 +1271,11 @@ class RealtimeSession {
     // The end.
     if (now.difference(_started) > maxLength) {
       onTrace?.call('conversation reached its length limit');
-      unawaited(_end(gen, sound: 'done'));
+      unawaited(_end(gen, sound: 'done', reason: 'timeout'));
       return;
     }
     if (_goodbyeDone && !playing) {
-      unawaited(_end(gen, sound: 'done'));
+      unawaited(_end(gen, sound: 'done', reason: 'goodbye'));
       return;
     }
     if (_endAfterAnswer &&
@@ -1199,7 +1285,7 @@ class RealtimeSession {
         _toolsRunning == 0 &&
         !playing) {
       onTrace?.call('ending after the answer');
-      unawaited(_end(gen, sound: 'done'));
+      unawaited(_end(gen, sound: 'done', reason: 'done'));
       return;
     }
     final quiet =
@@ -1219,7 +1305,7 @@ class RealtimeSession {
     final left = idle - silent;
     if (left <= Duration.zero) {
       onTrace?.call('quiet for ${idle.inSeconds}s');
-      unawaited(_end(gen, sound: 'done'));
+      unawaited(_end(gen, sound: 'done', reason: 'silence'));
       return;
     }
     final span = idle < countdown ? idle : countdown;
@@ -1259,6 +1345,7 @@ class RealtimeSession {
   Timer? _matchReady;
   String _speakerName = '';
   String? _speakerColor;
+  String _speakerPerson = '';
 
   /// How long Ground Control has to answer before the conversation goes on
   /// with the microphone and the provider's own speech detection.
@@ -1271,10 +1358,16 @@ class RealtimeSession {
     final match = port.begin(
       (e) => unawaited(_onMatch(gen, e)),
       follow: true,
+      // Home Assistant opened the conversation: the user's first words are
+      // a reply to its line.
+      asked: _opening.isNotEmpty,
       onAudio: (pcm) => _onMatchAudio(gen, pcm),
       onLost: () => _onMatchLost(gen),
     );
     if (match == null) return;
+    // A realtime conversation Home Assistant opens is always a
+    // start_conversation.
+    if (_opening.isNotEmpty) match.interaction('start_conversation');
     _match = match;
     _following = true;
     _matchReady = Timer(matchReadyWait, () {
@@ -1282,10 +1375,61 @@ class RealtimeSession {
     });
   }
 
-  void _endMatch() {
+  /// How long a voice Ground Control knew from the wake word has to
+  /// arrive once it answered the start. It comes with its answer to the
+  /// first audio, so a speaker not here by then is matched on the user's
+  /// own words, later in the turn.
+  static const speakerGrace = Duration(milliseconds: 300);
+
+  Completer<void>? _speakerWait;
+
+  /// The speaker for a backend's setup: the one known now, or the voice
+  /// Ground Control matches on the wake word, waited for until it comes,
+  /// [speakerGrace] after Ground Control is ready or until it is gone.
+  /// Empty when not known by then.
+  Future<String> _speakerAtStart(int gen) async {
+    if (gen == _gen && _speakerName.isEmpty && _following) {
+      final wait = _speakerWait = Completer<void>();
+      DateTime? readySince;
+      final poll = Timer.periodic(const Duration(milliseconds: 50), (_) {
+        final match = _match;
+        if (gen != _gen || !_following || match == null) {
+          _endSpeakerWait();
+        } else if (match.ready) {
+          final since = readySince ??= _now();
+          if (_now().difference(since) >= speakerGrace) _endSpeakerWait();
+        }
+      });
+      await wait.future;
+      poll.cancel();
+    }
+    if (gen != _gen) return '';
+    if (_speakerName.isEmpty && !_following) {
+      final fallback = fallbackSpeaker?.call().trim() ?? '';
+      if (fallback.isNotEmpty) {
+        onTrace?.call('active user: $fallback in the setup');
+        return fallback;
+      }
+    }
+    onTrace?.call(
+      _speakerName.isEmpty
+          ? 'voice match: no speaker known for the setup'
+          : 'voice match: $_speakerName in the setup',
+    );
+    return _speakerName;
+  }
+
+  void _endSpeakerWait() {
+    final wait = _speakerWait;
+    _speakerWait = null;
+    if (wait != null && !wait.isCompleted) wait.complete();
+  }
+
+  void _endMatch({String? reason}) {
+    _endSpeakerWait();
     _matchReady?.cancel();
     _matchReady = null;
-    _match?.end();
+    _match?.end(reason: reason);
     _match = null;
     _following = false;
   }
@@ -1311,15 +1455,16 @@ class RealtimeSession {
     switch (e['type']) {
       case 'speaker':
         final name = e['name'];
-        onTrace?.call(
-          'voice match: ${name ?? 'unknown voice'} (${e['score']})',
-        );
+        onTrace?.call(voiceMatchSpeakerLine(e));
         onSpeaker?.call(e);
         if (name is String && name.isNotEmpty) {
           _speakerName = name;
           final color = e['color'];
           _speakerColor = color is String ? color : null;
+          final person = e['person'];
+          _speakerPerson = person is String ? person : '';
           _backend?.speaker(name);
+          _endSpeakerWait();
           _show(_docked());
         }
       case 'turn_start' when _following:
@@ -1332,6 +1477,8 @@ class RealtimeSession {
         }
         _userSpeaking = true;
         _heardUser = true;
+        // Talking again before the provider is ready: one turn, ended when this one is.
+        _turnEndHeld = false;
         _touch();
         _newExchange = true;
         _show(
@@ -1344,7 +1491,11 @@ class RealtimeSession {
       case 'turn_end' when _following:
         onTrace?.call('voice match: the user stopped');
         _userSpeaking = false;
-        _backend?.endTurn();
+        if (_ready) {
+          _backend?.endTurn();
+        } else {
+          _turnEndHeld = true;
+        }
         _awaiting = true;
         _awaitingSince = _now();
         _touch();
@@ -1353,7 +1504,11 @@ class RealtimeSession {
         onTrace?.call('voice match: another voice left out');
       case 'rejected':
         onTrace?.call('voice match: not an enrolled voice');
-        await _end(gen, sound: options().rejectChime ? 'error' : null);
+        await _end(
+          gen,
+          sound: options().rejectChime ? 'error' : null,
+          reason: 'rejected',
+        );
     }
   }
 
@@ -1362,6 +1517,7 @@ class RealtimeSession {
   void _onMatchLost(int gen) {
     if (gen != _gen || !_following) return;
     _following = false;
+    _endSpeakerWait();
     _matchReady?.cancel();
     _matchReady = null;
     onTrace?.call('voice match lost, back to the microphone');
@@ -1370,11 +1526,24 @@ class RealtimeSession {
 
   // ── ending ──────────────────────────────────────────────────────────────
 
+  /// Whether the answer playing now has only just started, so the stop
+  /// word is not taken yet: the echo of its first second is the loudest
+  /// and was taken for the stop word ([VoiceSession.stopWordHold]).
+  bool get stopWordHeld {
+    final from = _answerFrom;
+    return _playing &&
+        from != null &&
+        _now().difference(from) < VoiceSession.stopWordHold;
+  }
+
   /// The stop word: stop the answer and keep listening.
   Future<void> stopAnswer() async {
     if (!_busy) return;
     final gen = _gen;
-    if (_playing || _responding) await _bargeIn(gen);
+    if (_playing || _responding) {
+      _cutReason = 'stopped';
+      await _bargeIn(gen);
+    }
     if (gen != _gen) return;
     _touch();
     _show(_docked(phase: AssistPhase.listening, streaming: false));
@@ -1391,14 +1560,21 @@ class RealtimeSession {
   Future<void> cancel() async {
     if (!_busy) return;
     onTrace?.call('conversation closed');
-    await _end(_gen, sound: 'done');
+    await _end(_gen, sound: 'done', reason: 'stopped');
   }
 
-  Future<void> _end(int gen, {String? sound}) async {
+  /// [reason] says why, for the session's page in Ground Control: a
+  /// lowercase name it shows there (silence, goodbye, stopped, timeout,
+  /// rejected, closed, done or error).
+  Future<void> _end(int gen, {String? sound, String? reason}) async {
     if (gen != _gen || !_busy) return;
     final ended = ++_gen;
     _busy = false;
-    _endMatch();
+    if (_answerOn) {
+      _cutReason ??= 'stopped';
+      _tellAnswer(false);
+    }
+    _endMatch(reason: reason ?? (sound == 'error' ? 'error' : null));
     _opened();
     _logEcho();
     history.dropUnanswered();
@@ -1438,6 +1614,7 @@ class RealtimeSession {
     _endMatch();
     _speakerName = '';
     _speakerColor = null;
+    _speakerPerson = '';
     _heardUser = false;
     _opening = '';
     _onOpened = null;
@@ -1455,6 +1632,7 @@ class RealtimeSession {
     _ready = false;
     _held.clear();
     _heldBytes = 0;
+    _turnEndHeld = false;
     _deafUntil = null;
     _written = 0;
     _playedKnown = 0;
@@ -1465,6 +1643,9 @@ class RealtimeSession {
     _itemStart.clear();
     _wasPlaying = false;
     _playEnded = null;
+    _answerOn = false;
+    _cutReason = null;
+    _cutHeardMs = null;
     _sentSamples = 0;
     _sentAtPlayEnd = null;
     _cutByUser = false;

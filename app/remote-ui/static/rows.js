@@ -13,7 +13,8 @@ import {
   cameraToggle,
   glanceEntityEditor,
 } from './cameras.js';
-import { api, depSatisfied, gatedOn, state } from './core.js';
+import { api, cmd, depSatisfied, gatedOn, state } from './core.js';
+import { gradientField } from './native_dashboard_settings.js';
 import { readOnlyRow } from './device.js';
 import { openEspHomeEntityPicker } from './esphome.js';
 import {
@@ -46,10 +47,13 @@ import {
 } from './pickers.js';
 import { loadSettings, refreshRealMacNote, syncSubpages, updateCelestialLocationRow, updateCelestialPermissionRows, updateWebGeolocationRows, updateClockNightAdminRows, updateOnvifEventsRows, updatePersonSensorRows, updateRtspRows } from './settings.js';
 import { dashboardField } from './dashboard_picker.js';
+import { describeGestureAction, loadPluginActionNames } from './gestures.js';
 import { drawerItemsText, openDrawerItemsPicker } from './drawer_items.js';
-import { compassLayoutRow, compassStyleRow } from './compass.js';
+import { decodeLibraryHidden, encodeLibraryHidden, libraryHiddenText, openLibraryHiddenPicker } from './library_hidden.js';
+import { calendarTodoText, loadTodoLists, openCalendarTodoPicker } from './todo.js';
+import { compassLayoutRow } from './compass.js';
 import { KIOSK_ICON, openShareWithPicker, shareKiosksSpec, shareWithPicked, shareWithText } from './timers.js';
-import { PERSON_ICON, openPeoplePicker, peopleChosen, peopleText, voiceMatchPeopleSpec } from './ground_control.js';
+import { groundControlTag, groundControlValueText } from './ground_control.js';
 import { SEARCH_CATEGORY_TABS, jumpToResult } from './search.js';
 import { updatePlayerRow } from './panels.js';
 import {
@@ -145,6 +149,16 @@ export function syncGatedRows(key, anchorRow) {
   const away = reached.filter((o) => !placeable(o) && changes(o));
   if (away.length && (anchor.subpage || !away.every((o) => o.subpage)
       || !syncSubpages(away))) {
+    return false;
+  }
+  // A flip that takes every row out of another card leaves that card and
+  // its heading with nothing under them, and removing those is the
+  // renderer's business too. Rows on second-level pages went with their
+  // pages above.
+  const rowOf = (o) => document.querySelector(`[data-key="${o.key}"]`);
+  const leaving = new Set(reached.filter((o) => placeable(o) && !sameCard(o) && !visible(o))
+    .map(rowOf).filter(Boolean));
+  if ([...leaving].some((row) => [...row.parentNode.children].every((child) => leaving.has(child)))) {
     return false;
   }
   // Schema order within the card decides where a returning row goes back:
@@ -285,6 +299,7 @@ export function settingRow(s) {
   const info = document.createElement('div'); info.className = 'info';
   info.innerHTML = `<div class="name"></div><div class="desc"></div>`;
   info.querySelector('.name').textContent = s.title;
+  if (s.groundControl) info.querySelector('.name').append(' ', groundControlTag(s.groundControl));
   info.querySelector('.desc').textContent = s.description;
   row.appendChild(info);
   const save = async (value) => {
@@ -456,6 +471,36 @@ export function settingRow(s) {
     return row;
   }
 
+  // The native dashboards' gradient: the grid and the controls the
+  // dashboard editor has, in place of the row's name and field.
+  if (s.key === 'dashboards.background_gradient') {
+    const keep = {};
+    const check = async (gradient) => {
+      const r = await cmd('dashboardGradient', { gradient });
+      return r?.ok ? r.data : null;
+    };
+    // Glass has the ready-made ones in their dark look.
+    const skin = () => (state.settings || []).find((o) => o.key === 'dashboards.theme')?.value;
+    let timer = null;
+    let shown = null;
+    const paint = async () => {
+      shown = skin();
+      const info = await check(s.value);
+      if (!info) return;
+      row.replaceChildren(gradientField({
+        info, keep, check,
+        change: (v) => { clearTimeout(timer); timer = setTimeout(() => save(v), 250); },
+      }));
+    };
+    row.classList.add('gradient-row');
+    paint();
+    row.updateSetting = () => {
+      if (s.value !== keep.value || shown !== skin()) paint();
+      return true;
+    };
+    return row;
+  }
+
   // An entity setting, mirroring the device's PickRow: the field shows the
   // stored entity and opens the entity picker, narrowed to what the setting
   // takes. A stored entity gone from Home Assistant gets a line in error.
@@ -549,7 +594,8 @@ export function settingRow(s) {
   // The Home Assistant Dashboard screensaver's view and Now Playing's
   // chosen view are picked in the dashboard picker, mirroring the
   // device's row: the field shows the stored view and opens the picker.
-  if (s.key === 'screensaver.dashboard_view' || s.key === 'sendspin.fullscreen_return_view') {
+  if (s.key === 'screensaver.dashboard_view' || s.key === 'sendspin.fullscreen_return_view'
+    || s.key === 'screensaver.native_dashboard') {
     // The live value: save() writes the confirmed pick into the cache.
     const current = () => (state.settings || []).find((o) => o.key === s.key)?.value ?? s.value ?? '';
     const missing = document.createElement('div');
@@ -561,6 +607,8 @@ export function settingRow(s) {
       value: current(),
       title: s.title,
       onPick: (path) => save(path),
+      // The Native Dashboard screensaver takes a native dashboard alone.
+      ...(s.key === 'screensaver.native_dashboard' ? { native: 'only' } : {}),
     });
     field.el.addEventListener('dp-painted', (e) => { missing.hidden = !e.detail.missing; });
     // Once more now that someone listens: the first paint went unheard.
@@ -623,6 +671,43 @@ export function settingRow(s) {
     return row;
   }
 
+  // Show lists and folders, mirroring the device's row: how many are hidden
+  // at rest in a dropdown-style box that opens a dialog of what each music
+  // source lists.
+  if (s.key === 'library.hidden') {
+    const current = () => (state.settings || []).find((o) => o.key === s.key)?.value ?? s.value ?? '{}';
+    const field = choiceBox(libraryHiddenText(decodeLibraryHidden(current())), async () => {
+      const hidden = await openLibraryHiddenPicker(s.title, decodeLibraryHidden(current()));
+      if (!hidden) return;
+      field.setText(libraryHiddenText(hidden));
+      await save(encodeLibraryHidden(hidden));
+      field.setText(libraryHiddenText(decodeLibraryHidden(current())));
+    });
+    bindUpdate(field.el, () => field.setText(libraryHiddenText(decodeLibraryHidden(current()))));
+    row.classList.add('dp-field-row');
+    row.appendChild(field.el);
+    return row;
+  }
+
+  // The to-do lists the calendar shows, mirroring the device's row: All
+  // lists or the names picked at rest in a dropdown-style box that opens a
+  // dialog with a checkbox for each list this kiosk shows.
+  if (s.key === 'calendar.todo_lists') {
+    const current = () => (state.settings || []).find((o) => o.key === s.key)?.value ?? s.value ?? '[]';
+    const field = choiceBox(calendarTodoText(current()), async () => {
+      const value = await openCalendarTodoPicker(s.title, current());
+      if (value == null) return;
+      await save(value);
+      field.setText(calendarTodoText(current()));
+    });
+    // The names of a pick need the lists, read once the row is drawn.
+    loadTodoLists().then(() => field.setText(calendarTodoText(current())));
+    bindUpdate(field.el, () => field.setText(calendarTodoText(current())));
+    row.classList.add('dp-field-row');
+    row.appendChild(field.el);
+    return row;
+  }
+
   // Show system toast notifications, mirroring the device's row: the
   // toasts shown at rest in a dropdown-style box that opens a checkbox
   // dialog. Stored as a JSON list of the ones turned off.
@@ -636,27 +721,6 @@ export function settingRow(s) {
       field.setText(toastsShownText(decodeToastsHidden(current())));
     });
     bindUpdate(field.el, () => field.setText(toastsShownText(decodeToastsHidden(current()))));
-    row.classList.add('dp-field-row');
-    row.appendChild(field.el);
-    return row;
-  }
-
-  // People under Answer on the Ground Control Voice Match page, mirroring
-  // the device's row: the chosen people by name in a dropdown-style box that
-  // opens a checkbox dialog over everyone enrolled. A JSON list of {id, name}.
-  if (s.key === 'voice_match.people') {
-    const paint = () => { field.setText(peopleText()); field.setIcon(peopleChosen()); };
-    const field = choiceBox(peopleText(), async () => {
-      const value = await openPeoplePicker(s.title);
-      if (value == null) return;
-      await save(value);
-      paint();
-    }, { iconPath: PERSON_ICON });
-    const spec = voiceMatchPeopleSpec();
-    onListLoaded(spec.key, field.el, paint);
-    loadList(spec);
-    bindUpdate(field.el, paint);
-    paint();
     row.classList.add('dp-field-row');
     row.appendChild(field.el);
     return row;
@@ -728,6 +792,16 @@ export function settingRow(s) {
     chev.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"'
       + ' stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
       + '<path d="m9 18 6-6-6-6"/></svg>';
+    // Vision Match > Used in other settings: the setting's value too.
+    const linked = (state.settings || []).find((o) => o.key === s.linksTo);
+    if (linked?.groundControl) {
+      const val = document.createElement('span');
+      val.className = 'link-value';
+      const paint = () => { val.textContent = groundControlValueText(s.linksTo); };
+      paint();
+      row.updateSetting = () => { paint(); return true; };
+      row.appendChild(val);
+    }
     row.appendChild(chev);
     row.addEventListener('click', () => {
       const target = (state.settings || []).find((o) => o.key === s.linksTo);
@@ -737,9 +811,8 @@ export function settingRow(s) {
     return row;
   }
 
-  // Settings > Navigation: the style cards and the Compass layout map,
-  // mirroring the device (compass_settings.dart).
-  if (s.key === 'nav.style') return compassStyleRow(row, s, save);
+  // Settings > Navigation: the Compass layout map, mirroring the device
+  // (compass_settings.dart).
   if (s.key === 'nav.compass_layout') return compassLayoutRow(row, s, save);
 
   // The kiosk menu's rows (issue #1194), picked and arranged in the shared
@@ -803,68 +876,6 @@ export function settingRow(s) {
     controls.append(val, btn);
     row.appendChild(controls);
     return row;
-  }
-
-  // The launcher's apps a locked kiosk offers (issue #1067), mirroring the
-  // device's rows: a switch per launcher app, in the launcher's order.
-  if (s.key === 'kiosk.allowed_apps') {
-    const value = (key) => (state.settings || []).find((o) => o.key === key)?.value;
-    let apps = [];
-    try {
-      if (value('launcher.enabled') === true) apps = JSON.parse(value('launcher.apps') || '[]') || [];
-    } catch (_) {}
-    apps = apps.filter((a) => a && typeof a.package === 'string' && a.package);
-    if (!apps.length) {
-      info.querySelector('.desc').textContent = kioskText('Add apps in Settings > App Launcher first.');
-      return row;
-    }
-    const allowed = () => {
-      try {
-        const list = JSON.parse(value(s.key) ?? s.value ?? '[]');
-        return new Set(Array.isArray(list) ? list : []);
-      } catch (_) { return new Set(); }
-    };
-    const fragment = document.createDocumentFragment();
-    for (const app of apps) {
-      const appRow = document.createElement('div'); appRow.className = 'row';
-      const appInfo = document.createElement('div'); appInfo.className = 'info';
-      appInfo.innerHTML = `<div class="name"></div><div class="desc"></div>`;
-      appInfo.querySelector('.name').textContent = app.label || app.package;
-      appInfo.querySelector('.desc').textContent = app.package;
-      const lbl = document.createElement('label'); lbl.className = 'switch';
-      const cb = document.createElement('input'); cb.type = 'checkbox';
-      const paint = () => { cb.checked = allowed().has(app.package); };
-      paint();
-      cb.addEventListener('change', async () => {
-        const next = allowed();
-        if (cb.checked) next.add(app.package); else next.delete(app.package);
-        const picked = JSON.stringify(apps.map((a) => a.package).filter((p) => next.has(p)));
-        try {
-          const res = await api('/api/settings', { method: 'PATCH', body: JSON.stringify({ [s.key]: picked }) });
-          const out = await res.json().catch(() => null);
-          if (!res.ok || out?.ok !== true || out.rejected?.includes(s.key)) {
-            throw new Error(out?.errors?.[s.key] || out?.error
-              || 'Could not save this setting. Try again.');
-          }
-        } catch (error) {
-          paint();
-          showRowError(appRow, error?.message || 'Could not save this setting. Try again.', null);
-          return;
-        }
-        clearRowError(appRow);
-        const cached = (state.settings || []).find((o) => o.key === s.key);
-        if (cached) cached.value = picked;
-        paint();
-      });
-      const sl = document.createElement('span'); sl.className = 'slider';
-      lbl.append(cb, sl);
-      appRow.append(appInfo, lbl);
-      // Every app's row repaints when the list changes elsewhere.
-      appRow.dataset.key = s.key;
-      appRow.updateSetting = () => { paint(); return true; };
-      fragment.appendChild(appRow);
-    }
-    return fragment;
   }
 
   if (s.key === 'esphome.excluded_entities') {
@@ -1018,7 +1029,7 @@ export function settingRow(s) {
       brightLine.style.cssText = 'display:flex; align-items:center; gap:10px;';
       const rng = document.createElement('input');
       rng.type = 'range'; rng.className = 'range';
-      rng.min = '0'; rng.max = '100'; rng.step = '5';
+      rng.min = '0'; rng.max = '100'; rng.step = '1';
       rng.value = String(Math.round((hasLevel ? start.brightness : globalLevel) * 100));
       rng.style.cssText = 'flex:1;';
       const pct = document.createElement('span');
@@ -1063,8 +1074,8 @@ export function settingRow(s) {
       offLine.style.cssText = 'display:flex; align-items:center; gap:10px;';
       const offRng = document.createElement('input');
       offRng.type = 'range'; offRng.className = 'range';
-      offRng.min = '0'; offRng.max = '60'; offRng.step = '1';
-      offRng.value = String(hasOff ? Math.min(60, Math.max(0, start.screen_off)) : globalOff);
+      offRng.min = '0'; offRng.max = '120'; offRng.step = '1';
+      offRng.value = String(hasOff ? Math.min(120, Math.max(0, start.screen_off)) : globalOff);
       offRng.style.cssText = 'flex:1;';
       const offLabel = document.createElement('span');
       offLabel.className = 'device';
@@ -1293,7 +1304,8 @@ export function settingRow(s) {
       alarm: { color: '250,250,250', scale: 0, font: 'default',
         font_weight: 'default' },
       calendar: { color: '250,250,250', scale: 0, font: 'default',
-        font_weight: 'default', count: 3, days: 1, all_day: true, dots: false },
+        font_weight: 'default', count: 3, days: 1, all_day: true, dots: false,
+        events: true, todos: false },
     };
     // The typeface and weight pickers, the clock screensaver's vocabulary
     // (kept with definitions.dart) behind a Default that follows the
@@ -1457,6 +1469,7 @@ export function settingRow(s) {
           return;
         }
         // Up next: how many coming events it lists, how many days ahead,
+        // whether it lists calendar events, adds the to-do line or both,
         // whether all-day events count and whether the pictures give way to
         // the colored dots.
         if (type === 'calendar') {
@@ -1495,11 +1508,24 @@ export function settingRow(s) {
           daysLabel.className = 'desc';
           daysLabel.textContent = t('calendarWidgetDays');
           daysField.append(daysLabel, days);
+          // What it lists. One of the two stays on: switching the last one
+          // off switches the other on.
+          refs.events = cameraToggle(t('calendarWidgetShowEvents'),
+            config.events !== false || config.todos !== true);
+          refs.todos = cameraToggle(t('calendarWidgetShowTodos'), config.todos === true,
+            t('calendarWidgetShowTodosHint'));
+          refs.events.input.addEventListener('change', () => {
+            if (!refs.events.input.checked) refs.todos.input.checked = true;
+          });
+          refs.todos.input.addEventListener('change', () => {
+            if (!refs.todos.input.checked) refs.events.input.checked = true;
+          });
           refs.allDay = cameraToggle(t('calendarWidgetAllDay'), config.all_day !== false);
           refs.dots = cameraToggle(t('calendarWidgetDots'), config.dots === true,
             t('calendarWidgetDotsHint'));
           typeBlock.append(refs.color.wrap, refs.scale.wrap, refs.font.wrap,
-            refs.weight.wrap, countField, daysField, refs.allDay.wrap, refs.dots.wrap);
+            refs.weight.wrap, countField, daysField, refs.events.wrap, refs.todos.wrap,
+            refs.allDay.wrap, refs.dots.wrap);
           return;
         }
         // Weather forecast: the Weather widget's entity picker, then how
@@ -1581,8 +1607,19 @@ export function settingRow(s) {
               entityField.setValue(out.id);
               refs.label.input.placeholder = config.name;
               valueBox.el.disabled = false;
+              fitToEntity();
             },
           });
+          // An image entity shows its picture, which has no value to pick,
+          // to compare with or to put an icon beside. Kept with
+          // entityWidgetShowsPicture in screensaver_widgets.dart.
+          const fitToEntity = () => {
+            const picture = (config.entity || '').trim().startsWith('image.');
+            for (const el of [refs.attribute.wrap, refs.states.wrap,
+              refs.showIcon.wrap, refs.showName.wrap.querySelector('.desc')]) {
+              el.style.display = picture ? 'none' : '';
+            }
+          };
           refs.entity = { wrap: formField(screensaverText('Entity'), entityField.el) };
           // What the widget displays: the state (the default) or one of
           // the entity's attributes, from the value step.
@@ -1603,7 +1640,7 @@ export function settingRow(s) {
             input.style.maxWidth = 'none';
             const hint = document.createElement('span');
             hint.className = 'desc';
-            hint.textContent = screensaverText('Show the widget only when its value is one of these, separated by commas. Leave empty to always show it.');
+            hint.textContent = screensaverText('Show the widget only when its value is one of these, separated by commas. Prefix a value with ! to hide it instead. Leave empty to always show it.');
             wrap.append(title, hint, input);
             return { wrap, input };
           })();
@@ -1630,6 +1667,7 @@ export function settingRow(s) {
           typeBlock.append(refs.entity.wrap, refs.label.wrap,
             refs.attribute.wrap, refs.states.wrap, refs.color.wrap, refs.scale.wrap,
             refs.font.wrap, refs.weight.wrap, refs.showName.wrap, refs.showIcon.wrap);
+          fitToEntity();
           return;
         }
         // Weather: the entity everything is read from, then the line
@@ -1740,7 +1778,9 @@ export function settingRow(s) {
               count: Number(refs.count?.value) || 3,
               days: Number(refs.days?.value) || 1,
               all_day: refs.allDay.input.checked,
-              dots: refs.dots.input.checked };
+              dots: refs.dots.input.checked,
+              events: refs.events.input.checked,
+              todos: refs.todos.input.checked };
           } else if (type === 'entity') {
             if (!config.entity) return { ok: false, error: screensaverText('Pick an entity.') };
             entryConfig = { entity: config.entity,
@@ -1882,7 +1922,9 @@ export function settingRow(s) {
         list.appendChild(pickListRow({
           value: entity.entity_id,
           name: entity.custom_name || entity.name || null,
-          detail: entity.attribute || null,
+          // The attribute it displays and the tap action, whichever are set.
+          detail: [entity.attribute, entity.action?.type ? describeGestureAction(entity.action) : '']
+            .filter(Boolean).join(' · ') || null,
           trailing: [up, down, remove],
           onClick: async () => { if (await glanceEntityEditor(entity)) persist(); },
         }));
@@ -1907,6 +1949,8 @@ export function settingRow(s) {
     };
     paint();
     loadEntityList();
+    // A plugin's tap action shows the plugin's current names once they load.
+    if (chosen.some((e) => e.action?.type === 'plugin_action')) loadPluginActionNames().then(paint);
     return list;
   }
 
@@ -2199,6 +2243,12 @@ export function settingRow(s) {
       });
     };
     fill();
+    // An unplugged display says so in place of the description (issue
+    // #1942), mirroring the device's row.
+    if (s.key === 'launcher.display' && s.notice) {
+      const desc = info.querySelector('.desc');
+      if (desc) desc.textContent = launcherText(s.notice);
+    }
     sel.addEventListener('change', () => save(sel.value));
     row.appendChild(sel);
     bindUpdate(sel, () => { sel.value = s.value ?? ''; });

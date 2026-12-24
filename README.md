@@ -9,10 +9,10 @@
 </h1>
 
 <p align="center">
-<img src="https://img.shields.io/github/stars/jxlarrea/kiosk-satellite?style=for-the-badge&label=Stars&color=d6a102" alt="Stars">
-<a href="https://github.com/jxlarrea/kiosk-satellite/releases"><img src="https://img.shields.io/github/downloads/jxlarrea/kiosk-satellite/total?style=for-the-badge&label=Downloads&color=e8604c" alt="Downloads"></a>
-<a href="https://github.com/jxlarrea/kiosk-satellite/releases/latest"><img src="https://shields.io/github/v/release/jxlarrea/kiosk-satellite?style=for-the-badge&color=5da3a6" alt="version"></a>
-<a href="https://github.com/jxlarrea/kiosk-satellite/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/jxlarrea/kiosk-satellite/release.yml?style=for-the-badge&label=Build&color=3fbf5f" alt="Build"></a>
+<a href="https://github.com/jxlarrea/kiosk-satellite/stargazers"><img src="https://kiosksatellite.com/badges/stars.svg" alt="Stars"></a>
+<a href="https://github.com/jxlarrea/kiosk-satellite/releases"><img src="https://kiosksatellite.com/badges/downloads.svg" alt="Downloads"></a>
+<a href="https://github.com/jxlarrea/kiosk-satellite/releases/latest"><img src="https://kiosksatellite.com/badges/release.svg" alt="version"></a>
+<a href="https://github.com/jxlarrea/kiosk-satellite/actions/workflows/release.yml"><img src="https://kiosksatellite.com/badges/build.svg" alt="Build"></a>
 </p>
 
 <p align="center">
@@ -25,11 +25,11 @@
 </p>
 
 <p align="center">
-  <a href="https://kiosksatellite.com/download/">Download</a> · <a href="https://kiosksatellite.com/#get-started">Get started</a> · <a href="https://kiosksatellite.com/docs/">Documentation</a>
+  <a href="https://kiosksatellite.com/download/">Download</a> · <a href="https://kiosksatellite.com/#get-started">Get started</a> · <a href="https://kiosksatellite.com/docs/">Docs</a> · <a href="https://github.com/jxlarrea/kiosk-satellite-ground-control">Ground Control</a>
 </p>
 
 <p align="center">
-  <img src="assets/ks-demo-lossy.gif" alt="Kiosk Satellite running on a Home Assistant display" width="650" />
+  <img src="assets/ks-demo.webp" alt="Kiosk Satellite running on a Home Assistant display" width="650" />
 </p>
 
 ## Features
@@ -41,6 +41,8 @@
 </p>
 
 &bull; **Dashboard performance:** Optional [optimizations](https://kiosksatellite.com/docs/optimizations/) reduce unnecessary dashboard updates and pause rendering during screensavers to lower CPU and GPU usage on older devices. Voice and the Home Assistant connection stay active.
+
+&bull; **[Native dashboards](https://kiosksatellite.com/docs/native-dashboards/):** Dashboards drawn directly by Kiosk Satellite with no WebView in between, so they open fast and scroll smoothly, even on an Echo Show 5. Start from a template filled with your own entities, then change it in the editor on the kiosk or in the remote admin. Skins and cards from [plugins](https://kiosksatellite.com/docs/plugins/) give them a look of their own.
 
 &bull; **[Music playback](https://kiosksatellite.com/docs/sendspin/):** Synchronized Music Assistant audio through Sendspin, AirPlay from an iPhone, iPad or Mac and the option to follow a Home Assistant or Sonos player. The full-screen Now Playing view shows album art, playback controls and supported lyrics, and the [Music Library](https://kiosksatellite.com/docs/music-library/) browses Music Assistant, Home Assistant or Sonos and plays on any speaker.
 
@@ -74,6 +76,10 @@
 
 &bull; **Calendar:** Show your Home Assistant calendars as a family [calendar](https://kiosksatellite.com/docs/calendar/) with Day, Week, Month and Schedule views. Each person gets a color, and an event shared by several people is split between their colors.
 
+&bull; **To-do:** Show your Home Assistant [to-do lists](https://kiosksatellite.com/docs/todo/) on the kiosk and on native dashboard cards. Check items off, add new ones, set due dates and see what is due today across every list.
+
+&bull; **Users & Roles:** Give each person in the home their own [user profile and role](https://kiosksatellite.com/docs/users/) with a personal dashboard, PIN, Home Assistant and Music Assistant sessions, personal calendar, to-do list and playlist and automatic profile switching with Vision Match or Voice Match. See [User customization](https://kiosksatellite.com/docs/user-customization/) for household setup examples.
+
 <p align="center">
   <a href="assets/screenshots/calendar-day.png"><img src="assets/screenshots/calendar-day.png" alt="Calendar Days" width="320" /></a>
   <a href="assets/screenshots/calendar_schedule.png"><img src="assets/screenshots/calendar_schedule.png" alt="Calendar Schedule" width="320" /></a>
@@ -88,6 +94,22 @@ Also built in: [PIN-protected kiosk mode](https://kiosksatellite.com/docs/kiosk/
 <p align="center">
   <a href="assets/screenshots/now-playing.png"><img src="assets/screenshots/now-playing.png" alt="Now Playing with album artwork and music controls" width="320" /></a>
   <a href="assets/screenshots/camera-1.png"><img src="assets/screenshots/camera-1.png" alt="Live camera feeds in Kiosk Satellite" width="320" /></a>
+</p>
+
+## Ground Control
+
+[Ground Control](https://github.com/jxlarrea/kiosk-satellite-ground-control) is a companion service for Kiosk Satellite. It runs on a computer or server in your home and handles the voice and vision processing that kiosks don't have the computing power for. Install it as a Home Assistant app or run it in Docker on CPU (ARM and AMD64) or GPU (CUDA, OpenVINO and Vulkan).
+
+Kiosk Satellite Ground Control includes these two components:
+
+&bull; **[Voice Match](https://kiosksatellite.com/docs/voice-match/):** Speaker recognition, plus trimming and isolation that leave only the voice of the person who said the wake word, even when a TV or another person talks over them.
+
+https://github.com/user-attachments/assets/4485f1fc-af2a-4d17-a7de-2b0b3ebe7f3f
+
+&bull; **[Vision Match](https://kiosksatellite.com/docs/vision-match/):** Face Detection, Hand Gestures and Face Recognition on the kiosk's camera frames.
+
+<p align="center">
+  <img src="assets/vision-match-demo-lossy.gif" alt="Vision Match recognizing a face on a Kiosk Satellite dashboard" width="650" />
 </p>
 
 ## Get started
@@ -110,11 +132,13 @@ For voice control, leave Voice Satellite on in the setup wizard, then add the ki
 <summary><strong>All guides and API references</strong></summary>
 <p></p>
   
-&bull; **Display:** [Screen settings](https://kiosksatellite.com/docs/screen/), [custom pages](https://kiosksatellite.com/docs/custom-pages/), [screensavers](https://kiosksatellite.com/docs/screensavers/), [Immich](https://kiosksatellite.com/docs/immich/) and [At a Glance widgets](https://kiosksatellite.com/docs/at-a-glance/).
+&bull; **Display:** [Screen settings](https://kiosksatellite.com/docs/screen/), [Compass navigation](https://kiosksatellite.com/docs/navigation/), [Quick Controls](https://kiosksatellite.com/docs/drawer-menu/), [native dashboards](https://kiosksatellite.com/docs/native-dashboards/), [custom pages](https://kiosksatellite.com/docs/custom-pages/), [screensavers](https://kiosksatellite.com/docs/screensavers/), [Immich](https://kiosksatellite.com/docs/immich/) and [At a Glance widgets](https://kiosksatellite.com/docs/at-a-glance/).
 
-&bull; **Voice and media:** [Voice Satellite](https://kiosksatellite.com/docs/voice-satellite/), [microphone](https://kiosksatellite.com/docs/microphone/), [media player](https://kiosksatellite.com/docs/sendspin/), [camera views](https://kiosksatellite.com/docs/cameras/), [device camera](https://kiosksatellite.com/docs/camera/), [intercom](https://kiosksatellite.com/docs/intercom/) and [DLNA](https://kiosksatellite.com/docs/dlna/).
+&bull; **Household:** [Users & Roles](https://kiosksatellite.com/docs/users/), [user customization](https://kiosksatellite.com/docs/user-customization/), [intercom](https://kiosksatellite.com/docs/intercom/), [calendar](https://kiosksatellite.com/docs/calendar/), [to-do lists](https://kiosksatellite.com/docs/todo/), [alarms](https://kiosksatellite.com/docs/alarms/) and [timers](https://kiosksatellite.com/docs/timers/).
 
-&bull; **Kiosk setup:** [Lockdown](https://kiosksatellite.com/docs/kiosk/), [home launcher](https://kiosksatellite.com/docs/home-launcher/), [gestures](https://kiosksatellite.com/docs/gestures/), [LED control](https://kiosksatellite.com/docs/led-control/), [alarms](https://kiosksatellite.com/docs/alarms/), [optimizations](https://kiosksatellite.com/docs/optimizations/), [permissions](https://kiosksatellite.com/docs/permissions/), [Shizuku](https://kiosksatellite.com/docs/shizuku/) and [updates](https://kiosksatellite.com/docs/updates/).
+&bull; **Voice and media:** [Voice Satellite](https://kiosksatellite.com/docs/voice-satellite/), [Ground Control](https://kiosksatellite.com/docs/ground-control/), [Voice Match](https://kiosksatellite.com/docs/voice-match/), [Vision Match](https://kiosksatellite.com/docs/vision-match/), [microphone](https://kiosksatellite.com/docs/microphone/), [media player](https://kiosksatellite.com/docs/sendspin/), [Music Library](https://kiosksatellite.com/docs/music-library/), [camera views](https://kiosksatellite.com/docs/cameras/), [device camera](https://kiosksatellite.com/docs/camera/) and [DLNA](https://kiosksatellite.com/docs/dlna/).
+
+&bull; **Kiosk setup:** [Lockdown](https://kiosksatellite.com/docs/kiosk/), [home launcher](https://kiosksatellite.com/docs/home-launcher/), [gestures](https://kiosksatellite.com/docs/gestures/), [LED control](https://kiosksatellite.com/docs/led-control/), [optimizations](https://kiosksatellite.com/docs/optimizations/), [battery saver](https://kiosksatellite.com/docs/battery-saver/), [permissions](https://kiosksatellite.com/docs/permissions/), [Shizuku](https://kiosksatellite.com/docs/shizuku/) and [updates](https://kiosksatellite.com/docs/updates/).
 
 &bull; **Automation and management:** [ESPHome](https://kiosksatellite.com/docs/esphome/), [fleet management](https://kiosksatellite.com/docs/fleet/), [Remote API](https://kiosksatellite.com/docs/remote-api/), [TLS encryption](https://kiosksatellite.com/docs/tls/) and [JavaScript API](https://kiosksatellite.com/docs/js-api/).
 

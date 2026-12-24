@@ -95,6 +95,8 @@ export const kioskTextMessageIds = {
   "Turn hold mode on or off.": "settingKioskAllowHoldDescription",
   "Lockdown Mode": "settingKioskAllowLockdownTitle",
   "Lock the screen until the exit gesture or a remote unlock.": "settingKioskAllowLockdownDescription",
+  "Battery Saver Mode": "settingKioskAllowBatterySaverTitle",
+  "Turn Battery Saver Mode on or off.": "settingKioskAllowBatterySaverDescription",
   "Theme picker": "settingKioskAllowThemeTitle",
   "Switch between the light and dark themes.": "settingKioskAllowThemeDescription",
   "Apps": "settingKioskAllowAppsTitle",
@@ -153,7 +155,7 @@ export const kioskTextMessageIds = {
   "Downloading": "kioskDownloading",
   "Open": "kioskOpen",
   "Tip": "kioskTip",
-  "Swipe from the left edge to open the menu.": "kioskMenuHint",
+  "Swipe right to open Quick Controls.": "kioskMenuHint",
   "Unknown kiosk link": "kioskUnknownLink",
   "Could not open the app": "kioskOpenAppFailed",
   "Android System WebView is not installed": "kioskWebViewMissing",
@@ -165,5 +167,11 @@ export const kioskTextMessageIds = {
   "This tablet's DuraSpeed keeps the dashboard's renderer from starting, and some tablets give it no settings page. Turn it off once over adb, then restart Kiosk Satellite:": "kioskDuraSpeedBlockingHelp",
   "Allowed Apps": "settingKioskAllowedAppsTitle",
   "The launcher apps offered while kiosk mode is on.": "settingKioskAllowedAppsDescription",
-  "Add apps in Settings > App Launcher first.": "kioskAllowedAppsEmpty"
+  "Add apps in Settings > App Launcher first.": "kioskAllowedAppsEmpty",
+  "Ground Control Vision Match": "kioskGroundControlVisionMatch",
+  "Allow Quick Controls while locked": "settingKioskAllowQuickControlsLockedTitle",
+  "Allow swiping to Quick Controls without the exit gesture or PIN, limited to the active user's role permissions.": "settingKioskAllowQuickControlsLockedDesc",
+  "Fast taps anywhere unlock Quick Controls (or open Settings when Quick Controls is not in the layout), after the PIN if one is set. Hold variants need the last tap held down. When disabled, only the remote admin can reach settings.": "settingKioskExitGestureDescQc",
+  "Asked after the exit gesture before unlocking Quick Controls or Settings. Leave empty for no PIN.": "settingKioskPinDescQc",
+  "Turns Lockdown Mode off after this long when it is started from Quick Controls. Set to 0 to stay locked.": "settingLockdownAutoUnlockDescQc"
 };

@@ -16,10 +16,14 @@ import 'plugin_directory.dart';
 import 'plugin_players.dart';
 import 'plugin_repository.dart';
 import '../home_assistant/plugin_ha_socket.dart';
+import '../native_dashboards/dashboard_media.dart';
+import '../native_dashboards/plugin_cards.dart';
 import '../sendspin/plugin_ma_socket.dart';
 import '../settings/definitions.dart' as defs;
 import 'plugin_camera.dart';
 import 'plugin_host_api.dart';
+import 'plugin_microphone.dart';
+import 'plugin_views.dart';
 
 class PluginWindow {
   const PluginWindow({
@@ -72,6 +76,7 @@ class PluginNativeOverlay {
     this.enter = 'none',
     this.exit = 'none',
     this.duration = const Duration(milliseconds: 200),
+    this.opaque = false,
     this.measured,
   });
 
@@ -104,6 +109,11 @@ class PluginNativeOverlay {
   final String enter;
   final String exit;
   final Duration duration;
+
+  /// The plugin says its view hides everything under it: a full screen
+  /// overlay whose every pixel is opaque. Under a voice skin's, the
+  /// dashboard leaves the frame ([PluginManager.voiceSkinCovers]).
+  final bool opaque;
   final Size? measured;
 
   /// A replaced overlay is a new view, so the generation is part of it. Each
@@ -111,6 +121,10 @@ class PluginNativeOverlay {
   String get id => '$pluginId/$session/$key/$generation';
 
   bool get wraps => width == wrap || height == wrap;
+
+  /// Fills the kiosk area from edge to edge.
+  bool get fullScreen =>
+      width == fill && height == fill && insets == EdgeInsets.zero;
 
   PluginNativeOverlay withMeasured(Size size) => PluginNativeOverlay(
     pluginId: pluginId,
@@ -130,6 +144,7 @@ class PluginNativeOverlay {
     enter: enter,
     exit: exit,
     duration: duration,
+    opaque: opaque,
     measured: size,
   );
 }
@@ -152,7 +167,9 @@ class PluginManager extends Manager implements FleetPluginHost {
     PluginRepository? repository,
     PluginDirectory? directory,
   }) : repository = repository ?? PluginRepository(),
-       directory = directory ?? PluginDirectory();
+       directory = directory ?? PluginDirectory() {
+    overlays.addListener(_pruneOpaqueOverlays);
+  }
 
   final PluginRepository repository;
   final PluginDirectory directory;
@@ -160,6 +177,10 @@ class PluginManager extends Manager implements FleetPluginHost {
   /// The running Kiosk Satellite release, which Browse plugins compares
   /// with each listed plugin's minAppVersion.
   String Function() appVersion = () => '';
+  bool _initialized = false;
+  bool get initialized => _initialized;
+  PluginViewsManager? views;
+  void Function(Map<Object?, Object?>)? onNativeViewTouchHint;
   List<Map<String, Object?>> _entities = [];
   final _runtimeEntities = <String, List<Map<String, Object?>>>{};
   static const maxZipBytes = PluginRepository.maxPackageBytes;
@@ -202,6 +223,12 @@ class PluginManager extends Manager implements FleetPluginHost {
     return renderer?['view'] == true && renderer?['touch'] == true;
   }
 
+  /// Whether an alarm rings on [mode] instead of on its own view: a native
+  /// renderer published with touch and alarms, which draws the ring and
+  /// its Snooze and Stop itself (issue #1794).
+  bool screensaverAlarms(String mode) =>
+      screensaverTouch(mode) && screensavers.value[mode]?['alarms'] == true;
+
   /// Enabled plugins that offer a voice skin, by the Skin setting's value.
   /// A disabled plugin cannot draw its skin, so it is not offered.
   Map<String, String> get voiceSkinOptions => {
@@ -220,6 +247,28 @@ class PluginManager extends Manager implements FleetPluginHost {
   /// none. It need not be running.
   Future<Uint8List?> voiceSkinThumbnail(String id) =>
       _picture('voiceSkinThumbnail', id);
+
+  /// A file of plugin [id]'s package that its dashboard skins read: the
+  /// skin file, a font or an image. The plugin must be on.
+  Future<Uint8List?> dashboardAsset(String id, String name) => channel
+      .invokeMethod<Uint8List>('dashboardAsset', {'id': id, 'name': name})
+      .timeout(const Duration(seconds: 10));
+
+  /// Plugins that are on and bring native dashboard skins, cards, templates
+  /// or declarative full-screen views, as installed lists them with their manifests.
+  List<Map<String, Object?>> get dashboardSkinPlugins => [
+    for (final plugin in installed.value)
+      if (enabled.value &&
+          plugin['enabled'] == true &&
+          (plugin['capabilities'] as List? ?? const []).any(
+            (c) =>
+                c == 'dashboard.skin' ||
+                c == 'dashboard.card' ||
+                c == 'dashboard.template' ||
+                c == 'view',
+          ))
+        plugin.cast<String, Object?>(),
+  ];
 
   /// The icon an installed plugin names in its manifest, or null for none.
   /// It need not be running.
@@ -262,6 +311,22 @@ class PluginManager extends Manager implements FleetPluginHost {
             (p['capabilities'] as List? ?? const []).contains('voice.skin'),
       );
 
+  /// Whether the plugin skin [skin] hides the screen under a full screen
+  /// turn: the plugin runs and one of its overlays in the voice overlay's
+  /// slot is full screen, declared opaque and on screen in full
+  /// ([opaqueOverlaysShown]). An overlay that is hidden, replaced or closed
+  /// leaves [overlays] at once, so this turns false as its exit starts.
+  bool voiceSkinCovers(String skin) =>
+      voiceSkinRunning(skin) &&
+      overlays.value.any(
+        (o) =>
+            skin == 'plugin:${o.pluginId}' &&
+            o.opaque &&
+            o.fullScreen &&
+            o.layer == PluginOverlayLayer.top &&
+            opaqueOverlaysShown.value.contains(o.id),
+      );
+
   final windows = ValueNotifier<List<PluginWindow>>(const []);
   // Bottom to top across plugins: a new or replaced overlay goes on top.
   final overlays = ValueNotifier<List<PluginNativeOverlay>>(const []);
@@ -269,6 +334,44 @@ class PluginManager extends Manager implements FleetPluginHost {
   // to the old Activity. A new epoch rebuilds every overlay view on the new
   // one, so plugins get a live context and the old Activity can go.
   final overlayEpoch = ValueNotifier<int>(0);
+
+  /// The platform views of opaque overlays that have drawn a frame, by
+  /// platform view id. Native reports the first frame of each.
+  final overlayViewsDrawn = ValueNotifier<Set<int>>(const {});
+
+  /// The opaque overlays on screen in full, by [PluginNativeOverlay.id]:
+  /// the view has drawn, the enter transition has ended and the layer
+  /// shows. The overlay's widget reports it.
+  final opaqueOverlaysShown = ValueNotifier<Set<String>>(const {});
+
+  void setOpaqueOverlayShown(String id, bool shown) {
+    if (_disposed || opaqueOverlaysShown.value.contains(id) == shown) return;
+    opaqueOverlaysShown.value = shown
+        ? {...opaqueOverlaysShown.value, id}
+        : opaqueOverlaysShown.value.difference({id});
+  }
+
+  /// The platform view [view] is gone.
+  void forgetOverlayView(int view) {
+    if (_disposed || !overlayViewsDrawn.value.contains(view)) return;
+    overlayViewsDrawn.value = overlayViewsDrawn.value.difference({view});
+  }
+
+  /// Overlays that left take their reports with them, whatever their
+  /// widgets got to say.
+  void _pruneOpaqueOverlays() {
+    final live = {
+      for (final overlay in overlays.value)
+        if (overlay.opaque) overlay.id,
+    };
+    final shown = opaqueOverlaysShown.value.intersection(live);
+    if (shown.length != opaqueOverlaysShown.value.length) {
+      opaqueOverlaysShown.value = shown;
+    }
+    if (live.isEmpty && overlayViewsDrawn.value.isNotEmpty) {
+      overlayViewsDrawn.value = const {};
+    }
+  }
 
   /// The space running plugins asked the dashboard to keep clear, in dp:
   /// the largest per edge. Zero when none asked.
@@ -355,9 +458,25 @@ class PluginManager extends Manager implements FleetPluginHost {
   /// before [init].
   PluginScreensaverFeed? screensaverFeed;
 
+  /// The player Now Playing shows, for getNowPlaying, the queue and the
+  /// player controls.
+  DashboardMedia? player;
+
+  /// The calendars of Settings > Calendar, for getCalendars. Set by the
+  /// app container before [init].
+  PluginCalendarFeed? calendar;
+
+  /// Home Assistant's to-do lists, for getTodoLists. Set by the app
+  /// container before [init].
+  PluginTodoFeed? todo;
+
   /// The device camera for the camera and barcode capabilities. Set by the
   /// app container before [init].
   PluginCamera? camera;
+
+  /// The shared microphone for the microphone capability. Set by the app
+  /// container before [init].
+  PluginMicrophone? microphone;
 
   List<Map<String, Object?>> get actions => [
     for (final plugin in installed.value)
@@ -422,6 +541,7 @@ class PluginManager extends Manager implements FleetPluginHost {
 
   @override
   Future<void> init() async {
+    cardTextureHost = _ChannelCardTextures();
     for (final listenable in [
       installed,
       readings,
@@ -486,11 +606,22 @@ class PluginManager extends Manager implements FleetPluginHost {
     installed.addListener(publishTiles);
     enabled.addListener(publishTiles);
     _attachSub = bus.on<ActivityAttached>().listen((_) {
-      if (!_disposed && overlays.value.isNotEmpty) overlayEpoch.value++;
+      if (!_disposed &&
+          (overlays.value.isNotEmpty ||
+              (views?.hasActiveNativeView ?? false))) {
+        overlayEpoch.value++;
+      }
     });
     camera?.notifyClosed = (args) => unawaited(
       channel.invokeMethod<void>('cameraClosed', args).catchError((_) {}),
     );
+    microphone?.notifyClosed = (args) => unawaited(
+      channel.invokeMethod<void>('microphoneClosed', args).catchError((_) {}),
+    );
+    microphone?.notifyPaused = (args) => unawaited(
+      channel.invokeMethod<void>('microphonePaused', args).catchError((_) {}),
+    );
+    await microphone?.init();
     _hostReads = PluginHostApi(
       commands,
       bus,
@@ -500,6 +631,9 @@ class PluginManager extends Manager implements FleetPluginHost {
       voice: voice,
       screensaverModes: screensaverModes,
       screensaver: screensaverFeed,
+      player: player,
+      calendar: calendar,
+      todo: todo,
     );
     channel.setMethodCallHandler((call) async {
       if (_disposed) return null;
@@ -512,6 +646,11 @@ class PluginManager extends Manager implements FleetPluginHost {
           _setStatusTiles(data['id'] as String, const []);
           _setEntities(data['id'] as String, const []);
           _setOverlays(data['id'] as String, const []);
+          views?.setNativeViews(
+            data['id'] as String,
+            data['session'] as String,
+            const [],
+          );
           _setContentInsets(data['id'] as String, null);
           _setSetup(data['id'] as String, null);
           _setPlayers(data['id'] as String, '', const []);
@@ -525,13 +664,17 @@ class PluginManager extends Manager implements FleetPluginHost {
           // First, so a screensaver mode the plugin held lets go before its
           // renderers do, instead of showing black in between.
           _hostReads.close(call.arguments as Map);
+          microphone?.close(data);
           if (_runtimeSessions[data['id']] == data['session']) {
             _runtimeSessions.remove(data['id']);
             _setScreensavers(data['id'] as String, const []);
             _setCharts(data['id'] as String, const []);
+            pluginCardData.set(data['id'] as String, const {});
+            setPluginCardRenderers(data['id'] as String, const []);
             _setStatusTiles(data['id'] as String, const []);
             _setEntities(data['id'] as String, const []);
             _setOverlays(data['id'] as String, const []);
+            views?.clearPluginSession(data['id'] as String);
             _setContentInsets(data['id'] as String, null);
             _setSetup(data['id'] as String, null);
             _setPlayers(data['id'] as String, '', const []);
@@ -547,6 +690,12 @@ class PluginManager extends Manager implements FleetPluginHost {
               {'ok': false, 'error': 'unavailable'};
         case 'barcodeCancel':
           camera?.cancelScan(call.arguments as Map);
+        case 'microphoneOpen':
+          return microphone == null
+              ? 'microphone_failed'
+              : await microphone!.open(call.arguments as Map);
+        case 'microphoneClose':
+          microphone?.close(call.arguments as Map);
         case 'hostSubscription':
           _hostReads.subscription(call.arguments as Map);
         case 'hostCommand':
@@ -574,6 +723,24 @@ class PluginManager extends Manager implements FleetPluginHost {
           if (_runtimeSessions[data['id']] == data['session'] &&
               data['session'] != null) {
             _setCharts(data['id'] as String, data['charts'] as List);
+          }
+        case 'cardRenderers':
+          final data = call.arguments as Map;
+          if (_runtimeSessions[data['id']] == data['session'] &&
+              data['session'] != null) {
+            setPluginCardRenderers(
+              data['id'] as String,
+              (data['keys'] as List? ?? const []).whereType<String>(),
+            );
+          }
+        case 'cardData':
+          final data = call.arguments as Map;
+          if (_runtimeSessions[data['id']] == data['session'] &&
+              data['session'] != null) {
+            pluginCardData.set(
+              data['id'] as String,
+              (data['data'] as Map? ?? const {}).cast<String, Object?>(),
+            );
           }
         case 'statusTiles':
           final data = call.arguments as Map;
@@ -676,6 +843,22 @@ class PluginManager extends Manager implements FleetPluginHost {
               data['session'] != null) {
             _setOverlays(data['id'] as String, data['overlays'] as List);
           }
+        case 'pluginViews':
+          final data = call.arguments as Map;
+          if (_runtimeSessions[data['id']] == data['session'] &&
+              data['session'] != null) {
+            views?.setNativeViews(
+              data['id'] as String,
+              data['session'] as String,
+              (data['views'] as List? ?? const []).cast<Object?>(),
+            );
+          }
+        case 'viewHeader':
+          views?.onNativeHeader(call.arguments as Map);
+        case 'viewClose':
+          views?.onNativeClose(call.arguments as Map);
+        case 'viewTouch':
+          onNativeViewTouchHint?.call(call.arguments as Map);
         case 'overlaySize':
           final data = call.arguments as Map;
           final id =
@@ -689,6 +872,12 @@ class PluginManager extends Manager implements FleetPluginHost {
               for (final overlay in overlays.value)
                 overlay.id == id ? overlay.withMeasured(size) : overlay,
             ];
+          }
+        case 'overlayDrawn':
+          final view = ((call.arguments as Map)['view'] as num).toInt();
+          // A frame from an overlay that has left since says nothing.
+          if (overlays.value.any((overlay) => overlay.opaque)) {
+            overlayViewsDrawn.value = {...overlayViewsDrawn.value, view};
           }
         case 'shizukuState':
           shizuku.value = Map<String, Object?>.from(call.arguments as Map);
@@ -743,6 +932,13 @@ class PluginManager extends Manager implements FleetPluginHost {
       );
     }
 
+    register(
+      'dashboardTextureStats',
+      'How each texture card draws: its plugin and renderer, size, frames '
+          'in the last second, frame time and the CPU share it keeps to.',
+      (_) async => await channel.invokeMethod('cardTextureStats'),
+      const {},
+    );
     register(
       'getPluginVoiceSkinThumbnail',
       'Read the picture a plugin voice skin shows in the Skin picker.',
@@ -962,6 +1158,18 @@ class PluginManager extends Manager implements FleetPluginHost {
       );
     }
     register(
+      'getPluginStorage',
+      'Read what a plugin keeps in its own storage: exists, bytes and files. exists is false until the plugin first asks for its storage directory.',
+      (p) => storage(p['id'] as String? ?? ''),
+      const {'id': 'Plugin ID'},
+    );
+    register(
+      'clearPluginStorage',
+      'Delete the files a plugin keeps in its own storage. A running plugin stops and starts again without them. Answers with the storage after.',
+      (p) => clearStorage(p['id'] as String? ?? ''),
+      const {'id': 'Plugin ID'},
+    );
+    register(
       'configurePlugin',
       'Save validated plugin settings.',
       (p) => update('configure', p),
@@ -973,26 +1181,48 @@ class PluginManager extends Manager implements FleetPluginHost {
     );
     register(
       'searchIcons',
-      'Find Material Design Icons by name, with their SVG paths, for icon settings.',
+      'Find icons by name, with their SVG paths on a 24 by 24 grid, for icon settings: Material Design Icons and the icon sets Home Assistant loads.',
       (p) async {
         final names = p['names'];
+        final set = p['set'];
         final picked = names is List
             ? [for (final name in names.take(100)) '$name']
             : await MdiIcons.search(
                 '${p['query'] ?? ''}',
                 limit: ((p['limit'] as num?)?.toInt() ?? 60).clamp(1, 200),
+                set: set is String && set.isNotEmpty ? set : null,
               );
         final paths = await MdiIcons.paths(picked);
         return [
           for (final name in picked.map(MdiIcons.normalize))
-            if (paths[name] != null) {'name': 'mdi:$name', 'path': paths[name]},
+            if (paths[name] != null)
+              {'name': MdiIcons.full(name), 'path': paths[name]},
         ];
       },
       const {
         'query': 'Words the icon name contains. Empty lists the first icons.',
         'names': 'Exact icon names to resolve instead of a search, at most 100',
         'limit': 'Most results to return, 60 unless set, at most 200',
+        'set': 'One set to search, by its prefix: mdi or one iconSets lists',
       },
+    );
+    register(
+      'iconSets',
+      'List the icon sets searchIcons finds icons in: mdi and the sets among the dashboard resources of Home Assistant, each with its prefix and how many icons it lists.',
+      (_) async {
+        try {
+          await MdiIcons.sets?.refresh();
+        } catch (_) {}
+        final other =
+            await MdiIcons.sets?.names() ?? const <String, List<String>>{};
+        return [
+          {'set': 'mdi', 'icons': (await MdiIcons.names()).length},
+          for (final set in other.keys.toList()..sort())
+            if (other[set]!.isNotEmpty)
+              {'set': set, 'icons': other[set]!.length},
+        ];
+      },
+      const {},
     );
     register(
       'getPluginSetup',
@@ -1092,8 +1322,39 @@ class PluginManager extends Manager implements FleetPluginHost {
       if (_disposed) return;
       status.value = _errorText(error);
       log.warn(name, status.value);
+    } finally {
+      if (!_disposed) {
+        _initialized = true;
+        views?.revision.value++;
+      }
     }
   }
+
+  Future<void> updateNativeViewContext(Map<String, Object?> args) =>
+      channel.invokeMethod<void>('viewContext', args).catchError((_) {});
+
+  Future<void> triggerNativeViewAction(Map<String, Object?> args) =>
+      channel.invokeMethod<void>('viewAction', args).catchError((_) {});
+
+  Future<bool> triggerNativeViewBack(Map<String, Object?> args) async {
+    try {
+      return await channel.invokeMethod<bool>('viewBack', args) == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> sendViewEvent(
+    String pluginId,
+    String event,
+    Map<String, Object?> payload,
+  ) => channel
+      .invokeMethod<void>('viewEvent', {
+        'id': pluginId,
+        'event': event,
+        'payload': payload,
+      })
+      .catchError((_) {});
 
   Future<Map<String, Object?>> previewRepository(String url) async {
     final preview = await repository.preview(url);
@@ -1473,6 +1734,38 @@ class PluginManager extends Manager implements FleetPluginHost {
     );
   }
 
+  /// What plugin [id] keeps in its own storage: `exists`, `bytes` and
+  /// `files`. `exists` stays false until the plugin first asks for its
+  /// storage directory.
+  Future<Map<String, Object?>> storage(String id) =>
+      _storageCall('storage', id, const Duration(seconds: 20));
+
+  /// Deletes what plugin [id] keeps in its own storage and answers with the
+  /// storage after. A running plugin stops first and starts again without
+  /// its files.
+  Future<Map<String, Object?>> clearStorage(String id) =>
+      _storageCall('clearStorage', id, const Duration(seconds: 60));
+
+  Future<Map<String, Object?>> _storageCall(
+    String method,
+    String id,
+    Duration timeout,
+  ) async {
+    try {
+      final result = await channel
+          .invokeMethod<Object?>(method, {'id': id})
+          .timeout(timeout);
+      final map = result is Map ? result : const {};
+      return {
+        'exists': map['exists'] == true,
+        'bytes': (map['bytes'] as num?)?.toInt() ?? 0,
+        'files': (map['files'] as num?)?.toInt() ?? 0,
+      };
+    } catch (error) {
+      throw StateError(_errorText(error));
+    }
+  }
+
   /// Starts a settings button ([target] `button`) or a choices refresh
   /// (`choices`) and returns the run's id.
   Future<String> runSetup(
@@ -1711,6 +2004,40 @@ class PluginManager extends Manager implements FleetPluginHost {
       );
       item.remove('screensavers');
       final data = item.remove('charts');
+      final cardData = item.remove('cardData');
+      final renderers = item.remove('cardRenderers');
+      final registeredViews = item.remove('registeredViews');
+      setPluginCardRenderers(
+        item['id'] as String,
+        enabled.value && item['running'] == true && renderers is List
+            ? renderers.whereType<String>()
+            : const [],
+      );
+      if (enabled.value && item['running'] == true && registeredViews is List) {
+        final sessionFromViews = registeredViews
+            .whereType<Map>()
+            .map((e) => e['session'])
+            .whereType<String>()
+            .firstOrNull;
+        final sess =
+            _runtimeSessions[item['id']] ?? sessionFromViews ?? '';
+        if (sess.isNotEmpty) {
+          _runtimeSessions.putIfAbsent(item['id'] as String, () => sess);
+        }
+        views?.setNativeViews(
+          item['id'] as String,
+          sess,
+          registeredViews.cast<Object?>(),
+        );
+      } else {
+        views?.clearPluginSession(item['id'] as String);
+      }
+      pluginCardData.set(
+        item['id'] as String,
+        enabled.value && item['running'] == true && cardData is Map
+            ? cardData.cast<String, Object?>()
+            : const {},
+      );
       final tiles = item.remove('statusTiles');
       final entities = item.remove('entities') as List? ?? const [];
       _runtimeEntities[item['id']
@@ -1810,6 +2137,7 @@ class PluginManager extends Manager implements FleetPluginHost {
               duration: Duration(
                 milliseconds: (raw['duration'] as num? ?? 200).toInt(),
               ),
+              opaque: raw['opaque'] == true,
             ),
           ])
             overlay.id: overlay,
@@ -2013,6 +2341,7 @@ class PluginManager extends Manager implements FleetPluginHost {
     }
     _pageViewers.clear();
     await _attachSub?.cancel();
+    await microphone?.dispose();
     await _hostReads.dispose();
     haSocket?.dispose();
     maSocket?.dispose();
@@ -2033,10 +2362,68 @@ class PluginManager extends Manager implements FleetPluginHost {
     windows.dispose();
     overlays.dispose();
     overlayEpoch.dispose();
+    overlayViewsDrawn.dispose();
+    opaqueOverlaysShown.dispose();
     contentInsets.dispose();
     shizuku.dispose();
     status.dispose();
     enabled.dispose();
     updates.dispose();
   }
+}
+
+/// Texture cards over the plugins channel.
+class _ChannelCardTextures implements CardTextureHost {
+  static const _channel = PluginManager.channel;
+
+  void _send(String method, Map<String, Object?> args) =>
+      unawaited(_channel.invokeMethod(method, args).catchError((_) => null));
+
+  @override
+  Future<int?> create(
+    String plugin,
+    String key,
+    int width,
+    int height,
+    double density,
+    Map<String, Object?> args,
+  ) async {
+    try {
+      final id = await _channel.invokeMethod<int>('cardTextureCreate', {
+        'id': plugin,
+        'key': key,
+        'width': width,
+        'height': height,
+        'density': density,
+        'args': args,
+      });
+      return id;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  @override
+  void resize(int texture, int width, int height) => _send(
+    'cardTextureResize',
+    {'texture': texture, 'width': width, 'height': height},
+  );
+
+  @override
+  void args(int texture, Map<String, Object?> args) =>
+      _send('cardTextureArgs', {'texture': texture, 'args': args});
+
+  @override
+  void visible(int texture, bool visible) =>
+      _send('cardTextureVisible', {'texture': texture, 'visible': visible});
+
+  @override
+  void touch(int texture, int action, double x, double y) => _send(
+    'cardTextureTouch',
+    {'texture': texture, 'action': action, 'x': x, 'y': y},
+  );
+
+  @override
+  void dispose(int texture) =>
+      _send('cardTextureDispose', {'texture': texture});
 }

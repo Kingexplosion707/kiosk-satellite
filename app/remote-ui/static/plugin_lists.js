@@ -5,7 +5,7 @@ import { dashboardField } from './dashboard_picker.js';
 import { describeGestureAction, loadPluginActionNames, pickGestureAction } from './gestures.js';
 import { ENTITY_ICONS, cachedList, entitySpec, loadEntityList, onListLoaded, pickField, pickItem } from './entity_picker.js';
 import { choiceControl, choiceLabel, choiceSpec, watchPluginSetup } from './plugin_setup.js';
-import { hintRow, modalShell, swatch } from './widgets.js';
+import { dragScroll, hintRow, modalShell, swatch } from './widgets.js';
 
 /* Plugin list settings and the picker setting types, the device's
    plugin_list_setting.dart in the browser: the rows inline on the plugin
@@ -195,7 +195,9 @@ export async function iconPaths(names) {
   const missing = [...new Set(names.filter((n) => n && !paths.has(n)))];
   if (missing.length) {
     const r = await cmd('searchIcons', { names: missing.slice(0, 100) }).catch(() => null);
-    for (const name of missing) paths.set(name, null);
+    // An icon of a set Home Assistant loads can be missing for a moment
+    // only, while Home Assistant is away, so it is asked for again.
+    for (const name of missing) if (/^(mdi|hass):/i.test(name) || !name.includes(':')) paths.set(name, null);
     for (const icon of (r?.ok && Array.isArray(r.data) ? r.data : [])) paths.set(icon.name, icon.path);
   }
   return names.map((n) => paths.get(n) || null);
@@ -218,6 +220,14 @@ async function loadCameraViews() {
     }),
     notes: {},
   };
+}
+
+// The entity domains a plugin's entity setting or list field offers: its
+// `domains`, or the `domain` older manifests name, one or a list. Empty
+// for every domain.
+export function entityDomains(field) {
+  const domains = field.domains ?? field.domain;
+  return Array.isArray(domains) ? domains.map(String) : (domains ? [String(domains)] : []);
 }
 
 // The kiosk's camera views for camera view settings.
@@ -259,6 +269,11 @@ export function pickIcon({ title, value = '' }) {
     search.placeholder = pluginText('Search icons');
     search.setAttribute('aria-label', pluginText('Search icons'));
     head.append(bar, search);
+    // One chip per icon set once Home Assistant loads a set beside
+    // Material Design Icons, as on the device.
+    const chipsRow = el('div', 'ep-chips edge-fade-x');
+    chipsRow.hidden = true;
+    dragScroll(chipsRow);
     const content = el('div', 'dp-content');
     const grid = el('div', 'plugin-icon-grid edge-fade');
     content.appendChild(grid);
@@ -274,7 +289,7 @@ export function pickIcon({ title, value = '' }) {
     cancel.type = 'button';
     cancel.onclick = () => finish(null);
     foot.appendChild(cancel);
-    root.append(head, content, foot);
+    root.append(head, chipsRow, content, foot);
     shell.body.appendChild(root);
     const observer = new ResizeObserver(() => {
       const narrow = root.clientWidth < 520;
@@ -288,14 +303,30 @@ export function pickIcon({ title, value = '' }) {
       resolve(result);
     }
     let asked = 0;
+    let sets = [];
+    let set = null;
+    const renderChips = () => {
+      chipsRow.replaceChildren();
+      chipsRow.hidden = sets.length < 2;
+      if (chipsRow.hidden) return;
+      const chip = (label, value) => {
+        const b = el('button', 'ep-chip' + (set === value ? ' active' : ''), label);
+        b.type = 'button';
+        b.onclick = () => { set = value; renderChips(); show(); };
+        chipsRow.appendChild(b);
+      };
+      chip(haText('All'), null);
+      sets.forEach((name) => chip(name, name));
+    };
     const show = async () => {
       const mine = ++asked;
-      const r = await cmd('searchIcons', { query: search.value, limit: 120 }).catch(() => null);
+      const r = await cmd('searchIcons', { query: search.value, limit: 120, ...(set ? { set } : {}) }).catch(() => null);
       if (mine !== asked) return;
       let icons = r?.ok && Array.isArray(r.data) ? r.data : [];
       // The current icon leads while nothing is typed, even when it is
       // not among the first ones.
-      if (value && !search.value.trim() && !icons.some((icon) => icon.name === value)) {
+      if (value && !search.value.trim() && (!set || value.startsWith(`${set}:`))
+          && !icons.some((icon) => icon.name === value)) {
         const [path] = await iconPaths([value]);
         if (mine !== asked) return;
         if (path) icons = [{ name: value, path }, ...icons.slice(0, 119)];
@@ -311,7 +342,7 @@ export function pickIcon({ title, value = '' }) {
         const cell = el('button', 'plugin-icon-cell');
         cell.type = 'button'; cell.title = icon.name;
         cell.classList.toggle('picked', icon.name === value);
-        cell.append(svgPath(icon.path, 28), el('span', '', icon.name.slice(4)));
+        cell.append(svgPath(icon.path, 28), el('span', '', icon.name.slice(icon.name.indexOf(':') + 1)));
         cell.onclick = () => finish(icon.name);
         grid.appendChild(cell);
       }
@@ -321,13 +352,22 @@ export function pickIcon({ title, value = '' }) {
     search.oninput = () => { clearTimeout(timer); timer = setTimeout(show, 200); };
     show();
     search.focus();
+    // The kiosk lists Home Assistant's sets again for this, which can
+    // take a moment the first time, so the picker opens without it.
+    cmd('iconSets').then((r) => {
+      const listed = (r?.ok && Array.isArray(r.data) ? r.data : []).map((s) => String(s.set));
+      if (listed.length < 2 || !root.isConnected) return;
+      sets = listed;
+      renderChips();
+      show();
+    }).catch(() => {});
   });
 }
 
 // An icon at rest in the field box: the glyph and its name.
 // An action setting's control: what the chosen action does, opening the
 // Gestures action chooser, with Clear when the action is optional.
-export function actionField({ value = {}, required = false, onPick }) {
+export function actionField({ value = {}, required = false, toggle = false, onPick }) {
   const wrap = el('div', 'plugin-dashboard-field');
   const box = el('button', 'dp-field');
   box.type = 'button';
@@ -348,7 +388,7 @@ export function actionField({ value = {}, required = false, onPick }) {
     clear.hidden = required || !actionChosen(current);
   };
   box.onclick = async () => {
-    const picked = await pickGestureAction(actionChosen(current) ? current : null);
+    const picked = await pickGestureAction(actionChosen(current) ? current : null, { toggle });
     if (!picked) return;
     current = picked;
     paint();
@@ -362,7 +402,7 @@ export function actionField({ value = {}, required = false, onPick }) {
   return { el: wrap };
 }
 
-export function iconField({ value = '', title, onPick }) {
+export function iconField({ value = '', title, placeholder = null, onPick }) {
   const box = el('button', 'dp-field');
   box.type = 'button';
   let current = value;
@@ -374,7 +414,7 @@ export function iconField({ value = '', title, onPick }) {
     if (!current) {
       lead.appendChild(svgPath(PLACEHOLDER, 20));
       text.classList.add('placeholder');
-      text.textContent = pluginText('Choose an icon');
+      text.textContent = placeholder || pluginText('Choose an icon');
     } else {
       const [path] = await iconPaths([current]);
       lead.appendChild(svgPath(path || PLACEHOLDER, 20));
@@ -760,9 +800,8 @@ function fieldControl(field, values, fields, { refresh, rerender, openEntry, plu
       break;
     }
     case 'entity': case 'cameraView': {
-      const domains = Array.isArray(field.domain) ? field.domain.map(String) : (field.domain ? [String(field.domain)] : []);
       const spec = field.type === 'entity'
-        ? entitySpec({ domains, includeHidden: field.includeHidden === true }) : cameraViewSpec();
+        ? entitySpec({ domains: entityDomains(field), includeHidden: field.includeHidden === true }) : cameraViewSpec();
       const picker = pickField({
         spec, value,
         placeholder: field.type === 'cameraView' ? pluginText('Choose a camera view') : null,

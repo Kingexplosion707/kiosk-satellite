@@ -1,7 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
+import 'ui/native_dashboard/dashboard_skins.dart';
+import 'ui/native_dashboard/skins_worn.dart';
+import 'dart:io';
 
+import 'package:path_provider/path_provider.dart';
 import 'package:flutter/foundation.dart';
 
+import 'core/color_recents.dart';
 import 'core/command_registry.dart';
 import 'core/event_bus.dart';
 import 'core/events.dart';
@@ -12,24 +18,30 @@ import 'core/manager.dart';
 import 'managers/plugins/plugin_camera.dart';
 import 'managers/plugins/plugin_manager.dart';
 import 'managers/plugins/plugin_host_api.dart';
+import 'managers/plugins/plugin_microphone.dart';
+import 'managers/plugins/plugin_views.dart';
 import 'managers/shizuku/shizuku_manager.dart';
-import 'managers/assist_pipeline/assist_pipeline_manager.dart';
 import 'managers/audio/audio_routing_manager.dart';
 import 'managers/audio/adaptive_volume_manager.dart';
 import 'managers/audio/noise_level_manager.dart';
 import 'managers/browser/browser_manager.dart';
 import 'managers/camera/camera_manager.dart';
+import 'managers/device/device_details.dart';
 import 'managers/device/device_manager.dart';
+import 'managers/device/haptics.dart';
+import 'managers/device/tap_sound.dart';
 import 'managers/device_camera/device_camera_manager.dart';
 import 'managers/btproxy/bt_proxy_manager.dart';
 import 'managers/airplay/airplay_manager.dart';
 import 'managers/dlna/dlna_manager.dart';
 import 'managers/dlna/headless_dlna_player.dart';
 import 'managers/files/files_manager.dart';
-import 'managers/gestures/gesture_mappings.dart' show pluginActionNames;
+import 'managers/gestures/gesture_mappings.dart'
+    show pluginActionNames, pluginViewNames;
 import 'managers/gestures/gestures_manager.dart';
 import 'managers/gestures/hardware_buttons.dart';
 import 'managers/glance/glance_manager.dart';
+import 'managers/home_assistant/custom_pages.dart' show viewPathUrl;
 import 'managers/home_assistant/home_assistant_manager.dart';
 import 'managers/home_assistant/plugin_ha_socket.dart';
 import 'managers/sendspin/plugin_ma_socket.dart';
@@ -41,6 +53,8 @@ import 'managers/kiosk/kiosk_manager.dart';
 import 'managers/launcher/app_launcher_manager.dart';
 import 'managers/launcher/home_launcher_manager.dart';
 import 'managers/led/led_manager.dart';
+import 'managers/flashlight/flashlight_manager.dart';
+import 'managers/ground_control/face_light.dart';
 import 'managers/motion/motion_entity_manager.dart';
 import 'managers/motion/motion_manager.dart';
 import 'managers/motion/onvif_events_manager.dart';
@@ -49,7 +63,20 @@ import 'managers/fleet/fleet_manager.dart';
 import 'managers/fleet/fleet_sync_manager.dart';
 import 'managers/intercom/intercom_manager.dart';
 import 'managers/alarms/alarm_manager.dart';
+import 'managers/alarms/alarm_model.dart';
 import 'managers/calendar/calendar_manager.dart';
+import 'managers/calendar/calendar_model.dart';
+import 'managers/todo/todo_manager.dart';
+import 'managers/todo/todo_model.dart';
+import 'managers/camera/kiosk_cameras.dart';
+import 'managers/native_dashboards/dashboard_media.dart';
+import 'managers/native_dashboards/dashboard_alarms.dart';
+import 'managers/native_dashboards/dashboard_calendar.dart';
+import 'managers/native_dashboards/dashboard_todo.dart';
+import 'managers/native_dashboards/dashboard_users.dart';
+import 'managers/users/user_model.dart' show KioskRole, KioskUser, userColorHex;
+import 'managers/native_dashboards/dashboard_timers.dart';
+import 'managers/native_dashboards/native_dashboard_manager.dart';
 import 'managers/music_library/music_library_manager.dart';
 import 'managers/analytics/analytics_manager.dart';
 import 'managers/analytics/usage_counters.dart';
@@ -72,6 +99,7 @@ import 'managers/settings/echo_defaults.dart';
 import 'managers/settings/echo_image_settings.dart';
 import 'managers/settings/headless_settings.dart';
 import 'managers/settings/provisioning.dart';
+import 'managers/navigation/compass_layout.dart';
 import 'managers/settings/settings_manager.dart';
 import 'managers/update/android_update_policy_manager.dart';
 import 'managers/update/system_update_manager.dart';
@@ -79,7 +107,12 @@ import 'managers/update/update_manager.dart';
 import 'managers/voice/voice_manager.dart';
 import 'managers/voice/voice_requests_manager.dart';
 import 'managers/ground_control/ground_control_manager.dart';
+import 'managers/ground_control/mine.dart';
+import 'managers/ground_control/recognition_cards.dart';
+import 'managers/users/user_manager.dart';
 import 'managers/voice_timers/shared_timers_manager.dart';
+import 'managers/companion/companion_manager.dart';
+import 'managers/battery_saver/battery_saver_manager.dart';
 import 'managers/voice_timers/voice_timer_manager.dart';
 import 'managers/wake_word/wake_word_manager.dart';
 
@@ -91,6 +124,14 @@ class AppContainer {
     settings = SettingsManager(bus, commands, log);
     device = DeviceManager(bus, commands, log, settings);
     screen = ScreenManager(bus, commands, log, settings);
+    batterySaver = BatterySaverManager(
+      bus,
+      commands,
+      log,
+      settings,
+      readBattery: device.batteryStatus,
+      readScreenOn: () => screen.isScreenOn,
+    );
     service = ServiceManager(bus, commands, log, settings);
     proxy = ProxyManager(bus, commands, log, settings);
     browser = BrowserManager(bus, commands, log, settings);
@@ -120,14 +161,23 @@ class AppContainer {
       commands,
       log,
       settings,
-      // The reading the Clock screensaver's Night mode decides by.
-      lightReading: () => device.hasLightSensor ? device.lightLux : null,
+      // The reading the Clock screensaver's Night mode decides by: the
+      // Home Assistant entity adaptive brightness follows, else the
+      // device sensor (issue #1636).
+      lightReading: () => followsLightEntity(settings)
+          ? adaptiveLight.roomLux
+          : (device.hasLightSensor ? device.lightLux : null),
     );
     immich = ImmichManager(bus, commands, log, settings);
     // Before motion: its init runs the legacy motion-camera migration the
     // motion manager's gate reads.
     deviceCamera = DeviceCameraManager(bus, commands, log, settings);
+    flashlight = FlashlightManager(bus, commands, log, settings);
     motion = MotionManager(bus, commands, log, settings);
+    // Vision Match > Face light: Ground Control says when a face is too
+    // dark to recognize, through the motion manager's vision socket.
+    faceLight = FaceLight(bus, commands, log, settings, flashlight);
+    motion.faceLight = faceLight;
     // It watches the motion sensor entity through homeAssistant.
     motionEntity = MotionEntityManager(
       bus,
@@ -166,10 +216,6 @@ class AppContainer {
     wakeWord = WakeWordManager(bus, commands, log, settings);
     noiseLevel = NoiseLevelManager(bus, commands, log, settings: settings);
     adaptiveVolume = AdaptiveVolumeManager(bus, commands, log, settings);
-    // After wakeWord: the native pipeline transport consumes the engine's
-    // in-process audio stream through it (issue-free: one consumer per
-    // turn, negotiated by Voice Satellite).
-    pipeline = AssistPipelineManager(bus, commands, log, settings, wakeWord);
     sendspin = SendspinManager(bus, commands, log, settings);
     dlna = DlnaManager(bus, commands, log, settings);
     airplay = AirPlayManager(bus, commands, log, settings);
@@ -189,6 +235,11 @@ class AppContainer {
         covered: camera.activeViewId.value != null,
       ),
     );
+    // Slid all the way in, the view hides the dashboard already: it can
+    // stop compositing now.
+    camera.viewCovers.addListener(() {
+      if (camera.viewCovers.value) browser.coverPainted();
+    });
     void syncDlnaCover() =>
         browser.setCovered('dlna', covered: dlna.coversScreen);
     dlna.media.addListener(syncDlnaCover);
@@ -197,7 +248,15 @@ class AppContainer {
     files = FilesManager(bus, commands, log);
     sound = SoundManager(bus, commands, log, settings: settings);
     voiceTimers = VoiceTimerManager(bus, commands, log, settings: settings);
-    voice = VoiceManager(bus, commands, log, settings, btProxy, wakeWord);
+    voice = VoiceManager(
+      bus,
+      commands,
+      log,
+      settings,
+      btProxy,
+      wakeWord,
+      haSocket: homeAssistant.createSocketClient(),
+    );
     notifications = NotificationManager(bus, commands, log, settings);
     update = UpdateManager(
       bus,
@@ -207,11 +266,16 @@ class AppContainer {
       customSource: () => settings.get(updateSource) == 'custom'
           ? settings.get(updateSourceUrl).trim()
           : null,
+      checkInterval: () =>
+          updateCheckIntervalOf(settings.get(updateCheckInterval)),
+      checkOnStart: () => settings.get(updateCheckOnStart),
     );
     systemUpdate = SystemUpdateManager(bus, commands, log);
     androidUpdates = AndroidUpdatePolicyManager(bus, commands, log, settings);
     // After homeAssistant: it reads states through it for the fallback.
-    glance = GlanceManager(bus, commands, log, settings, homeAssistant);
+    glance = GlanceManager(bus, commands, log, settings, homeAssistant)
+      // A chip's tap action goes through the same runner as a gesture's.
+      ..runAction = gestures.runGestureAction;
     shizuku = ShizukuManager(bus, commands, log);
     plugins = PluginManager(bus, commands, log)
       ..appVersion = (() => device.appVersion)
@@ -219,6 +283,7 @@ class AppContainer {
         view: voice.view,
         level: voice.level,
         settings: settings,
+        companionState: () => voice.companionState,
       )
       ..screensaverModes = PluginScreensaverModes(
         read: () => screensaver.modeState,
@@ -240,8 +305,30 @@ class AppContainer {
         settings: settings,
         log: log,
       )
-      ..runAction = gestures.runPluginSettingAction;
+      ..microphone = PluginMicrophone(
+        bus: bus,
+        commands: commands,
+        settings: settings,
+        log: log,
+      )
+      ..runAction = gestures.runPluginSettingAction
+      ..player = kioskMedia;
     pluginActionNames = plugins.actionNames;
+    pluginViews = PluginViewsManager(plugins, commands.as('plugin_views'))
+      ..registerCommands(isLockedDown: () => kiosk.lockdownActive)
+      ..onWakeForOpen = (() async {
+        await commands.execute('stopScreensaver', const {});
+      })
+      ..onRequestClose = (() {
+        if (!(compassCloseToCenter?.call('plugin_view') ?? false)) {
+          pluginViews.hideView();
+        }
+      })
+      ..inCompass = _compassHoldsPluginView;
+    pluginViewNames = (id) {
+      final spec = pluginViews.byId(id);
+      return spec == null ? null : (plugin: spec.pluginName, title: spec.title);
+    };
     // A snapshot binding the camera mid-scan would take it from the scanner.
     deviceCamera.scannerActive = () => motion.scannerHeld;
     motion.onvifStill = deviceCamera.onvifStill;
@@ -252,6 +339,11 @@ class AppContainer {
     screensaver.dashboardPageInUse = () => browser.pageNeeded.value;
     homeAssistant.pageInUse = () => browser.pageNeeded.value;
     settings.pluginVoiceSkins = () => plugins.voiceSkinOptions;
+    settings.pluginDashboardSkins = () => dashboardSkins.names;
+    // Native dashboard skins from the plugins that are on, read again when
+    // a plugin is installed, updated, turned on or off.
+    plugins.installed.addListener(_loadDashboardSkins);
+    plugins.enabled.addListener(_loadDashboardSkins);
     remote = RemoteManager(bus, commands, log, settings);
     fleet = FleetManager(bus, commands, log, settings);
     fleetSync = FleetSyncManager(bus, commands, log, settings)
@@ -280,19 +372,107 @@ class AppContainer {
       settings,
       voiceTimers,
     );
-    alarms = AlarmManager(bus, commands, log, settings)
-      ..screensaverModeOverride = () => screensaver.modeOverride.value;
-    calendar = CalendarManager(bus, commands, log, settings);
+    companion = CompanionManager(bus, commands, log, settings, voice)
+      ..ducks = (() => sendspin.duckTargets);
+    sendspin.companionDucks = () => companion.activeDucks;
+    alarms =
+        AlarmManager(
+            bus,
+            commands,
+            log,
+            settings,
+            haSocket: homeAssistant.createSocketClient(),
+          )
+          ..screensaverModeOverride = (() => screensaver.modeOverride.value)
+          ..screensaverTakesAlarms = plugins.screensaverAlarms;
+    // A plugin screensaver showing an alarm that goes away hands the alarm
+    // back to its own view.
+    plugins.screensavers.addListener(
+      () => unawaited(alarms.screensaversChanged()),
+    );
+    calendar = CalendarManager(
+      bus,
+      commands,
+      log,
+      settings,
+      socket: homeAssistant.createSocketClient(),
+    );
+    todo = TodoManager(
+      bus,
+      commands,
+      log,
+      settings,
+      socket: homeAssistant.createSocketClient(),
+    );
+    plugins.calendar = PluginCalendarFeed(
+      calendars: calendar.calendars,
+      hidden: calendar.hidden,
+      filter: (c) =>
+          users.calendarVisibleToActiveUser(c.entity, person: c.person),
+    );
+    plugins.todo = PluginTodoFeed(
+      lists: todo.lists,
+      read: todo.readLists,
+      follow: (holder) => todo.watch(holder, entities: const {}),
+      unfollow: todo.unwatch,
+      filter: (l) =>
+          users.todoListVisibleToActiveUser(l.entity, person: l.person),
+    );
+    nativeDashboards =
+        NativeDashboardManager(
+            bus,
+            commands,
+            log,
+            baseUrl: () => homeAssistant.baseUrl,
+            token: () => settings.get(haToken),
+            language: () => settings.get(uiLanguage),
+          )
+          ..runKioskAction = gestures.runGestureAction
+          ..media = kioskMedia
+          ..timers = _KioskDashboardTimers(this)
+          ..alarms = _KioskDashboardAlarms(this)
+          ..calendar = _KioskDashboardCalendar(this)
+          ..todo = _KioskDashboardTodo(this)
+          ..users = _KioskDashboardUsers(this)
+          ..onFeedback = _nativeDashboardFeedback
+          ..cameraStream = homeAssistant.cameraStreamUrl
+          ..cameraSnapshot = homeAssistant.cameraSnapshotTarget
+          ..cameras = kioskCameras
+          ..showCamera = camera.showCamera
+          ..onActivity = (name) =>
+              unawaited(UsageCounters.bump(settings, name));
+    // Native dashboards in Fleet Management: the leader pushes them, a
+    // follower's changes go to the leader first.
+    fleetSync.dashboards = nativeDashboards;
+    nativeDashboards.fleetTransport = fleetSync.dashboardTransport;
+    // How many views a dashboard keeps built follows the device's memory.
+    unawaited(
+      DeviceDetails.ram().then((ram) {
+        nativeDashboards
+          ..viewsToKeep = NativeDashboardManager.viewsToKeepFor(ram['total'])
+          ..memoryGiB = switch (ram['total']) {
+            final num n when n > 0 => n / (1024 * 1024 * 1024),
+            _ => null,
+          };
+        log.info(
+          'dashboards',
+          'Keeping ${nativeDashboards.viewsToKeep} dashboard views built',
+        );
+      }),
+    );
     musicLibrary = MusicLibraryManager(
       bus,
       commands,
       log,
       settings,
+      ha: homeAssistant.createSocketClient(),
       nowPlaying: sendspin.nowPlaying,
       playerArtwork: sendspin.loadArtwork,
+      ownMaPlayerId: () => sendspin.resolvedOwnMaPlayerId,
     );
-    // The library is opaque and full screen too, and so are the calendar
-    // and Now Playing when it does not share the screen.
+    // The library is opaque and full screen too, as are the calendar,
+    // alarms, timers, app launcher, intercom roster and Now Playing when it
+    // does not share the screen.
     musicLibrary.visible.addListener(
       () => browser.setCovered(
         'music library',
@@ -301,6 +481,39 @@ class AppContainer {
     );
     calendar.visible.addListener(
       () => browser.setCovered('calendar', covered: calendar.visible.value),
+    );
+    todo.visible.addListener(
+      () => browser.setCovered('to-do', covered: todo.visible.value),
+    );
+    alarms.visible.addListener(
+      () => browser.setCovered('alarms', covered: alarms.visible.value),
+    );
+    voiceTimers.visible.addListener(
+      () => browser.setCovered('timers', covered: voiceTimers.visible.value),
+    );
+    launcher.visible.addListener(
+      () => browser.setCovered('app launcher', covered: launcher.visible.value),
+    );
+    intercom.rosterVisible.addListener(
+      () =>
+          browser.setCovered('intercom', covered: intercom.rosterVisible.value),
+    );
+    // A native dashboard opened over the page hides it too. With the page
+    // left drawing under it, Flutter composites through an image view on
+    // older Android, and a dashboard that animates, such as a spinning
+    // icon or a texture card, then costs a bitmap and a garbage collection
+    // every few frames: 140% of a core on the Echo Show 5.
+    nativeDashboards.current.addListener(
+      () => browser.setCovered(
+        'native dashboard',
+        covered: nativeDashboards.current.value != null,
+      ),
+    );
+    pluginViews.activeViewId.addListener(
+      () => browser.setCovered(
+        'plugin view',
+        covered: pluginViews.activeViewId.value != null,
+      ),
     );
     screensaver.nowPlayingCovers.addListener(
       () => browser.setCovered(
@@ -314,9 +527,172 @@ class AppContainer {
         covered: intercom.videoOnScreen.value,
       ),
     );
-    voiceRequests = VoiceRequestsManager(bus, commands, log, settings);
-    groundControl = GroundControlManager(bus, commands, log, settings);
-    voiceRequests.speaking = () => groundControl.speaking;
+    voiceRequests = VoiceRequestsManager(
+      bus,
+      commands,
+      log,
+      settings,
+      socket: homeAssistant.createSocketClient(),
+    );
+    groundControl = GroundControlManager(bus, commands, log, settings)
+      ..checkHomeAssistant = homeAssistant.checkConnection;
+    recognitionCards = RecognitionCards(bus, commands, log, settings);
+    users = UserManager(
+      bus,
+      commands,
+      log,
+      settings,
+      groundControlPeople: () => groundControl.people,
+      haSocket: homeAssistant.createSocketClient(),
+    );
+    browser.startUrlOverride = () => effectiveStartUrl;
+    browser.haTokenOverride = () => effectiveHaWebToken;
+    homeAssistant.startUrlOverride = () => effectiveStartUrl;
+    musicLibrary.maTokenForPicker = users.resolveMaTokenForPicker;
+    musicLibrary.activeMaToken = () => effectiveMaToken;
+    musicLibrary.hiddenOverride = () => users.effectiveLibraryHidden;
+    musicLibrary.resolveSpeakerMusic = (speaking) async {
+      final u = speaking == null
+          ? (users.activeUser.value.isGuest ? null : users.activeUser.value)
+          : users.userForSpeaker(speaking);
+      if (u == null || u.isGuest) {
+        return (playlistPick: null, maSource: null);
+      }
+      final playlistPick = users.personalPlaylistPickOf(u);
+      final maTok = users.maTokenOf(u.id)?.trim() ?? '';
+      final maSource = maTok.isEmpty
+          ? null
+          : musicLibrary.maSourceForToken(maTok);
+      return (playlistPick: playlistPick, maSource: maSource);
+    };
+    voice.realtimeHaToken = users.effectiveHaVoiceToken;
+    voice.realtimeFallbackSpeaker = () {
+      final u = users.activeUser.value;
+      return u.isGuest ? '' : u.name;
+    };
+    voice.resolveVoiceMatchGate = users.resolveVoiceMatchGate;
+    voice.speakerProfile = (id, name) {
+      final things = thingsOf(id, groundControl.people);
+      final user = users.userForSpeaker(
+        Speaking(id: id, name: name, by: null, things: things),
+      );
+      final person = user?.personEntity ?? '';
+      return (
+        color: user == null ? null : userColorHex(user.color),
+        person: person.isEmpty ? things['person'] ?? '' : person,
+      );
+    };
+    groundControl.resolveVoiceMatchGate = users.resolveVoiceMatchGate;
+    kiosk.users = users;
+    launcher.resolveRoleAccess = () {
+      if (!users.rolePermissionsEnforced) {
+        return (restricted: false, appsAllowed: true, allowedPackages: null);
+      }
+      final perms = users.activeRole.permissions;
+      if (perms.admin) {
+        return (restricted: false, appsAllowed: true, allowedPackages: null);
+      }
+      return (
+        restricted: true,
+        appsAllowed: perms.apps,
+        allowedPackages: perms.allowedApps?.toSet(),
+      );
+    };
+    screensaver.allowedFaceInView = users.anyAllowedUserInView;
+    motion.handsHeldOverride = () => users.rolePermissionsEnforced
+        ? !(users.activeRole.permissions.gestures ||
+              (users.multiUserConfigured && groundControl.faceRecognition))
+        : false;
+    gestures.touchAndClapsAllowed = () => users.rolePermissionsEnforced
+        ? users.activeRole.permissions.gestures
+        : true;
+    gestures.fingerCameraArmed = () => users.rolePermissionsEnforced
+        ? (users.activeRole.permissions.gestures ||
+              (users.multiUserConfigured && groundControl.faceRecognition))
+        : true;
+    gestures.fingersAllowedForFaces = (inView) => users.allowsFingerGestures(
+      facesInView: inView,
+      faceRecognitionActive: groundControl.faceRecognition,
+    );
+    gestures.faceUnlocksScreensaverGesture = users.anyFaceInViewAllowsGestures;
+    gestures.roleAllowsAction = (a) => switch ('${a['type']}') {
+      'native_dashboard' => users.allowsNativeDashboardPath(
+        '${a['path'] ?? ''}',
+        effectiveStartUrl: effectiveStartUrl,
+      ),
+      'navigate' => users.allowsHaViewPath(
+        '${a['path'] ?? ''}',
+        effectiveStartUrl: effectiveStartUrl,
+        effectiveHomeViewPath: homeAssistant.viewPathOfUrl(effectiveStartUrl),
+      ),
+      'music_library' => users.canOpenMusicLibrary,
+      'music_assistant' => users.canOpenMusicAssistantWeb,
+      'plugin_view' =>
+        !users.rolePermissionsEnforced ||
+            users.activeRole.permissions.allowsPluginView('${a['id'] ?? ''}'),
+      _ => true,
+    };
+    glance.evaluateTap = (inView, atKiosk) => users.evaluateGlanceTap(
+      facesInView: inView,
+      atKiosk: atKiosk,
+      faceRecognitionActive: groundControl.faceRecognition,
+    );
+    Speaking? resolvedSpeaking() => users.effectiveSpeaking(
+      groundControl.speaking,
+      voiceMatchActive: groundControl.voiceMatchOn,
+    );
+    voiceRequests.speaking = resolvedSpeaking;
+    groundControl.effectiveSpeaking = resolvedSpeaking;
+    // Personal calendars, to-do lists, playlists and Home Assistant person
+    // links come from Users & Roles when configured there, falling back to
+    // Ground Control's legacy person properties.
+    calendar.personThings = (id) => {
+      ...thingsOf(id, groundControl.people),
+      ...users.thingsForGroundControlId(id),
+    };
+    calendar.activeUserCalendar = () {
+      final u = users.activeUser.value;
+      if (u.isGuest || u.calendars.isEmpty) return null;
+      return (calendar: u.calendars.first, name: u.name);
+    };
+    calendar.resolvePerson = users.resolvedPersonForCalendar;
+    calendar.visibleToActiveUser = (c) =>
+        users.calendarVisibleToActiveUser(c.entity, person: c.person);
+    todo.personThings = (id) => {
+      ...thingsOf(id, groundControl.people),
+      ...users.thingsForGroundControlId(id),
+    };
+    todo.resolvePerson = users.resolvedPersonForTodo;
+    todo.activeUserTodoList = () {
+      final u = users.activeUser.value;
+      final entity = u.todoList.trim();
+      return u.isGuest || entity.isEmpty ? null : entity;
+    };
+    todo.visibleToActiveUser = (l) =>
+        users.todoListVisibleToActiveUser(l.entity, person: l.person);
+    todo.allowEditOverride = () => users.effectiveTodoAllowEdit;
+    todo.allowDeleteOverride = () => users.effectiveTodoAllowDelete;
+    groundControl.personEntityOf = (id) =>
+        users.thingsForGroundControlId(id)['person'];
+    groundControl.mineOverride = (thing, speaker) {
+      final matched = users.userForSpeaker(speaker);
+      return matched == null ? null : users.personalThingOf(matched, thing);
+    };
+    groundControl.mineFallback = (thing, speaker) {
+      final matched = users.userForSpeaker(speaker);
+      if (matched != null) {
+        final configured = users.personalThingOf(matched, thing);
+        if (configured != null) return configured;
+      }
+      return thing == 'todo_list'
+          ? todo.listFor(speaker, everywhere: true)?.entity
+          : null;
+    };
+    groundControl.mineOthers = (thing) =>
+        users.anyUserHasThing(thing) ||
+        (thing == 'todo_list' &&
+            todo.lists.value.any((l) => l.on && l.person.isNotEmpty));
+    groundControl.mineMultiUserOthers = users.anyUserHasThing;
     // It follows what the managers above are doing, through the bus and
     // the media players' own states.
     leds = LedManager(
@@ -342,7 +718,7 @@ class AppContainer {
       screensaverView: screensaver.activeView,
       cameraView: camera.activeViewId,
       mediaSummary: () => sendspin.mediaSummary,
-    );
+    )..haKioskModeOverride = () => users.effectiveHaKioskMode;
   }
 
   final bus = EventBus();
@@ -365,14 +741,26 @@ class AppContainer {
   /// goes through it (CompassController.closeOverlays).
   Future<bool> Function()? compassCloseOverlays;
 
+  /// Set by Compass while it runs: shows a view of the layout, such as a
+  /// native dashboard just set as the default (CompassController.showView).
+  Future<bool> Function(CompassView view)? compassShowView;
+
+  /// Marks that the current touch went down inside a native plugin platform view.
+  VoidCallback? onNativePluginViewPointerDown;
+
   late final SettingsManager settings;
   late final DeviceManager device;
   late final AdaptiveLightManager adaptiveLight;
   late final ScreenManager screen;
+  late final BatterySaverManager batterySaver;
   late final ServiceManager service;
   late final ProxyManager proxy;
   late final BrowserManager browser;
   late final CameraManager camera;
+
+  /// The cameras of Settings > Cameras as native players reach them: the
+  /// camera view and a native dashboard's camera card.
+  late final KioskCameras kioskCameras = _KioskCameras(this);
   late final KioskManager kiosk;
   late final AppLauncherManager launcher;
   late final HomeLauncherManager homeLauncher;
@@ -380,6 +768,8 @@ class AppContainer {
   late final ScreensaverManager screensaver;
   late final ImmichManager immich;
   late final DeviceCameraManager deviceCamera;
+  late final FlashlightManager flashlight;
+  late final FaceLight faceLight;
   late final MotionManager motion;
   late final MotionEntityManager motionEntity;
   late final ProximityManager proximity;
@@ -394,7 +784,6 @@ class AppContainer {
   late final WakeWordManager wakeWord;
   late final NoiseLevelManager noiseLevel;
   late final AdaptiveVolumeManager adaptiveVolume;
-  late final AssistPipelineManager pipeline;
   late final SendspinManager sendspin;
   late final DlnaManager dlna;
   late final AirPlayManager airplay;
@@ -410,16 +799,330 @@ class AppContainer {
   late final AndroidUpdatePolicyManager androidUpdates;
   late final ShizukuManager shizuku;
   late final PluginManager plugins;
+  late final PluginViewsManager pluginViews;
   late final RemoteManager remote;
   late final FleetManager fleet;
   late final FleetSyncManager fleetSync;
   late final IntercomManager intercom;
   late final SharedTimersManager sharedTimers;
+  late final CompanionManager companion;
   late final AlarmManager alarms;
   late final CalendarManager calendar;
+  late final TodoManager todo;
+  late final NativeDashboardManager nativeDashboards;
+
+  /// The start dashboard URL for the active user session: their personal
+  /// Home Assistant view or Native Dashboard when configured, else the
+  /// kiosk's `ha.start_url`.
+  String get effectiveStartUrl {
+    final personal = users.activeUser.value.dashboard.trim();
+    if (personal.isNotEmpty) {
+      if (personal.startsWith('ks:') ||
+          personal.startsWith('http://') ||
+          personal.startsWith('https://')) {
+        return personal;
+      }
+      final base = homeAssistant.baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+      if (base.isNotEmpty) return viewPathUrl(base, personal);
+    }
+    return settings.get(startUrl);
+  }
+
+  /// The Home Assistant access token for the dashboard WebView: the active
+  /// user's personal token when saved, else the main Home Assistant token.
+  String get effectiveHaWebToken {
+    final personal = users.haTokenOf(users.activeUser.value.id)?.trim() ?? '';
+    return personal.isNotEmpty ? personal : settings.get(haToken);
+  }
+
+  /// The Music Assistant access token for the active user session: their
+  /// personal token when saved, else the shared Music Assistant server token.
+  String get effectiveMaToken {
+    final personal = users.maTokenOf(users.activeUser.value.id)?.trim() ?? '';
+    return personal.isNotEmpty ? personal : settings.get(sendspinMaToken);
+  }
+
+  /// The player Now Playing shows, as native dashboards and plugins read
+  /// and steer it.
+  late final DashboardMedia kioskMedia = _KioskDashboardMedia(this);
+
+  /// Edit mode on the kiosk's screen dismisses the screensaver and keeps
+  /// it away until editing ends, which starts its countdown again.
+  void _holdScreensaverWhileEditing() {
+    var editing = false;
+    nativeDashboards.editor.addListener(() {
+      final now = nativeDashboards.editor.value != null;
+      if (now == editing) return;
+      editing = now;
+      unawaited(
+        commands.execute('holdScreensaver', {
+          'holder': 'native-dashboard-editor',
+          'held': now,
+        }),
+      );
+      if (now) unawaited(commands.execute('stopScreensaver', const {}));
+    });
+  }
+
+  /// The background Settings > Native Dashboards > Theme picks over the
+  /// theme's own: a color, an image, or null for the theme's.
+  /// What native dashboards' visibility conditions read from the kiosk:
+  /// who Face Recognition sees at it, what it is doing,
+  /// and its fleet id, with the people and kiosks the editor offers.
+  void _followDashboardConditions() {
+    final d = nativeDashboards;
+    d.kioskId = settings.get(fleetId);
+    bus.on<SettingChanged>().listen((e) {
+      if (e.key == fleetId.key) d.kioskId = settings.get(fleetId);
+    });
+    // At the kiosk from arrival until a minute out of view, as the
+    // calendar's focus reads it.
+    bus.on<FaceArrived>().listen(
+      (e) => d.peopleAtKiosk.value = {...d.peopleAtKiosk.value, e.id},
+    );
+    bus.on<FaceLeft>().listen(
+      (e) => d.peopleAtKiosk.value = {...d.peopleAtKiosk.value}..remove(e.id),
+    );
+    void states() {
+      final next = {
+        ...voiceTimers.dashboardStates,
+        if (alarms.status.value.phase == AlarmPhase.ringing) 'alarm_ringing',
+      };
+      if (!setEquals(next, d.kioskStates.value)) d.kioskStates.value = next;
+    }
+
+    voiceTimers.timers.addListener(states);
+    voiceTimers.alerts.addListener(states);
+    alarms.status.addListener(states);
+    states();
+    d.people = () => [
+      for (final p in groundControl.people)
+        if (p['id'] case final String id) (id: id, name: '${p['name'] ?? id}'),
+    ];
+    d.userList = () => [
+      for (final u in users.users.value) (id: u.id, name: u.name),
+      (id: KioskUser.guest.id, name: KioskUser.guest.name),
+    ];
+    d.roleList = () => [
+      for (final r in users.roles.value) (id: r.id, name: r.name),
+    ];
+    // This kiosk first, named when the fleet knows it.
+    d.kiosks = () {
+      final known = [for (final k in fleet.devices) (id: k.id, name: k.name)];
+      return [
+        if (d.kioskId.isNotEmpty && !known.any((k) => k.id == d.kioskId))
+          (id: d.kioskId, name: ''),
+        ...known,
+      ];
+    };
+  }
+
+  /// The plugins' skins as last read, so a list that did not change for
+  /// them reads nothing again.
+  String _skinPlugins = '';
+  Future<void>? _skinsLoading;
+
+  /// [path] as the default native dashboard, shown at once: see the
+  /// setDefaultNativeDashboard command.
+  Future<CommandResult> _setDefaultNativeDashboard(String path) async {
+    final d = nativeDashboards.byPath(path);
+    if (d == null) return const CommandResult.fail('no such dashboard');
+    final view = CompassView('native_dashboard', path: d.path);
+    final layout = CompassLayout.decode(
+      settings.get(navCompassLayout),
+    ).withDefaultNative(d.path);
+    if (layout == null) {
+      return const CommandResult.fail('compass_full');
+    }
+    await settings.setFromJson(navCompassLayout.key, layout.encode());
+    await compassShowView?.call(view);
+    return CommandResult.ok({'navigation': 'compass', 'path': d.path});
+  }
+
+  /// Whether the Compass layout of the active user holds the plugin view
+  /// [id], center or side. Read from the settings as CompassController
+  /// resolves them, since a plugin can ask before the kiosk screen is up.
+  bool _compassHoldsPluginView(String id) {
+    final stored = CompassLayout.decode(settings.get(navCompassLayout))
+        .withPersonalDashboard(
+          nativePath: nativeDashboardPath(effectiveStartUrl),
+          hasPersonalObjectOverride: users.activeUser.value.dashboard
+              .trim()
+              .isNotEmpty,
+        );
+    var layout = settings.get(remoteEnabled) ? stored : stored.withMenu();
+    if (!users.canAdminister) {
+      final role = users.activeRole.permissions;
+      layout = layout.whereSidesAllowed(
+        (view) => !view.isPluginView || role.allowsPluginView(view.id),
+      );
+    }
+    return layout.holds(CompassView('plugin_view', id: id));
+  }
+
+  void _loadDashboardSkins() {
+    final found = plugins.dashboardSkinPlugins;
+    final key = [for (final p in found) '${p['id']}@${p['sha256']}'].join(',');
+    if (key == _skinPlugins) return;
+    _skinPlugins = key;
+    final previous = _skinsLoading ?? Future<void>.value();
+    _skinsLoading = previous.then(
+      (_) => loadPluginSkins(
+        found,
+        plugins.dashboardAsset,
+        warn: (message) => log.warn('dashboards', message),
+      ),
+    );
+  }
+
+  /// Whether a native dashboard is visible on screen: the Native Dashboard
+  /// screensaver when Now Playing does not fill the screen or an opened or
+  /// start dashboard with no covering screensaver over it.
+  bool _dashboardBackgroundSeen() =>
+      (nativeDashboards.screensaver.value != null &&
+          !screensaver.nowPlayingCovers.value) ||
+      ((nativeDashboards.current.value != null ||
+              nativeDashboards.home.value != null) &&
+          !screensaverHidesDashboard(screensaver.activeView.value));
+
+  /// Fetches an Image URL background again every Refresh image minutes while
+  /// a native dashboard is visible on screen and once behind a covering
+  /// screensaver so the next picture is ready on wake.
+  /// Nothing with 0, another kind of background or no address.
+  void _armDashboardBackgroundRefresh() {
+    final minutes = settings.get(nativeDashboardsBackgroundRefresh).round();
+    final on =
+        settings.get(nativeDashboardsBackground) == 'image_url' &&
+        settings.get(nativeDashboardsBackgroundUrl).trim().isNotEmpty;
+    nativeDashboards.refreshBackgroundEvery(
+      on ? minutes : 0,
+      seen: _dashboardBackgroundSeen,
+    );
+  }
+
+  /// Keeps [nativeDashboards]'s background and its refresh timer in step with
+  /// Settings and with what covers the dashboard.
+  @visibleForTesting
+  void watchDashboardBackground() {
+    _followDashboardBackground();
+    _armDashboardBackgroundRefresh();
+    // Once a covering screensaver or Now Playing clears, restart the refresh
+    // interval from wake if a picture was preloaded behind it.
+    screensaver.activeView.addListener(nativeDashboards.backgroundShown);
+    screensaver.nowPlayingCovers.addListener(nativeDashboards.backgroundShown);
+    bus.on<ScreensaverStateChanged>().listen((e) {
+      if (!e.active) nativeDashboards.backgroundShown();
+    });
+    bus.on<SettingChanged>().listen((e) {
+      if (!e.key.startsWith('dashboards.background')) return;
+      _followDashboardBackground();
+      // Writing the address fetches it again, the same address included,
+      // as the clock screensaver's URL background: how Home Assistant
+      // asks for a new picture.
+      if (e.key == nativeDashboardsBackgroundUrl.key) {
+        nativeDashboards.backgroundFetch.value++;
+      }
+      _armDashboardBackgroundRefresh();
+    });
+  }
+
+  void _followDashboardBackground() {
+    final image = settings.get(nativeDashboardsBackgroundImage).trim();
+    final url = settings.get(nativeDashboardsBackgroundUrl).trim();
+    nativeDashboards.background.value = switch (settings.get(
+      nativeDashboardsBackground,
+    )) {
+      'color' => (
+        kind: 'color',
+        value: settings.get(nativeDashboardsBackgroundColor),
+      ),
+      'gradient' => (
+        kind: 'gradient',
+        value: settings.get(nativeDashboardsBackgroundGradient),
+      ),
+      'image' when image.isNotEmpty => (kind: 'image', value: image),
+      'image_url' when url.isNotEmpty => (kind: 'image', value: url),
+      _ => null,
+    };
+  }
+
+  /// The image types a background upload may be, the ones every Android
+  /// the app runs on decodes.
+  static const _backgroundImageTypes = {
+    'jpg',
+    'jpeg',
+    'png',
+    'webp',
+    'gif',
+    'bmp',
+  };
+
+  /// An image uploaded from the remote admin, kept where the device's own
+  /// gallery pick goes (app documents, dashboard_bg) in place of the one
+  /// before, and made the background. At most 25 MB.
+  Future<CommandResult> _receiveDashboardBackground(
+    Map<String, Object?> p,
+  ) async {
+    final body = p['stream'];
+    if (body is! Stream<List<int>>) return const CommandResult.fail('no body');
+    final name = '${p['name'] ?? ''}'.split('/').last.replaceAll('\\', '_');
+    final dot = name.lastIndexOf('.');
+    final ext = dot < 0 ? '' : name.substring(dot + 1).toLowerCase();
+    if (name.isEmpty || !_backgroundImageTypes.contains(ext)) {
+      await body.drain<void>();
+      return const CommandResult.fail('not an image');
+    }
+    const limit = 25 * 1024 * 1024;
+    final length = (p['length'] as num?)?.toInt() ?? -1;
+    if (length > limit) {
+      await body.drain<void>();
+      return const CommandResult.fail('too large');
+    }
+    final docs = await getApplicationDocumentsDirectory();
+    final dir = Directory('${docs.path}/dashboard_bg');
+    if (await dir.exists()) await dir.delete(recursive: true);
+    await dir.create(recursive: true);
+    final file = File('${dir.path}/$name');
+    final sink = file.openWrite();
+    var written = 0;
+    try {
+      await for (final chunk in body) {
+        written += chunk.length;
+        if (written > limit) throw const FileSystemException('too large');
+        sink.add(chunk);
+      }
+      await sink.close();
+    } catch (e) {
+      await sink.close();
+      if (await dir.exists()) await dir.delete(recursive: true);
+      return CommandResult.fail(e is FileSystemException ? 'too large' : '$e');
+    }
+    await settings.setFromJson(nativeDashboardsBackgroundImage.key, file.path);
+    await settings.setFromJson(nativeDashboardsBackground.key, 'image');
+    return CommandResult.ok({'name': name});
+  }
+
+  /// A touch on a native dashboard, as Settings > Native Dashboards asks:
+  /// a buzz at the chosen strength and the theme's sound at the chosen
+  /// share of the media volume. A drag's steps buzz one level softer and
+  /// play quieter. The only sound a theme names today is the tock.
+  void _nativeDashboardFeedback(TouchFeedback kind, String sound) {
+    final tick = kind == TouchFeedback.tick;
+    if (settings.get(nativeDashboardsHaptics)) {
+      final strength = settings.get(nativeDashboardsHapticsStrength);
+      tick ? Haptics.tick(strength: strength) : Haptics.tap(strength: strength);
+    }
+    if (settings.get(nativeDashboardsTapSound)) {
+      final volume = settings.get(nativeDashboardsTapSoundVolume) / 100;
+      TapSound.tock(volume: tick ? volume * .4 : volume.toDouble());
+    }
+  }
+
   late final MusicLibraryManager musicLibrary;
   late final VoiceRequestsManager voiceRequests;
   late final GroundControlManager groundControl;
+  late final RecognitionCards recognitionCards;
+  late final UserManager users;
   late final LedManager leds;
   late final PageStateManager pageState;
 
@@ -435,11 +1138,13 @@ class AppContainer {
     // adaptive brightness from its reading.
     adaptiveLight,
     screen,
+    batterySaver,
     service,
     proxy,
     browser,
     camera,
     jsApi,
+    users,
     kiosk,
     // After kiosk: it listens for the AppLaunched its launchApp emits,
     // and its bringToFront/screenOn calls resolve at execute time.
@@ -450,6 +1155,11 @@ class AppContainer {
     screensaver,
     immich,
     deviceCamera,
+    // Before btProxy, whose first catalog lists the Flashlight switch only
+    // where there is one, and before the remote admin reads its hidden rows.
+    flashlight,
+    // After flashlight: it hides its Light choice where there is no flash.
+    faceLight,
     motion,
     // After screensaver, which takes its motion.
     motionEntity,
@@ -475,7 +1185,6 @@ class AppContainer {
     noiseLevel,
     // After noiseLevel, whose windows it counts.
     adaptiveVolume,
-    pipeline,
     sendspin,
     dlna,
     // After sendspin: the surfaces it drives follow an AirPlay session.
@@ -516,17 +1225,24 @@ class AppContainer {
     // After fleet, whose list names the kiosks to share with, and after
     // voice, whose timers it shares.
     sharedTimers,
+    // After fleet, whose list says where the other kiosks are, and after
+    // voice, whose overlay it streams or feeds.
+    companion,
     // Its first check can ring at once, and a ring reaches for the
     // screen, the screensaver, the kiosk and the wake word's stop word.
     alarms,
     // Nothing reaches Home Assistant until a screen watches some days.
     calendar,
+    // Nor until a screen watches a list.
+    todo,
+    nativeDashboards,
     // Nothing connects until the library opens. Its plays go through the
     // Sendspin manager's commands.
     musicLibrary,
     // After intercom and alarms: it runs their commands.
     voiceRequests,
     groundControl,
+    recognitionCards,
     // Last: it reads the state every manager above keeps.
     pageState,
   ];
@@ -542,7 +1258,199 @@ class AppContainer {
       }
     });
     // The dashboard page exists only while something uses it.
-    followDashboardPage(settings, bus, browser.pageNeeded);
+    followDashboardPage(
+      settings,
+      bus,
+      browser.pageNeeded,
+      startUrlOverride: () => effectiveStartUrl,
+    );
+    // Compass opens a native start dashboard as one of its native dashboard
+    // views rather than taking the dashboard page's place directly.
+    nativeDashboards.homeInPlace = () => false;
+    nativeDashboards.pageInUse = () => browser.pageNeeded.value;
+    browser.pageNeeded.addListener(nativeDashboards.placeHome);
+    browser.pageNeeded.addListener(nativeDashboards.statusMoved);
+    nativeDashboards.setHomeLink(effectiveStartUrl);
+    bus.on<ActiveUserChanged>().listen((_) {
+      nativeDashboards.setHomeLink(effectiveStartUrl);
+    });
+    bus.on<UsersDirectoryChanged>().listen((_) {
+      nativeDashboards.setHomeLink(effectiveStartUrl);
+    });
+    // A dashboard that goes back to a view when idle stays where it is in
+    // Hold mode, and under a Now Playing whose After dismissing is Last
+    // view.
+    nativeDashboards.viewHeld = () => settings.get(haHoldMode);
+    nativeDashboards.keepsViewUnderNowPlaying = () =>
+        settings.get(sendspinFullscreenReturn) == 'last';
+    bus.on<SettingChanged>().listen((e) {
+      if (e.key == haHoldMode.key) nativeDashboards.idleReturnMoved();
+    });
+    // A start dashboard that is gone gives way to Home Assistant's default
+    // dashboard, the page a native start URL keeps under it.
+    nativeDashboards.onHomeGone = () async {
+      final page = browser.pageStartUrl;
+      if (page.isNotEmpty) {
+        await settings.set(startUrl, page, source: 'native_dashboards');
+      }
+    };
+    // A native dashboard that is gone leaves the Compass layout as well.
+    // Left in the center it had nothing to draw: the screen was black. It
+    // showed the dashboard page under it when the layout held one (issue
+    // #1785).
+    nativeDashboards.onDashboardsGone = () async {
+      final stored = CompassLayout.decode(settings.get(navCompassLayout));
+      final layout = stored.withNativesAmong({
+        for (final d in nativeDashboards.dashboards.value.values) d.path,
+      });
+      if (identical(layout, stored)) return;
+      await settings.setFromJson(
+        navCompassLayout.key,
+        layout.encode(),
+        source: 'native_dashboards',
+      );
+    };
+    nativeDashboards.themeId.value = settings.get(nativeDashboardsTheme);
+    // Followed rather than read once: the platform seeds it after start,
+    // and a kiosk that starts with no network hears no change of it.
+    void followNetwork() =>
+        nativeDashboards.networkUp.value = device.networkUp.value;
+    followNetwork();
+    device.networkUp.addListener(followNetwork);
+    // Settings > Native Dashboards' UI scale and Text scale, as fractions.
+    void followScales() {
+      nativeDashboards.uiScale.value =
+          settings.get(nativeDashboardsUiScale).toDouble() / 100;
+      nativeDashboards.textScale.value =
+          settings.get(nativeDashboardsTextScale).toDouble() / 100;
+    }
+
+    followScales();
+    bus.on<SettingChanged>().listen((e) {
+      if (e.key == nativeDashboardsUiScale.key ||
+          e.key == nativeDashboardsTextScale.key) {
+        followScales();
+      }
+    });
+    // Settings > Native Dashboards > User Interface > Dashboard carousel.
+    void followCarousel() {
+      nativeDashboards.carousel.value = settings.get(nativeDashboardsCarousel);
+      nativeDashboards.carouselVertical.value =
+          settings.get(nativeDashboardsCarouselDirection) == 'vertical';
+    }
+
+    followCarousel();
+    bus.on<SettingChanged>().listen((e) {
+      if (e.key == nativeDashboardsCarousel.key ||
+          e.key == nativeDashboardsCarouselDirection.key) {
+        followCarousel();
+      }
+    });
+    watchDashboardBackground();
+    _followDashboardConditions();
+    _holdScreensaverWhileEditing();
+    commands.register(
+      Command(
+        name: 'dashboardBackgroundUpload',
+        description:
+            'Keep an uploaded image, the raw body, as the native '
+            "dashboards' background image.",
+        params: const {'name': 'the file name', 'stream': 'the body'},
+        quiet: true,
+        handler: _receiveDashboardBackground,
+      ),
+    );
+    // The gallery image behind the native dashboards travels with a
+    // configuration backup: the setting alone names a file this kiosk
+    // keeps, which a new device would not have.
+    commands.register(
+      Command(
+        name: 'dashboardBackgroundBackup',
+        description:
+            "The native dashboards' background image from the gallery, as "
+            'base64, for a configuration backup.',
+        quiet: true,
+        handler: (_) async {
+          final path = settings.get(nativeDashboardsBackgroundImage).trim();
+          final file = File(path);
+          if (path.isEmpty || !await file.exists()) {
+            return const CommandResult.fail('no background image');
+          }
+          if (await file.length() > 25 * 1024 * 1024) {
+            return const CommandResult.fail('too large');
+          }
+          return CommandResult.ok({
+            'name': path.split('/').last,
+            'data': base64Encode(await file.readAsBytes()),
+          });
+        },
+      ),
+    );
+    commands.register(
+      Command(
+        name: 'dashboardBackgroundRestore',
+        description:
+            "Keep the background image of a configuration backup as the "
+            "native dashboards' background image.",
+        params: const {'name': 'the file name', 'data': 'the image, base64'},
+        secretParams: const {'data'},
+        handler: (p) async {
+          final List<int> bytes;
+          try {
+            bytes = base64Decode('${p['data'] ?? ''}');
+          } on FormatException {
+            return const CommandResult.fail('not base64');
+          }
+          return _receiveDashboardBackground({
+            'name': p['name'],
+            'stream': Stream<List<int>>.value(bytes),
+            'length': bytes.length,
+          });
+        },
+      ),
+    );
+    // The color picker's last colors, which the remote admin's picker
+    // shows and adds to as the app's does.
+    commands.register(
+      Command(
+        name: 'colorRecents',
+        description:
+            "The color picker's last colors, newest first, as r,g,b or "
+            'r,g,b,a when see-through.',
+        quiet: true,
+        handler: (_) async => CommandResult.ok(await ColorRecents.load()),
+      ),
+    );
+    commands.register(
+      Command(
+        name: 'colorRemember',
+        description: "Put a color first among the color picker's last ones.",
+        params: const {
+          'rgb': 'the color as r,g,b, or r,g,b,a with its alpha from 0 to 255',
+        },
+        quiet: true,
+        handler: (p) async {
+          final rgb = '${p['rgb'] ?? ''}';
+          if (!RegExp(r'^\d{1,3},\d{1,3},\d{1,3}(,\d{1,3})?$').hasMatch(rgb)) {
+            return const CommandResult.fail('rgb must be r,g,b or r,g,b,a');
+          }
+          return CommandResult.ok(await ColorRecents.remember(rgb));
+        },
+      ),
+    );
+    commands.register(
+      Command(
+        name: 'setDefaultNativeDashboard',
+        description:
+            'Make a native dashboard the default and show it. In Classic it '
+            'becomes the start dashboard. In Compass it takes the place of '
+            'the native dashboard view, else of the Home Assistant dashboard '
+            'view, else a free spot. Fails with compass_full when Compass '
+            'has no room.',
+        params: const {'path': 'the native dashboard path'},
+        handler: (p) => _setDefaultNativeDashboard('${p['path'] ?? ''}'),
+      ),
+    );
     commands.register(
       Command(
         name: 'compassCloseOverlays',
@@ -567,6 +1475,7 @@ class AppContainer {
     await EchoImageSettings(settings, bus, log).init();
     await device.init();
     jsApi = JsApiManager(bus, commands, log, device.appVersion)
+      ..faceRecognitionOrigins = (() => browser.faceRecognitionOrigins)
       ..haSockets = PageHaSockets(
         baseUrl: () => homeAssistant.baseUrl,
         token: () => settings.get(haToken),
@@ -595,6 +1504,21 @@ class AppContainer {
       }
       if (e.key == haUrl.key || e.key == haToken.key) {
         plugins.haSocket?.restart();
+        nativeDashboards.socket.reconnect();
+      }
+      if (e.key == startUrl.key || e.key == haUrl.key) {
+        nativeDashboards.setHomeLink(effectiveStartUrl);
+      }
+      if (e.key == nativeDashboardsTheme.key) {
+        nativeDashboards.themeId.value = settings.get(nativeDashboardsTheme);
+        // Only the skins worn keep their images and baked cards in
+        // memory: a dashboard with a skin of its own keeps wearing it.
+        skinsWorn.sweep();
+      }
+      // Home Assistant's words on the native dashboards follow the app's
+      // language.
+      if (e.key == uiLanguage.key) {
+        unawaited(nativeDashboards.socket.refreshWords());
       }
       if (e.key == sendspinMaUrl.key || e.key == sendspinMaToken.key) {
         plugins.maSocket?.restart();
@@ -623,10 +1547,463 @@ class AppContainer {
   }
 
   Future<void> dispose() async {
+    screensaver.activeView.removeListener(nativeDashboards.backgroundShown);
+    screensaver.nowPlayingCovers.removeListener(
+      nativeDashboards.backgroundShown,
+    );
+    pluginViews.dispose();
     for (final manager in _ordered.reversed) {
       await manager.dispose();
     }
     await log.dispose();
     await bus.dispose();
   }
+}
+
+/// The Sendspin player and the Music Library as a native dashboard's Mini
+/// media player card sees them: the player the Now Playing surfaces
+/// follow, and the library when a source is set up.
+/// [now] when there is one, else [queued].
+class _PlayerTrack extends ValueNotifier<Map<String, Object?>?> {
+  _PlayerTrack(this.now, this.queued) : super(now.value ?? queued.value) {
+    now.addListener(_follow);
+    queued.addListener(_follow);
+  }
+
+  final ValueListenable<Map<String, Object?>?> now;
+  final ValueListenable<Map<String, Object?>?> queued;
+
+  void _follow() => value = now.value ?? queued.value;
+}
+
+/// The kiosk's cameras for the native players, from Settings > Cameras.
+class _KioskCameras implements KioskCameras {
+  _KioskCameras(this.c);
+
+  final AppContainer c;
+
+  @override
+  List<({String id, String name})> get list => [
+    for (final camera in c.camera.config.cameras)
+      (id: camera.id, name: camera.name),
+  ];
+
+  @override
+  String? sourceOf(String id) => c.camera.config.sourceKey(id);
+
+  @override
+  List<String> transports(String id) => c.camera.viewTransports(id);
+
+  @override
+  Future<Map<String, Object?>?> rtcConfig(String id) =>
+      c.camera.rtcConfigFor(id);
+
+  @override
+  Future<({String answer, Future<void> Function() close})> offer(
+    String id,
+    String offer,
+    void Function(Map<String, Object?> candidate) onCandidate, {
+    bool fullscreen = false,
+  }) => c.camera.nativeOffer(
+    cameraId: id,
+    offer: offer,
+    onCandidate: onCandidate,
+    fullscreen: fullscreen,
+  );
+
+  @override
+  Future<String?> hlsUrl(String id) => c.camera.nativeHlsUrl(id);
+
+  @override
+  Future<String?> go2rtcHlsUrl(String id, {bool fullscreen = false}) =>
+      c.camera.nativeGo2RtcHls(id, fullscreen: fullscreen);
+
+  @override
+  void releaseGo2rtcHls(String url) => c.camera.releaseNativeHls(url);
+
+  @override
+  CameraMjpegTarget? mjpegTarget(String id, {bool fullscreen = false}) =>
+      c.camera.nativeMjpegTarget(id, fullscreen: fullscreen);
+
+  @override
+  Future<String?> snapshotUrl(String id, {bool fullscreen = false}) async {
+    final r = await c.camera.snapshotEndpoint(
+      cameraId: id,
+      fullscreen: fullscreen,
+    );
+    return r['ok'] == true ? r['url'] as String? : null;
+  }
+
+  @override
+  bool get allowH265 => c.settings.get(cameraAllowH265);
+}
+
+class _KioskDashboardTimers implements DashboardTimers {
+  _KioskDashboardTimers(this.c);
+
+  final AppContainer c;
+
+  @override
+  ValueListenable<List<VoiceTimer>> get running => c.voiceTimers.timers;
+
+  @override
+  ValueListenable<List<VoiceTimer>> get finished => c.voiceTimers.alerts;
+
+  @override
+  bool get enabled => c.voiceTimers.enabled;
+
+  @override
+  bool get canStart => c.voiceTimers.canStart;
+
+  @override
+  bool canEdit(VoiceTimer timer) => c.voiceTimers.canEdit(timer);
+
+  @override
+  Future<String?> start(int seconds) => c.voiceTimers.start(seconds: seconds);
+
+  @override
+  void control(String id, String action) => c.voiceTimers.control(id, action);
+
+  @override
+  void setRemaining(String id, int seconds) =>
+      c.voiceTimers.setRemaining(id, seconds);
+}
+
+class _KioskDashboardAlarms extends ChangeNotifier implements DashboardAlarms {
+  _KioskDashboardAlarms(this.c);
+
+  final AppContainer c;
+  bool _watching = false;
+  Object? _last;
+
+  /// Listens once a card asks, and from then on for the app's life as the
+  /// other cards' sources do.
+  @override
+  Listenable get changes {
+    if (!_watching) {
+      _watching = true;
+      _last = _shown;
+      c.bus.on<AlarmStateChanged>().listen((_) => _tell());
+      c.bus.on<SettingChanged>().listen((e) {
+        if (e.key == alarmsClock24h.key) _tell();
+      });
+      c.users.activeUser.addListener(_tell);
+      c.users.revision.addListener(_tell);
+    }
+    return this;
+  }
+
+  /// What the cards draw. The alarms tell of their state every few
+  /// seconds, and only a change redraws the cards.
+  Object get _shown {
+    final out = skipped(DateTime.now());
+    return (
+      c.alarms.alarms.value,
+      c.alarms.status.value,
+      out?.at,
+      out?.ids.join(','),
+      clock24h,
+      canManage,
+    );
+  }
+
+  void _tell() {
+    final now = _shown;
+    if (now == _last) return;
+    _last = now;
+    notifyListeners();
+  }
+
+  @override
+  List<Alarm> get alarms => c.alarms.alarms.value;
+
+  @override
+  AlarmStatus get status => c.alarms.status.value;
+
+  @override
+  DateTime? upcoming(Alarm alarm, DateTime now) =>
+      c.alarms.upcoming(alarm, now);
+
+  @override
+  bool leftOut(String id, DateTime at) => c.alarms.leavesOut(id, at);
+
+  @override
+  ({List<String> ids, DateTime at})? skipped(DateTime now) =>
+      c.alarms.skippedNext(now);
+
+  @override
+  bool get clock24h => c.settings.get(alarmsClock24h);
+
+  @override
+  bool get canManage => c.users.canManageAlarms;
+
+  @override
+  Future<({Alarm alarm, bool existed})> set(
+    int hour,
+    int minute,
+    List<int> days,
+  ) async {
+    try {
+      final alarm = await c.alarms.save(
+        Alarm(
+          id: newAlarmId(),
+          hour: hour,
+          minute: minute,
+          days: days,
+          sunrise: c.settings.get(alarmsSunriseOnNew),
+        ),
+      );
+      return (alarm: alarm, existed: false);
+    } on DuplicateAlarm catch (e) {
+      if (!e.existing.on) await c.alarms.setEnabled(e.existing.id, true);
+      return (alarm: e.existing, existed: true);
+    }
+  }
+
+  @override
+  Future<void> setEnabled(String id, bool on) => c.alarms.setEnabled(id, on);
+
+  @override
+  Future<void> skip() => c.alarms.skip(source: 'dashboard');
+
+  @override
+  Future<void> unskip() => c.alarms.unskip(source: 'dashboard');
+
+  @override
+  Future<void> stop() => c.alarms.stop(source: 'dashboard');
+
+  @override
+  void open([String? id]) {
+    final perms = c.users.activeRole.permissions;
+    if (c.users.rolePermissionsEnforced &&
+        !perms.admin &&
+        !perms.alarmsTimers) {
+      return;
+    }
+    c.alarms.focus.value = id;
+    c.alarms.visible.value = true;
+  }
+}
+
+class _KioskDashboardCalendar implements DashboardCalendar {
+  _KioskDashboardCalendar(this.c);
+
+  final AppContainer c;
+
+  @override
+  late final Listenable changes = Listenable.merge([
+    c.calendar.snapshot,
+    c.calendar.calendars,
+    c.calendar.hidden,
+    c.calendar.pictures,
+  ]);
+
+  @override
+  List<CalendarSource> get calendars => c.calendar.enabled;
+
+  @override
+  Set<String> get hidden => c.calendar.hidden.value;
+
+  @override
+  List<CalendarEvent> get events => c.calendar.snapshot.value.events;
+
+  @override
+  bool get clock24h => c.settings.get(calendarClock24h);
+
+  @override
+  ({String url, Map<String, String> headers})? picture(String entity) {
+    final person = c.calendar.source(entity)?.person ?? '';
+    final url = person.isEmpty ? null : c.calendar.pictures.value[person];
+    if (url == null) return null;
+    return (
+      url: url,
+      headers: {'Authorization': 'Bearer ${c.settings.get(haToken)}'},
+    );
+  }
+
+  @override
+  void watch(Object holder, DateTime from, DateTime to) =>
+      c.calendar.watch(holder, from, to);
+
+  @override
+  void unwatch(Object holder) => c.calendar.unwatch(holder);
+}
+
+class _KioskDashboardUsers implements DashboardUsers {
+  _KioskDashboardUsers(this.c);
+
+  final AppContainer c;
+
+  @override
+  late final Listenable changes = Listenable.merge([
+    c.users.activeUser,
+    c.users.revision,
+    c.users.pictures,
+  ]);
+
+  @override
+  KioskUser get activeUser => c.users.activeUser.value;
+
+  @override
+  KioskRole get activeRole => c.users.activeRole;
+
+  @override
+  List<KioskUser> get selectableUsers => c.users.selectableUsers;
+
+  @override
+  bool get canSwitch =>
+      c.users.selectableUsers.length > 1 && c.users.activeCanSwitchProfiles;
+
+  @override
+  KioskRole roleOf(KioskUser user) => c.users.roleOf(user);
+
+  @override
+  bool requiresPin(KioskUser user) => c.users.requiresPinForManualSwitch(user);
+
+  @override
+  ({String url, Map<String, String> headers})? picture(String personEntity) =>
+      c.users.pictureRequest(personEntity);
+
+  @override
+  void openSwitcher({String? userId}) {
+    if (!canSwitch) return;
+    c.bus.publish(ProfileSwitcherRequested(targetUserId: userId));
+  }
+}
+
+class _KioskDashboardTodo implements DashboardTodo {
+  _KioskDashboardTodo(this.c);
+
+  final AppContainer c;
+
+  @override
+  late final Listenable changes = Listenable.merge([
+    c.todo.lists,
+    c.todo.items,
+    c.todo.link,
+    c.todo.pictures,
+    c.users.activeUser,
+    c.users.revision,
+  ]);
+
+  @override
+  List<TodoList> get lists => c.todo.shown;
+
+  @override
+  List<TodoList> get all => [
+    for (final l in c.todo.lists.value)
+      if (c.todo.visibleToActiveUser?.call(l) ?? true) l,
+  ];
+
+  @override
+  TodoList? list(String entity) {
+    final l = c.todo.list(entity);
+    if (l == null) return null;
+    return (c.todo.visibleToActiveUser?.call(l) ?? true) ? l : null;
+  }
+
+  @override
+  List<TodoItem>? items(String entity) => c.todo.items.value[entity];
+
+  @override
+  bool get offline => c.todo.link.value == TodoLink.offline;
+
+  @override
+  bool get allowEdit => c.todo.allowEdit;
+
+  @override
+  ({String url, Map<String, String> headers})? picture(String entity) {
+    final person = c.todo.list(entity)?.person ?? '';
+    final url = person.isEmpty ? null : c.todo.pictures.value[person];
+    if (url == null) return null;
+    return (
+      url: url,
+      headers: {'Authorization': 'Bearer ${c.settings.get(haToken)}'},
+    );
+  }
+
+  @override
+  void watch(Object holder, {Set<String>? entities}) =>
+      c.todo.watch(holder, entities: entities);
+
+  @override
+  void unwatch(Object holder) => c.todo.unwatch(holder);
+
+  @override
+  Future<void> setDone(String entity, TodoItem item, bool done) =>
+      c.todo.setDone(entity, item, done);
+
+  @override
+  Future<void> addItem(String entity, String summary) =>
+      c.todo.addItem(entity, summary);
+}
+
+class _KioskDashboardMedia implements DashboardMedia {
+  _KioskDashboardMedia(this.c);
+
+  final AppContainer c;
+
+  /// The track on show, or the one queued while nothing has played yet,
+  /// as the Overview names it.
+  @override
+  late final ValueListenable<Map<String, Object?>?> nowPlaying = _PlayerTrack(
+    c.sendspin.nowPlaying,
+    c.sendspin.queued,
+  );
+
+  @override
+  String get playerName => c.sendspin.playerChipName;
+
+  @override
+  bool get volumeAvailable => c.sendspin.volumeAvailable;
+
+  @override
+  int? get volumeLevel => c.sendspin.volumeLevel;
+
+  @override
+  Future<void> control(String command) => c.sendspin.control(command);
+
+  @override
+  Future<void> setVolume(int percent) => c.sendspin.setVolume(percent);
+
+  @override
+  bool get muted => c.sendspin.muted;
+
+  @override
+  Future<void> toggleMute() => c.sendspin.toggleMute();
+
+  @override
+  Future<void> setMuted(bool muted) => c.sendspin.setMuted(muted);
+
+  @override
+  Future<Uint8List?> artwork(String url) => c.sendspin.loadArtwork(url);
+
+  @override
+  bool get libraryAvailable => c.musicLibrary.available.isNotEmpty;
+
+  @override
+  Future<void> showNowPlaying() => c.sendspin.showFullscreen();
+
+  @override
+  ValueListenable<List<Map<String, Object?>>> get queue =>
+      c.sendspin.queueItems;
+
+  @override
+  ValueListenable<int> get queueUpNext => c.sendspin.queueUpNext;
+
+  @override
+  void holdQueue(Object holder) => c.sendspin.holdQueue(holder);
+
+  @override
+  void releaseQueue(Object holder) => c.sendspin.releaseQueue(holder);
+
+  @override
+  bool get queueAvailable => c.sendspin.queueAvailable;
+
+  @override
+  Future<({List<Map<String, Object?>> items, int upNext})> readQueue() =>
+      c.sendspin.readQueue();
+
+  @override
+  Future<bool> playQueueItem(String id) => c.sendspin.playQueueItem(id);
 }

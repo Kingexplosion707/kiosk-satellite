@@ -18,14 +18,17 @@ import '../analytics/usage_counters.dart';
 import '../home_assistant/ha_tts.dart';
 import '../settings/definitions.dart' as defs;
 import '../settings/settings_manager.dart';
+import '../voice_timers/voice_timer_manager.dart';
 import '../wake_word/engine.dart';
 import '../wake_word/pryon/pryon_catalog.dart';
+import '../wake_word/vsww/native_mic.dart';
 import '../wake_word/wake_word_manager.dart';
 import 'assist_view.dart';
+import 'companion_voice.dart';
 import 'chat_log.dart';
 import 'custom_wake_models.dart';
 import 'ha_socket.dart';
-import 'migration.dart';
+import 'realtime/gateway_realtime.dart';
 import 'realtime/gemini_live_backend.dart';
 import 'realtime/mcp_client.dart';
 import 'realtime/openai_realtime_backend.dart';
@@ -76,25 +79,28 @@ enum RealtimeStatus { unconfigured, unvalidated, validated, failed }
 /// Active only on the native runtime with Voice Satellite enabled. On the
 /// dashboard runtime the Voice Satellite integration's engine in the page
 /// drives the wake word manager itself, and this manager keeps its hands off.
-class VoiceManager extends Manager {
+class VoiceManager extends Manager implements CompanionVoice {
   VoiceManager(
     super.bus,
     super.commands,
     super.log,
     this._settings,
     this._esphome,
-    this._wakeWord,
-  );
+    this._wakeWord, {
+    HaSocket? haSocket,
+  }) : _haOverride = haSocket;
 
   final SettingsManager _settings;
   final BtProxyManager _esphome;
   final WakeWordManager _wakeWord;
+  final HaSocket? _haOverride;
 
   @override
   String get name => 'voice';
 
   /// What the assist overlay draws.
-  final view = ValueNotifier<AssistView>(AssistView.hidden);
+  @override
+  final ValueNotifier<AssistView> view = ValueNotifier(AssistView.hidden);
 
   /// A Voice Match enrollment on this kiosk: the reading screen while it
   /// records, then its result card for a few seconds. Null otherwise.
@@ -129,13 +135,23 @@ class VoiceManager extends Manager {
     );
   }
 
+  /// On a companion screen, the turn of the kiosk it shows in the same
+  /// states, for plugins. Null when this kiosk is not one. The sensor, the
+  /// lights and the broadcasts follow only this kiosk's own turns.
+  String? get companionState => companionScreen
+      ? satelliteState(_companionView, busy: _companionView.visible)
+      : null;
+
   /// Seconds into the answer (or announcement) playing now and its length,
   /// while the player knows both; the overlay paces a long answer's scroll
   /// to it.
-  ({double elapsed, double duration})? get playback => _session.playback;
+  @override
+  ({double elapsed, double duration})? get playback =>
+      companionScreen ? _companionPlayback : _session.playback;
 
   /// The bar's audio level, 0..1.
-  final level = ValueNotifier<double>(0);
+  @override
+  final ValueNotifier<double> level = ValueNotifier(0);
 
   final homeAssistant = ValueNotifier<VoiceHaState>(const VoiceHaState());
 
@@ -154,12 +170,48 @@ class VoiceManager extends Manager {
 
   late final VoiceSession _session;
 
+  /// Optional personal Home Assistant token override for Realtime MCP tool
+  /// calls (resolved from the recognized Voice Match speaker or active user).
+  String Function()? realtimeHaToken;
+
+  /// Optional fallback speaker display name for Realtime conversations when
+  /// Voice Match is off and a non-Guest user is active on the kiosk.
+  String Function()? realtimeFallbackSpeaker;
+
+  /// Resolves the Ground Control Voice Match policy (`'anyone'`, `'enrolled'`
+  /// or `'people'`) and person IDs from `voice_match.policy` and Users & Roles.
+  ({String policy, List<String> people}) Function(String policySetting)?
+  resolveVoiceMatchGate;
+
+  /// The user under Users & Roles a recognized voice belongs to: their
+  /// color (`#RRGGBB`, null to keep Ground Control's) and their Home
+  /// Assistant person. [id] and [name] are Ground Control's.
+  ({String? color, String person}) Function(String? id, String name)?
+  speakerProfile;
+
+  /// Ground Control's `speaker` event with [speakerProfile]'s color and
+  /// person, so the overlay, the lights and plugins all show the same.
+  Map<String, Object?> _withProfile(Map<String, Object?> e) {
+    final name = e['name'];
+    final resolve = speakerProfile;
+    if (e['type'] != 'speaker' || name is! String || name.isEmpty) return e;
+    if (resolve == null) return e;
+    final id = e['id'];
+    final profile = resolve(id is String ? id : null, name);
+    return {
+      ...e,
+      'color': profile.color ?? e['color'],
+      'person': profile.person,
+    };
+  }
+
   /// Realtime conversations, for the wake words routed to them.
   late final RealtimeSession _realtime;
 
   /// How much of a realtime conversation's closing silence is left, 0..1:
   /// the docked bar drains with it. 1 while it is not counting down.
-  final dockCountdown = ValueNotifier<double>(1);
+  @override
+  final ValueNotifier<double> dockCountdown = ValueNotifier(1);
 
   /// The last problem each realtime provider ran into: a conversation
   /// that could not connect, or tools that were missing when it saved.
@@ -169,10 +221,12 @@ class VoiceManager extends Manager {
 
   /// Ticks when a provider's status may read differently, for its row.
   final realtimeStatusRevision = ValueNotifier<int>(0);
-  late final HaSocket _ha = HaSocket(
-    baseUrl: () => _settings.get(defs.haUrl),
-    token: () => _settings.get(defs.haToken),
-  );
+  late final HaSocket _ha =
+      _haOverride ??
+      HaSocket(
+        baseUrl: () => _settings.get(defs.haUrl),
+        token: () => _settings.get(defs.haToken),
+      );
 
   final _subs = <StreamSubscription<Object?>>[];
 
@@ -184,6 +238,7 @@ class VoiceManager extends Manager {
       SoundProgress(id: id, position: position, duration: length),
     ),
     measure: _measure,
+    volume: () => _settings.get(defs.voiceTtsOutputVolume).round(),
     log: (line) => log.info(name, 'speaker: $line'),
   );
 
@@ -228,13 +283,6 @@ class VoiceManager extends Manager {
         ? (data['seconds'] as num?)?.toDouble()
         : null;
   }
-
-  late final VoiceMigration _migration = VoiceMigration(_settings, _ha);
-
-  /// The migration switch's steps while it runs: [{id, state}] with state
-  /// todo, run, done or failed. Both wizards draw it.
-  final migrationSteps = ValueNotifier<List<Map<String, String>>>(const []);
-  bool _migrating = false;
 
   /// The custom wake words Home Assistant offered on its last request.
   List<ExternalWakeWord> _external = const [];
@@ -293,7 +341,7 @@ class VoiceManager extends Manager {
   /// The timers with their alert up, by id.
   final _ringing = <String>{};
 
-  static const timerEntity = 'native';
+  static const timerEntity = VoiceTimerManager.nativeEntity;
 
   Timer? _previewTimer;
 
@@ -321,12 +369,13 @@ class VoiceManager extends Manager {
   int _audioRefused = 0;
   final _eventLog = <String>[];
 
-  bool get nativeRuntime => _settings.get(defs.voiceRuntime) == 'native';
-  bool get enabled => nativeRuntime && _settings.get(defs.voiceEnabled);
+  /// The kiosk runs the satellite. A companion screen does not: it shows
+  /// the sessions of the kiosk it is a companion of ([companionScreen]).
+  bool get enabled => _settings.voiceSatelliteOn;
 
-  /// Voice Satellite's engine in the dashboard must not run: the native
-  /// runtime owns the satellite (see kiosk_screen's suppress script).
-  bool get suppressPageEngine => nativeRuntime;
+  /// Voice Satellite on as a companion screen.
+  @override
+  bool get companionScreen => _settings.companionScreen;
 
   VoiceSessionOptions _options() => VoiceSessionOptions(
     seamless: _settings.get(defs.voiceSeamlessWake),
@@ -347,6 +396,7 @@ class VoiceManager extends Manager {
   /// Kiosk Satellite Ground Control's address while it is connected, from
   /// GroundControlManager.
   String? _groundControlUrl;
+  String? _groundControlTicket;
 
   @override
   Future<void> init() async {
@@ -376,9 +426,10 @@ class VoiceManager extends Manager {
       onSpeaker: _publishSpeaker,
     );
     _subs.add(
-      bus.on<GroundControlServiceChanged>().listen(
-        (e) => _groundControlUrl = e.baseUrl,
-      ),
+      bus.on<GroundControlServiceChanged>().listen((e) {
+        _groundControlUrl = e.baseUrl;
+        _groundControlTicket = e.ticket;
+      }),
     );
     _realtime = RealtimeSession(
       backend: _realtimeBackend,
@@ -405,6 +456,7 @@ class VoiceManager extends Manager {
       onIdle: _resumeWake,
       location: realtimeLocation,
       voiceMatch: _VoiceMatch(this),
+      fallbackSpeaker: () => realtimeFallbackSpeaker?.call() ?? '',
       onSpeaker: _publishSpeaker,
     );
     _enroller = VoiceMatchEnroller(
@@ -471,10 +523,14 @@ class VoiceManager extends Manager {
             log.info(name, 'realtime: instructions changed, history cleared');
           }
           // A provider's key or endpoint moved: its model and voice lists
-          // may too.
+          // may too. Vercel's voices are those of its model's provider.
           for (final provider in RealtimeProvider.values) {
             final d = _realtimeDefs(provider);
-            if (e.key != d.apiKey.key && e.key != d.endpoint.key) continue;
+            final voices =
+                provider == RealtimeProvider.vercel && e.key == d.model.key;
+            if (e.key != d.apiKey.key && e.key != d.endpoint.key && !voices) {
+              continue;
+            }
             _scheduleRealtimeCheck(provider);
             _catalogTimers[provider]?.cancel();
             _catalogTimers[provider] = Timer(
@@ -529,8 +585,8 @@ class VoiceManager extends Manager {
               !_settings.get(defs.timersEnabled)) {
             unawaited(_dropTimers());
           }
-          if (e.key == defs.voiceRuntime.key ||
-              e.key == defs.voiceEnabled.key ||
+          if (e.key == defs.voiceEnabled.key ||
+              e.key == defs.voiceCompanionMode.key ||
               e.key == defs.voiceMute.key ||
               e.key == defs.voiceWakeWordEngine.key ||
               e.key == defs.voiceAmazonLocale.key ||
@@ -548,8 +604,8 @@ class VoiceManager extends Manager {
               e.key == defs.voiceAmazonLocale.key) {
             _refreshSelects();
           }
-          if (e.key == defs.voiceRuntime.key ||
-              e.key == defs.voiceEnabled.key) {
+          if (e.key == defs.voiceEnabled.key ||
+              e.key == defs.voiceCompanionMode.key) {
             _watchSelects();
           }
           // A pick from the fleet leader (or a backup): Home Assistant owns
@@ -562,7 +618,7 @@ class VoiceManager extends Manager {
             if (_settings.importing) unawaited(_applySelect(entry.key, value));
           }
           if ((e.key == defs.voiceMuteTimers.key ||
-                  e.key == defs.voiceTimerPills.key ||
+                  e.key == defs.timersDisplay.key ||
                   e.key == defs.voiceTimerNameOnAlert.key ||
                   e.key == defs.voiceTimerAlertPill.key) &&
               _ringing.isNotEmpty) {
@@ -625,31 +681,11 @@ class VoiceManager extends Manager {
             if (muted is! bool) {
               return const CommandResult.fail('muted must be true or false');
             }
-            if (nativeRuntime) {
-              if (!enabled) {
-                return const CommandResult.fail('Voice Satellite is off');
-              }
-              await _settings.set(defs.voiceMute, muted, source: 'command');
-              return CommandResult.ok(muted);
+            if (!enabled) {
+              return const CommandResult.fail('Voice Satellite is off');
             }
-            // The dashboard runtime: the mute is the integration's own
-            // switch in Home Assistant.
-            final controls = await commands.execute('vsControls', const {});
-            final data = controls.ok ? controls.data : null;
-            final entities = data is Map ? data['entities'] : null;
-            final mute = entities is Map ? entities['mute'] : null;
-            final id = mute is Map ? mute['entity_id'] : null;
-            if (id is! String || id.isEmpty) {
-              return const CommandResult.fail(
-                'Voice Satellite has no mute switch',
-              );
-            }
-            final result = await commands.execute('haCallService', {
-              'domain': 'switch',
-              'service': muted ? 'turn_on' : 'turn_off',
-              'entity_id': id,
-            });
-            return result.ok ? CommandResult.ok(muted) : result;
+            await _settings.set(defs.voiceMute, muted, source: 'command');
+            return CommandResult.ok(muted);
           },
         ),
       )
@@ -682,7 +718,7 @@ class VoiceManager extends Manager {
               'A realtime provider\'s status as its row reads it: {status '
               '(unconfigured, unvalidated, validated or failed), error, '
               'toolsError (the error is about the tools), ready, provider}',
-          params: const {'provider': 'openai, xai or gemini'},
+          params: const {'provider': 'openai, xai, gemini or vercel'},
           quiet: true,
           handler: (p) async {
             final provider = RealtimeProvider.byId('${p['provider'] ?? ''}');
@@ -706,15 +742,15 @@ class VoiceManager extends Manager {
               'the session: {connected, error, tools, toolsError}. A saved '
               'provider is a choice in the Assistant selects',
           params: const {
-            'provider': 'openai, xai or gemini',
+            'provider': 'openai, xai, gemini or vercel',
             'apiKey': 'optional, the key to use (left out keeps the saved one)',
             'endpoint': 'the endpoint, empty for the provider\'s own',
             'model': 'the model, empty for the provider\'s default',
             'voice': 'the voice, empty for the provider\'s default',
             'reasoning':
-                'OpenAI: minimal, low, medium, high or xhigh. Gemini: '
-                'minimal, low, medium or high. Empty for the model\'s '
-                'default',
+                'OpenAI, and Vercel with an OpenAI model: minimal, low, '
+                'medium, high or xhigh. Gemini: minimal, low, medium or '
+                'high. Empty for the model\'s default',
             'search': 'Gemini and xAI: true for the provider\'s own web search',
             'x_search': 'xAI only: true for its X search',
             'proactive':
@@ -745,7 +781,7 @@ class VoiceManager extends Manager {
               'and switches go back to their defaults and it leaves the '
               'Assistant selects. A wake word it answered goes back to '
               'Assist',
-          params: const {'provider': 'openai, xai or gemini'},
+          params: const {'provider': 'openai, xai, gemini or vercel'},
           handler: (p) async {
             final id = '${p['provider'] ?? ''}';
             if (!RealtimeProvider.values.any((r) => r.id == id)) {
@@ -754,6 +790,25 @@ class VoiceManager extends Manager {
             await realtimeClear(RealtimeProvider.byId(id));
             return const CommandResult.ok();
           },
+        ),
+      )
+      ..register(
+        Command(
+          name: 'voiceRealtimeVoices',
+          description:
+              'The voices a realtime provider offers for a model: {voices}. '
+              'Vercel AI Gateway\'s depend on whose model it is',
+          params: const {
+            'provider': 'openai, xai, gemini or vercel',
+            'model': 'the model, empty for the provider\'s default',
+          },
+          quiet: true,
+          handler: (p) async => CommandResult.ok({
+            'voices': realtimeVoices(
+              RealtimeProvider.byId('${p['provider'] ?? ''}'),
+              '${p['model'] ?? ''}',
+            ),
+          }),
         ),
       )
       ..register(
@@ -1035,7 +1090,7 @@ class VoiceManager extends Manager {
           handler: (p) async {
             final prompt = '${p['prompt'] ?? ''}'.trim();
             if (prompt.isEmpty) return const CommandResult.fail('no prompt');
-            if (!enabled || !nativeRuntime) {
+            if (!enabled) {
               return const CommandResult.fail('Voice Satellite is off');
             }
             if (_session.busy) {
@@ -1043,6 +1098,7 @@ class VoiceManager extends Manager {
             }
             final slot = (p['pipeline'] as num?)?.toInt() == 2 ? 2 : 1;
             _assistant = slot;
+            _wakePhrase = '';
             final gen = _session.beginShow(prompt);
             if (gen == null) {
               return const CommandResult.fail('a turn is on screen');
@@ -1138,7 +1194,6 @@ class VoiceManager extends Manager {
         ),
       );
 
-    _registerMigrationCommands();
     _registerCustomModelCommands();
     await _custom.init();
     await _sync();
@@ -1163,9 +1218,12 @@ class VoiceManager extends Manager {
   ].join('|');
 
   /// Home Assistant reads the wake words for its selects only when it asks
-  /// the kiosk for its configuration, which it does as the ESPHome entry
-  /// sets up. When the list changed (a custom model, another engine), the
-  /// entry is reloaded so the selects offer what the kiosk has now.
+  /// the kiosk for its configuration, which it does each time it connects.
+  /// When the list changed (a custom model, another engine), its session is
+  /// closed so it connects again and the selects offer what the kiosk has
+  /// now. Reloading the ESPHome entry did the same until Home Assistant
+  /// 2026.12, which clears the device's timers on a reload but keeps them
+  /// across a reconnect.
   void _refreshSelects() {
     _wakeWordsChangedAt = DateTime.now();
     bus.publish(const RemoteStatusChanged('voice-selects'));
@@ -1176,12 +1234,19 @@ class VoiceManager extends Manager {
       () => bus.publish(const RemoteStatusChanged('voice-selects')),
     );
     _selectsTimer?.cancel();
-    _selectsTimer = Timer(const Duration(seconds: 2), () {
-      final satellite = homeAssistant.value.satelliteEntity;
-      if (!enabled || satellite.isEmpty || _offeredSent.isEmpty) return;
-      if (_offeredSignature() == _offeredSent) return;
-      unawaited(_reloadEsphomeEntry(satellite));
-    });
+    _selectsTimer = Timer(const Duration(seconds: 2), _reconnectForSelects);
+  }
+
+  void _reconnectForSelects() {
+    if (!enabled || !homeAssistant.value.subscribed) return;
+    if (_offeredSent.isEmpty || _offeredSignature() == _offeredSent) return;
+    // Closing the session ends a turn or an announcement, so wait it out.
+    if (_session.busy) {
+      _selectsTimer = Timer(const Duration(seconds: 2), _reconnectForSelects);
+      return;
+    }
+    log.info(name, 'reconnecting Home Assistant for the new wake words');
+    unawaited(_esphome.voiceReconnect());
   }
 
   // ── Home Assistant's selects, mirrored ─────────────────────────────────
@@ -1195,7 +1260,7 @@ class VoiceManager extends Manager {
 
   Future<void> _rewatchSelects() async {
     final entities = homeAssistant.value.entities;
-    final want = enabled && nativeRuntime && entities.isNotEmpty;
+    final want = enabled && entities.isNotEmpty;
     final signature = want
         ? jsonEncode(SplayTreeMap<String, String>.from(entities))
         : '';
@@ -1366,10 +1431,10 @@ class VoiceManager extends Manager {
     for (var attempt = 0; attempt < 20; attempt++) {
       if (attempt > 0) await Future<void>.delayed(const Duration(seconds: 3));
       if (_applying[key] != option) return;
-      if (!enabled || !nativeRuntime) break;
+      if (!enabled) break;
       final entity = homeAssistant.value.entities[key];
       if (entity == null) continue;
-      final state = await _migration.stateOf(entity);
+      final state = await _haEntityState(entity);
       if (state?['state'] == option) {
         _applying.remove(key);
         return;
@@ -1607,345 +1672,26 @@ class VoiceManager extends Manager {
       );
   }
 
-  // ── migration ──────────────────────────────────────────────────────────
-
-  static const _satelliteParam =
-      "the integration's assist_satellite to migrate from, else the one the "
-      'dashboard assigned';
-
-  void _pickSatellite(Map<String, Object?> params) =>
-      _migration.picked = '${params['satellite'] ?? ''}'.trim();
-
-  void _registerMigrationCommands() {
-    commands
-      ..register(
-        Command(
-          name: 'voiceMigrationCheck',
-          description:
-              'Before migrating from the Voice Satellite integration: Home '
-              'Assistant connected, this kiosk added through ESPHome, an '
-              'administrator token, the microphone allowed',
-          params: const {
-            'deferred':
-                'true at onboarding: Home Assistant only, the kiosk '
-                'is added and the microphone allowed later',
-          },
-          quiet: true,
-          handler: (p) async => CommandResult.ok(
-            await migrationCheck(deferred: p['deferred'] == true),
-          ),
-        ),
-      )
-      ..register(
-        Command(
-          name: 'voiceMigrationPlan',
-          description:
-              'What the migration carries over from the old satellite, group '
-              'by group, and the values in each',
-          params: const {'satellite': _satelliteParam},
-          quiet: true,
-          handler: (p) async {
-            _pickSatellite(p);
-            try {
-              return CommandResult.ok(await migrationPlan());
-            } catch (e) {
-              return CommandResult.fail('$e');
-            }
-          },
-        ),
-      )
-      ..register(
-        Command(
-          name: 'voiceMigrationAutomations',
-          description:
-              'Automations and scripts that reference the old satellite. '
-              'Listed only: the migration never changes them.',
-          params: const {'satellite': _satelliteParam},
-          quiet: true,
-          handler: (p) async {
-            _pickSatellite(p);
-            try {
-              final entities = await _migration.oldEntities();
-              return CommandResult.ok({
-                'items': await _migration.automations(entities),
-              });
-            } catch (e) {
-              return CommandResult.fail('$e');
-            }
-          },
-        ),
-      )
-      ..register(
-        Command(
-          name: 'vsMigrate',
-          description:
-              'Migrate from the Voice Satellite integration to native Voice '
-              'Satellite: carry the groups over, stop the dashboard engine, '
-              'start here, set the kiosk\'s entities, check. Rolls back on '
-              'failure.',
-          params: const {
-            'groups': 'voice, appearance, conversation, assistant, timers',
-            'deferred':
-                'true at onboarding: turn on without waiting for '
-                'Home Assistant, its selects set once it adds the kiosk',
-            'satellite': _satelliteParam,
-          },
-          handler: (p) async {
-            _pickSatellite(p);
-            final raw = p['groups'];
-            final groups = raw is List
-                ? [for (final g in raw) '$g']
-                : VoiceMigration.groups;
-            final result = await migrate(
-              groups,
-              deferred: p['deferred'] == true,
-            );
-            return result['ok'] == true
-                ? CommandResult.ok(result)
-                : CommandResult.fail('${result['error']}');
-          },
-        ),
-      )
-      ..register(
-        Command(
-          name: 'voiceMigrationProgress',
-          description: 'The migration switch\'s steps while it runs',
-          quiet: true,
-          handler: (_) async => CommandResult.ok({
-            'running': _migrating,
-            'steps': migrationSteps.value,
-          }),
-        ),
-      )
-      ..register(
-        Command(
-          name: 'vsRollback',
-          description:
-              'Run Voice Satellite from the dashboard again (the integration '
-              'must still be installed). Nothing set here is lost.',
-          handler: (_) async {
-            await rollback();
-            return const CommandResult.ok();
-          },
-        ),
-      );
-  }
-
-  Future<Map<String, Object?>> migrationCheck({bool deferred = false}) async {
-    final checks = <Map<String, Object?>>[];
-    final ha = await commands.execute('haStatus', const {});
-    final connected =
-        ha.ok && ha.data is Map && (ha.data as Map)['connected'] == true;
-    checks.add({'id': 'homeAssistant', 'ok': connected});
-    if (deferred) {
-      return {
-        'checks': checks,
-        'ready': connected,
-        'satellite': _migration.oldSatellite,
-      };
-    }
-    final esphomeOn = _settings.get(defs.esphomeEnabled);
-    var added = false;
-    if (esphomeOn) {
-      final status = await commands.execute('esphomeStatus', const {});
-      added =
-          status.ok &&
-          status.data is Map &&
-          ((status.data as Map)['clients'] as num? ?? 0) > 0;
-    }
-    checks.add({'id': 'esphome', 'ok': added, 'esphomeOn': esphomeOn});
-    // Unknown when Home Assistant did not answer: that says nothing about
-    // the token's user.
-    var admin = false;
-    var known = false;
-    if (connected) {
-      try {
-        final user = await _ha.request({'type': 'auth/current_user'});
-        admin = user is Map && user['is_admin'] == true;
-        known = user is Map;
-      } catch (e) {
-        log.warn(name, 'token user not checked: $e');
-      }
-    }
-    checks.add({
-      'id': 'admin',
-      'ok': admin,
-      'warnOnly': true,
-      'unknown': !known,
-    });
-    final perms = await commands.execute('getSystemPermissions', const {});
-    final mic =
-        perms.ok &&
-        perms.data is Map &&
-        (perms.data as Map)['microphone'] == true;
-    checks.add({'id': 'microphone', 'ok': mic});
-    return {
-      'checks': checks,
-      'ready': connected && added && mic,
-      'satellite': _migration.oldSatellite,
-    };
-  }
-
-  Future<Map<String, Object?>> migrationPlan() async {
-    final entities = await _migration.oldEntities();
-    final storage = await commands.execute('getLocalStorage', const {});
-    final browser = await _migration.oldBrowserConfig(
-      storage.ok && storage.data is String ? storage.data as String : null,
-    );
-    final mapped = VoiceMigration.mapSettings(entities, browser);
-    final lines = VoiceMigration.describe(mapped);
-    return {
-      'satellite': _migration.oldSatellite,
-      'groups': [
-        for (final g in VoiceMigration.groups)
-          {'id': g, 'values': lines[g] ?? '', 'settings': mapped[g]},
-      ],
-      'selects': VoiceMigration.mapSelects(entities),
-      'customCss': '${browser['custom_css'] ?? ''}'.trim().isNotEmpty,
-    };
-  }
-
-  void _step(String id, String state) {
-    migrationSteps.value = [
-      for (final step in migrationSteps.value)
-        step['id'] == id ? {'id': id, 'state': state} : step,
-    ];
-  }
-
-  /// The switch: every step reported through [migrationSteps]. Rolls back
-  /// to the dashboard runtime when the satellite does not come up.
-  /// [deferred] is a migration at onboarding: no engine runs in the
-  /// dashboard yet and Home Assistant has not added this kiosk, so the
-  /// satellite is turned on without waiting for it and the old satellite's
-  /// selects are kept to set once Home Assistant has the kiosk.
-  Future<Map<String, Object?>> migrate(
-    List<String> groups, {
-    bool deferred = false,
-  }) async {
-    if (_migrating) {
-      return {'ok': false, 'error': 'A migration is already running.'};
-    }
-    _migrating = true;
-    migrationSteps.value = [
-      for (final id
-          in deferred
-              ? const ['save', 'entities']
-              : const ['save', 'stop', 'start', 'entities', 'check'])
-        {'id': id, 'state': 'todo'},
-    ];
-    final fallbacks = <String>[];
+  /// One entity's state from Home Assistant's REST API, or null.
+  Future<Map<String, Object?>?> _haEntityState(String entityId) async {
+    final base = _settings
+        .get(defs.haUrl)
+        .trim()
+        .replaceFirst(RegExp(r'/+$'), '');
+    if (base.isEmpty) return null;
     try {
-      _step('save', 'run');
-      final entities = await _migration.oldEntities();
-      final storage = await commands.execute('getLocalStorage', const {});
-      final browser = await _migration.oldBrowserConfig(
-        storage.ok && storage.data is String ? storage.data as String : null,
-      );
-      final mapped = VoiceMigration.mapSettings(entities, browser);
-      for (final group in groups) {
-        final values = mapped[group] ?? const <String, Object>{};
-        for (final entry in values.entries) {
-          await _settings.setFromJson(
-            entry.key,
-            entry.value,
-            source: 'migration',
-          );
-        }
-      }
-      _step('save', 'done');
-
-      if (deferred) {
-        _step('entities', 'run');
-        final selects = groups.contains('voice')
-            ? VoiceMigration.mapSelects(entities)
-            : const <String, String>{};
-        await _settings.set(
-          defs.voicePendingSelects,
-          selects.isEmpty ? '' : jsonEncode(selects),
-          source: 'migration',
-        );
-        await _settings.set(defs.voiceEnabled, true, source: 'migration');
-        await _settings.set(defs.voiceRuntime, 'native', source: 'migration');
-        _step('entities', 'done');
-        log.info(name, 'migrated from the Voice Satellite integration');
-        return {'ok': true, 'fallbacks': fallbacks};
-      }
-
-      _step('stop', 'run');
-      await commands.execute('vsEngine', const {'action': 'stop'});
-      _step('stop', 'done');
-
-      _step('start', 'run');
-      await _settings.set(defs.voiceEnabled, true, source: 'migration');
-      await _settings.set(defs.voiceRuntime, 'native', source: 'migration');
-      // A muted satellite (the old one's mute carries over) is up without
-      // listening for the wake word.
-      final up = await _waitFor(
-        () =>
-            homeAssistant.value.subscribed &&
-            (_wakeWord.listening || _settings.get(defs.voiceMute)),
-        const Duration(seconds: 30),
-      );
-      if (!up) throw StateError('The satellite did not come up in time.');
-      _step('start', 'done');
-
-      _step('entities', 'run');
-      if (groups.contains('voice')) {
-        await refreshHomeAssistant();
-        await _waitFor(
-          () => homeAssistant.value.entities.containsKey('pipeline'),
-          const Duration(seconds: 20),
-        );
-        final selects = VoiceMigration.mapSelects(entities);
-        for (final entry in selects.entries) {
-          final ok = await selectOption(entry.key, entry.value);
-          if (!ok && entry.key.startsWith('wake_word')) {
-            fallbacks.add(entry.value);
-          }
-        }
-      }
-      _step('entities', 'done');
-
-      _step('check', 'run');
-      final idle = await _waitFor(
-        () => homeAssistant.value.satelliteEntity.isNotEmpty,
-        const Duration(seconds: 15),
-      );
-      if (!idle) {
-        throw StateError('Home Assistant did not report the satellite.');
-      }
-      _step('check', 'done');
-      log.info(name, 'migrated from the Voice Satellite integration');
-      return {'ok': true, 'fallbacks': fallbacks};
-    } catch (e) {
-      final running = migrationSteps.value.firstWhere(
-        (s) => s['state'] == 'run',
-        orElse: () => const {'id': ''},
-      );
-      if (running['id']!.isNotEmpty) _step(running['id']!, 'failed');
-      log.warn(name, 'migration failed, back to the dashboard: $e');
-      if (!deferred) await rollback();
-      return {'ok': false, 'error': e is StateError ? e.message : '$e'};
-    } finally {
-      _migrating = false;
+      final response = await http
+          .get(
+            Uri.parse('$base/api/states/$entityId'),
+            headers: {'Authorization': 'Bearer ${_settings.get(defs.haToken)}'},
+          )
+          .timeout(const Duration(seconds: 10));
+      if (response.statusCode != 200) return null;
+      final body = jsonDecode(response.body);
+      return body is Map ? body.cast<String, Object?>() : null;
+    } catch (_) {
+      return null;
     }
-  }
-
-  Future<bool> _waitFor(bool Function() ready, Duration limit) async {
-    final until = DateTime.now().add(limit);
-    while (DateTime.now().isBefore(until)) {
-      if (ready()) return true;
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-    }
-    return ready();
-  }
-
-  /// Back to the integration's engine in the dashboard. The voice settings
-  /// stay for next time.
-  Future<void> rollback() async {
-    await _settings.set(defs.voiceEnabled, false, source: 'migration');
-    await _settings.set(defs.voiceRuntime, 'dashboard', source: 'migration');
-    log.info(name, 'Voice Satellite runs from the dashboard again');
   }
 
   /// Home Assistant's selects on the kiosk, for the settings pages:
@@ -1995,7 +1741,7 @@ class VoiceManager extends Manager {
         _ha.connected &&
         _ha.connections == _watchedOn;
     final cached = live ? _selectStates[entity] : null;
-    return cached ?? await _migration.stateOf(entity);
+    return cached ?? await _haEntityState(entity);
   }
 
   /// Home Assistant's Wake word select still offers other wake words than
@@ -2091,7 +1837,6 @@ class VoiceManager extends Manager {
   bool _sessionMade = false;
 
   Map<String, Object?> describe() => {
-    'runtime': _settings.get(defs.voiceRuntime),
     'enabled': enabled,
     'serving': _esphome.voiceServing,
     'subscribed': homeAssistant.value.subscribed,
@@ -2151,12 +1896,34 @@ class VoiceManager extends Manager {
     return engine;
   }
 
-  /// The wake word slot (1 or 2) of the model [id], 1 when it is not one
-  /// of the configured ones.
+  /// The wake word slot (1 or 2) of the model [id]: the Wake word select in
+  /// Home Assistant that shows its phrase, which is how Home Assistant
+  /// picks the pipeline. Home Assistant sends the active wake words in the
+  /// order their selects were last set, not in slot order, so a select
+  /// that went through No wake word puts its wake word last (issue #1712).
+  /// The place in that list decides only when no select shows the phrase,
+  /// and 1 when the model is not one of the configured ones.
   int _slotForModel(String id) {
     final models = _wakeWord.config?.models ?? const [];
     final index = models.indexWhere((m) => m.id == id);
-    return index < 0 ? 1 : index + 1;
+    if (index < 0) return 1;
+    final phrase = models[index].wakeWord;
+    if (phrase == _settings.get(defs.voiceHaWakeWord)) return 1;
+    if (phrase == _settings.get(defs.voiceHaWakeWord2)) return 2;
+    return index + 1;
+  }
+
+  /// The wake word model of [slot]: the one its Wake word select shows, or
+  /// the one at its place in the list (see [_slotForModel]). Null with no
+  /// wake word configured.
+  WakeWordModelRef? _modelOfSlot(int slot) {
+    final models = _wakeWord.config?.models ?? const <WakeWordModelRef>[];
+    if (models.isEmpty) return null;
+    final shown = _settings.get(
+      slot == 2 ? defs.voiceHaWakeWord2 : defs.voiceHaWakeWord,
+    );
+    return models.where((m) => m.wakeWord == shown).firstOrNull ??
+        models[(slot - 1).clamp(0, models.length - 1)];
   }
 
   /// The settings of one realtime provider: each has its own connection,
@@ -2205,6 +1972,17 @@ class VoiceManager extends Manager {
       xSearch: null,
       proactive: defs.voiceRealtimeGeminiProactive,
       validated: defs.voiceRealtimeGeminiValidated,
+    ),
+    RealtimeProvider.vercel => (
+      apiKey: defs.voiceRealtimeVercelApiKey,
+      endpoint: defs.voiceRealtimeVercelEndpoint,
+      model: defs.voiceRealtimeVercelModel,
+      voice: defs.voiceRealtimeVercelVoice,
+      reasoning: defs.voiceRealtimeVercelReasoning,
+      search: null,
+      xSearch: null,
+      proactive: null,
+      validated: defs.voiceRealtimeVercelValidated,
     ),
   };
 
@@ -2307,6 +2085,7 @@ class VoiceManager extends Manager {
     RealtimeProvider.openai => 'OpenAI',
     RealtimeProvider.xai => 'xAI Grok',
     RealtimeProvider.gemini => 'Google Gemini',
+    RealtimeProvider.vercel => 'Vercel AI Gateway',
   };
 
   /// Who answers the realtime conversation starting now.
@@ -2322,11 +2101,15 @@ class VoiceManager extends Manager {
       if (_session.busy) return;
       _activeProvider = provider;
       _assistant = slot;
+      _wakePhrase = phrase;
       unawaited(UsageCounters.bump(_settings, 'vs_turns_${provider.id}'));
       unawaited(_realtime.wake(phrase));
       return;
     }
-    if (!_session.busy || _session.announcing) _assistant = slot;
+    if (!_session.busy || _session.announcing) {
+      _assistant = slot;
+      _wakePhrase = phrase;
+    }
     unawaited(UsageCounters.bump(_settings, 'vs_turns_assist'));
     unawaited(_session.wake(phrase));
   }
@@ -2335,6 +2118,10 @@ class VoiceManager extends Manager {
   /// no wake word starts run on Assistant 1, as Home Assistant runs them,
   /// except a vs_show on pipeline 2.
   int _assistant = 1;
+
+  /// The wake word that started the turn on screen, '' when none did. It
+  /// goes out with the started event beside [_assistant] (issue #1545).
+  String _wakePhrase = '';
 
   RealtimeOptions _realtimeOptions() => RealtimeOptions(
     wakeSound: _settings.get(defs.voiceWakeSound),
@@ -2347,6 +2134,7 @@ class VoiceManager extends Manager {
     historyHours: _settings.get(defs.voiceRealtimeHistoryHours).toDouble(),
     follow: _settings.get(defs.voiceMatchEndOnOtherVoice),
     rejectChime: _settings.get(defs.voiceMatchRejected) == 'chime',
+    fastEchoSettle: NativeMic.fastEchoSettle,
   );
 
   String _location = '';
@@ -2448,7 +2236,11 @@ class VoiceManager extends Manager {
   /// The tools a realtime conversation gets: Home Assistant's MCP server
   /// (or the one set instead) and the app's own.
   RealtimeToolbox realtimeToolbox() {
-    final boxes = <RealtimeToolbox>[];
+    // The app's own first. ElevenLabs' mini model said goodbye and never
+    // called end_conversation behind 13 Home Assistant tools, and called it
+    // every time in front of them (2026-11-25). First also wins a name
+    // Home Assistant shares with them.
+    final boxes = <RealtimeToolbox>[const LocalToolbox()];
     switch (_settings.get(defs.voiceRealtimeTools)) {
       case 'home_assistant':
         final base = _settings
@@ -2462,6 +2254,7 @@ class VoiceManager extends Manager {
               McpClient(
                 url: Uri.parse('$base/api/mcp'),
                 token: token,
+                tokenProvider: realtimeHaToken,
                 deviceId: _deviceId,
                 deviceName: () => _settings.get(defs.deviceName),
               ),
@@ -2483,7 +2276,6 @@ class VoiceManager extends Manager {
           );
         }
     }
-    boxes.add(const LocalToolbox());
     return CombinedToolbox(boxes);
   }
 
@@ -2737,6 +2529,52 @@ class VoiceManager extends Manager {
     'Zubenelgenubi',
   ];
 
+  /// What Vercel AI Gateway lists as realtime models (2026-11-25). Its
+  /// GPT-Live models are left out: they speak a protocol of their own.
+  static const _vercelModels = [
+    'elevenlabs/eleven-realtime-v1-max',
+    'elevenlabs/eleven-realtime-v1-mini',
+    'google/gemini-3.8-live',
+    'google/gemini-3.8-live-extended-thinking',
+    'openai/gpt-realtime-1.5',
+    'openai/gpt-realtime-2',
+    'openai/gpt-realtime-2.1',
+    'openai/gpt-realtime-mini',
+    'spacexai/grok-voice-3.0',
+  ];
+
+  /// ElevenLabs' own voices, as its refusal of any other name lists them.
+  /// It takes OpenAI's names and the voice ids of the account too.
+  static const _elevenLabsVoices = [
+    'brian',
+    'chris',
+    'george',
+    'jessica',
+    'liam',
+    'lily',
+    'matilda',
+    'michael',
+    'sarah',
+    'will',
+  ];
+
+  /// The voices [provider] has for [model]. On Vercel AI Gateway they are
+  /// those of the model's own provider.
+  static List<String> realtimeVoices(RealtimeProvider provider, String model) =>
+      switch (provider) {
+        RealtimeProvider.openai => _openAiVoices,
+        RealtimeProvider.xai => _xaiVoices,
+        RealtimeProvider.gemini => _geminiVoices,
+        RealtimeProvider.vercel => switch (GatewayFamily.of(
+          model.trim().isEmpty ? provider.model : model,
+        )) {
+          GatewayFamily.openai => _openAiVoices,
+          GatewayFamily.xai => _xaiVoices,
+          GatewayFamily.gemini => _geminiVoices,
+          GatewayFamily.elevenlabs => _elevenLabsVoices,
+        },
+      };
+
   final _catalogTimers = <RealtimeProvider, Timer>{};
 
   /// A provider's Model and Voice choices: its own lists when the kiosk
@@ -2750,12 +2588,30 @@ class VoiceManager extends Manager {
       RealtimeProvider.openai => (_openAiModels, _openAiVoices),
       RealtimeProvider.xai => (_xaiModels, _xaiVoices),
       RealtimeProvider.gemini => (_geminiModels, _geminiVoices),
+      RealtimeProvider.vercel => (
+        _vercelModels,
+        realtimeVoices(provider, _settings.get(d.model)),
+      ),
     };
     final key = _settings.get(d.apiKey).trim();
     if (_settings.get(d.endpoint).trim().isEmpty && key.isNotEmpty) {
       final headers = {'Authorization': 'Bearer $key'};
       try {
-        if (provider == RealtimeProvider.gemini) {
+        if (provider == RealtimeProvider.vercel) {
+          // A public list: every model the gateway serves, by kind.
+          final response = await http
+              .get(Uri.parse('https://ai-gateway.vercel.sh/v1/models'))
+              .timeout(const Duration(seconds: 10));
+          final list = (jsonDecode(response.body) as Map)['data'];
+          final ids = [
+            for (final m in (list as List? ?? const []))
+              if (m is Map &&
+                  m['type'] == 'realtime' &&
+                  !'${m['id']}'.contains('/gpt-live'))
+                '${m['id']}',
+          ]..sort();
+          if (ids.isNotEmpty) models = ids;
+        } else if (provider == RealtimeProvider.gemini) {
           final response = await http
               .get(
                 Uri.parse(
@@ -2831,19 +2687,22 @@ class VoiceManager extends Manager {
     RealtimeConfig config,
     RealtimeToolbox toolbox,
     void Function(String line) log,
-  ) => config.provider == RealtimeProvider.gemini
-      ? GeminiLiveBackend(config: config, toolbox: toolbox, log: log)
-      : OpenAiRealtimeBackend(config: config, toolbox: toolbox, log: log);
+  ) => switch (config.provider) {
+    RealtimeProvider.gemini => GeminiLiveBackend(
+      config: config,
+      toolbox: toolbox,
+      log: log,
+    ),
+    RealtimeProvider.vercel => gatewayBackend(config, toolbox, log: log),
+    _ => OpenAiRealtimeBackend(config: config, toolbox: toolbox, log: log),
+  };
 
   /// The phrase of the wake word in [slot], what pipeline 1 or 2 is
   /// picked by.
-  String _phraseForSlot(int slot) {
-    final config = _wakeWord.config;
-    final models = config?.models ?? const [];
-    if (models.isEmpty) return '';
-    final index = (slot - 1).clamp(0, models.length - 1);
-    return models[index].wakeWord;
-  }
+  String _phraseForSlot(int slot) => _modelOfSlot(slot)?.wakeWord ?? '';
+
+  /// The id of [slot]'s wake word model, empty when there is none.
+  String _modelForSlot(int slot) => _modelOfSlot(slot)?.id ?? '';
 
   /// Brings the wake word engine in line with the settings: configured and
   /// listening while enabled and unmuted, released otherwise (only when this
@@ -2898,15 +2757,84 @@ class VoiceManager extends Manager {
       return;
     }
     if (_realtime.busy) {
+      if (_realtime.stopWordHeld) return _stopWordTooSoon();
       // A conversation keeps going: the stop word stops the answer.
       unawaited(_realtime.stopAnswer());
       return;
     }
     if (_session.busy) {
+      if (_session.stopWordHeld) return _stopWordTooSoon();
       unawaited(_session.cancel());
     } else {
       _session.dismiss();
     }
+  }
+
+  /// The stop word within the first second and a half of an answer or an
+  /// announcement is its own echo, not someone in the room
+  /// ([VoiceSession.stopWordHold]).
+  void _stopWordTooSoon() {
+    log.info(name, 'stop word ignored: the sound had only just started');
+  }
+
+  // ── a companion screen ─────────────────────────────────────────────────
+
+  /// What the kiosk this companion screen shows has on screen.
+  AssistView _companionView = AssistView.hidden;
+  ({double elapsed, double duration})? _companionPlayback;
+
+  /// The companion manager's way back to that kiosk: a dismissal or a
+  /// result opened here acts on its session.
+  @override
+  void Function()? companionDismiss;
+  @override
+  void Function({bool silence})? companionHold;
+
+  /// The session of the kiosk this companion screen shows, drawn here with
+  /// this kiosk's own appearance. Hidden when it is not a companion
+  /// screen, or the link to that kiosk is gone.
+  @override
+  void showCompanion(AssistView next) {
+    if (!companionScreen) next = AssistView.hidden;
+    final was = _companionView;
+    if (identical(was, next)) return;
+    _companionView = next;
+    if (!next.visible) _companionPlayback = null;
+    if (next.visible) _assistant = next.assistant;
+    _onView(next);
+    // Holds like a turn of its own: the screensaver waits, the rotation
+    // pauses and the music ducks. An answer left on screen does not hold.
+    final active = next.visible && !next.lingering;
+    if (active != (was.visible && !was.lingering)) {
+      bus.publish(
+        VoiceInteractionChanged(
+          active: active,
+          reason: VoiceInteractionChanged.companionReason,
+          source: InteractionSource.native,
+        ),
+      );
+    }
+    // A session starting there lands on a lit screen here, in front.
+    if (next.visible && !was.visible && !Headless.active) {
+      unawaited(commands.execute('screenOn', const {}));
+      unawaited(
+        commands.execute('bringToFront', const {'voiceInteraction': true}),
+      );
+    }
+  }
+
+  /// The bar's level, the docked countdown and the answer's playback on the
+  /// kiosk this companion screen shows, a few times a second.
+  @override
+  void companionTick({
+    double? level,
+    double? countdown,
+    ({double elapsed, double duration})? playback,
+  }) {
+    if (!companionScreen || !_companionView.visible) return;
+    if (level != null) this.level.value = level.clamp(0.0, 1.0);
+    if (countdown != null) dockCountdown.value = countdown.clamp(0.0, 1.0);
+    _companionPlayback = playback;
   }
 
   // ── the overlay ────────────────────────────────────────────────────────
@@ -2971,15 +2899,27 @@ class VoiceManager extends Manager {
     }
   }
 
-  /// A result was opened on the overlay: keep it up until dismissed.
-  void holdResults({bool silence = false}) =>
-      _session.holdResults(silence: silence);
+  /// A result was opened on the overlay: keep it up until dismissed. On a
+  /// companion screen the kiosk it shows keeps it up.
+  @override
+  void holdResults({bool silence = false}) {
+    if (companionScreen) {
+      companionHold?.call(silence: silence);
+      return;
+    }
+    _session.holdResults(silence: silence);
+  }
 
   /// Double tap on the overlay, or the voiceCancel command: a ringing timer
   /// first, then the turn or the lingering answer.
+  @override
   void dismiss() {
     if (_ringing.isNotEmpty || _sharedRinging) {
       _dismissRinging();
+      return;
+    }
+    if (companionScreen) {
+      if (_companionView.visible) companionDismiss?.call();
       return;
     }
     if (_realtime.busy) {
@@ -2997,6 +2937,10 @@ class VoiceManager extends Manager {
       id: e?['id'] is String ? e!['id'] as String : null,
       by: e?['by'] is String ? e!['by'] as String : null,
       score: e?['score'] is num ? (e!['score'] as num).toDouble() : null,
+      person: switch (e?['person']) {
+        final String p when p.isNotEmpty => p,
+        _ => null,
+      },
     ),
   );
 
@@ -3030,8 +2974,13 @@ class VoiceManager extends Manager {
     return EnrollSocket.open(
       baseUrl: _groundControlUrl ?? '',
       token: s.get(defs.haToken),
+      ticket: _groundControlTicket,
       request: request,
-      deviceId: defs.effectiveHostname(s.get(defs.deviceHostname), deviceName),
+      deviceId: defs.groundControlDeviceId(
+        s.get(defs.deviceHostname),
+        deviceName,
+        s.get(defs.fleetId),
+      ),
       deviceName: deviceName,
       model: '',
       passage: enrollPassage(
@@ -3057,7 +3006,7 @@ class VoiceManager extends Manager {
       bus.publish(
         VoiceInteractionChanged(
           active: hold,
-          reason: 'voice_match_enroll',
+          reason: VoiceInteractionChanged.enrollmentReason,
           source: InteractionSource.native,
         ),
       );
@@ -3081,11 +3030,17 @@ class VoiceManager extends Manager {
     if (busy) {
       _previewDocked = false;
       if (_busyReasons.add(reason)) {
+        // Which Assistant answers and the wake word that started it, for
+        // automations that branch on them (issue #1545). An announcement
+        // is Home Assistant's, not an Assistant's.
+        final answered = reason != 'announcement';
         bus.publish(
           VoiceInteractionChanged(
             active: true,
             reason: reason,
             source: InteractionSource.native,
+            slot: answered ? _assistant : 0,
+            wakeWord: answered ? _wakePhrase : '',
           ),
         );
       }
@@ -3169,7 +3124,12 @@ class VoiceManager extends Manager {
               ? 'Home Assistant took the satellite'
               : 'Home Assistant dropped the satellite',
         );
-        if (on) unawaited(refreshHomeAssistant());
+        if (on) {
+          // Home Assistant may have been updated or restarted meanwhile.
+          _timerList = null;
+          unawaited(refreshHomeAssistant());
+          unawaited(_resyncTimers());
+        }
         if (!on && _session.busy) unawaited(_session.cancel());
       case 'response':
         _note('response port=${fields['port']} error=${fields['error']}');
@@ -3198,6 +3158,7 @@ class VoiceManager extends Manager {
         unawaited(
           _announceOverConversation().then((_) {
             _assistant = 1;
+            _wakePhrase = '';
             return _session.announce(announcement);
           }),
         );
@@ -3234,6 +3195,7 @@ class VoiceManager extends Manager {
       if (_session.busy) await _session.cancel();
       _activeProvider = provider;
       _assistant = 1;
+      _wakePhrase = '';
       unawaited(UsageCounters.bump(_settings, 'vs_turns_${provider.id}'));
       // Home Assistant started it, not someone at the screen: the screen
       // comes on as it does for an announcement.
@@ -3319,9 +3281,7 @@ class VoiceManager extends Manager {
       var missing = false;
       if (satellite.isNotEmpty) {
         final pipeline = entities['pipeline'];
-        final state = pipeline == null
-            ? null
-            : await _migration.stateOf(pipeline);
+        final state = pipeline == null ? null : await _haEntityState(pipeline);
         final attributes = state?['attributes'];
         missing =
             pipeline == null ||
@@ -3368,13 +3328,25 @@ class VoiceManager extends Manager {
 
   /// Runs a Home Assistant intent on this kiosk's device (the timers).
   /// Null on success, else why not.
-  Future<String?> _intent(String intent, Map<String, Object?> slots) async {
+  Future<String?> _intent(String intent, Map<String, Object?> slots) async =>
+      (await _intentResponse(intent, slots)).error;
+
+  /// Runs a Home Assistant intent on this kiosk's device and returns its
+  /// response, or why it failed.
+  Future<({Map<String, Object?>? body, String? error})> _intentResponse(
+    String intent,
+    Map<String, Object?> slots,
+  ) async {
+    ({Map<String, Object?>? body, String? error}) fail(String why) =>
+        (body: null, error: why);
     final base = _settings
         .get(defs.haUrl)
         .trim()
         .replaceFirst(RegExp(r'/+$'), '');
     final token = _settings.get(defs.haToken);
-    if (base.isEmpty || token.isEmpty) return 'Home Assistant not configured';
+    if (base.isEmpty || token.isEmpty) {
+      return fail('Home Assistant not configured');
+    }
     final device = await _deviceId();
     try {
       final response = await http
@@ -3391,17 +3363,22 @@ class VoiceManager extends Manager {
             }),
           )
           .timeout(const Duration(seconds: 10));
-      if (response.statusCode != 200) return 'HTTP ${response.statusCode}';
-      final body = jsonDecode(response.body);
-      if (body is Map && body['response_type'] == 'error') {
-        final speech = body['speech'];
-        return speech is Map
-            ? '${speech['plain']?['speech'] ?? 'failed'}'
-            : 'failed';
+      if (response.statusCode != 200) {
+        return fail('HTTP ${response.statusCode}');
       }
-      return null;
+      final body = jsonDecode(response.body);
+      if (body is! Map) return fail('unexpected answer');
+      if (body['response_type'] == 'error') {
+        final speech = body['speech'];
+        return fail(
+          speech is Map
+              ? '${speech['plain']?['speech'] ?? 'failed'}'
+              : 'failed',
+        );
+      }
+      return (body: body.cast<String, Object?>(), error: null);
     } catch (e) {
-      return '$e';
+      return fail('$e');
     }
   }
 
@@ -3449,7 +3426,15 @@ class VoiceManager extends Manager {
     if (!_settings.get(defs.timersEnabled)) return;
     final id = '${fields['id'] ?? ''}';
     if (id.isEmpty) return;
+    _timerEventCount++;
     final type = (fields['type'] as num?)?.toInt() ?? -1;
+    // A timer the resync already rang can come as finished again from Home
+    // Assistant, which resends the timers that ended while the kiosk was
+    // away. It rings once.
+    if (type == 3 && _ringing.contains(id)) {
+      log.debug(name, 'timer $id already ringing');
+      return;
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final timerName = '${fields['name'] ?? ''}';
     final secondsLeft = (fields['secondsLeft'] as num?)?.toInt() ?? 0;
@@ -3512,6 +3497,223 @@ class VoiceManager extends Manager {
     }
     _pushTimers();
     _publishTimers();
+  }
+
+  /// Timer events taken so far, so a resync can tell that one came in while
+  /// it waited for Home Assistant's answer.
+  int _timerEventCount = 0;
+  int _timerResyncGen = 0;
+  Timer? _timerResyncRetry;
+
+  /// How long after a resync that could not finish the next try runs, one
+  /// wait per try. Home Assistant may not answer yet when it takes the
+  /// satellite after a restart.
+  @visibleForTesting
+  static List<Duration> timerResyncRetries = const [
+    Duration(seconds: 5),
+    Duration(seconds: 15),
+    Duration(seconds: 30),
+    Duration(minutes: 1),
+    Duration(minutes: 2),
+    Duration(minutes: 5),
+  ];
+
+  /// Brings this kiosk's timers in line with Home Assistant's each time it
+  /// takes the satellite. Home Assistant sends no timer events while the
+  /// kiosk is not connected and does not send its timers again when it
+  /// connects, so a timer that finished, was cancelled or changed in the
+  /// meantime would be missed, and so would one that started while the
+  /// app was not running. HassTimerStatus lists the timers on every Home
+  /// Assistant version, from the intent integration or, from 2026.12, the
+  /// device's timer list. A resync that could not finish runs again after
+  /// each of [timerResyncRetries]: without one, a timer Home Assistant lost
+  /// in a restart stayed on the kiosk and nothing could change it (issue
+  /// #1927).
+  Future<void> _resyncTimers() {
+    _timerResyncRetry?.cancel();
+    return _resyncTimersTry(++_timerResyncGen, 0);
+  }
+
+  Future<void> _resyncTimersTry(int gen, int attempt) async {
+    if (!enabled || !_settings.get(defs.timersEnabled)) return;
+    final missing = await _resyncTimersOnce(gen);
+    if (missing == null || gen != _timerResyncGen) return;
+    if (attempt >= timerResyncRetries.length) {
+      log.warn(name, 'timer resync gave up: $missing');
+      return;
+    }
+    log.debug(name, 'timer resync not finished: $missing');
+    _timerResyncRetry?.cancel();
+    _timerResyncRetry = Timer(timerResyncRetries[attempt], () {
+      // Home Assistant dropped the satellite: the next take starts over.
+      if (gen != _timerResyncGen || !homeAssistant.value.subscribed) return;
+      unawaited(_resyncTimersTry(gen, attempt + 1));
+    });
+  }
+
+  /// One pass of the resync. Null when it finished or a newer one took
+  /// over, else what kept it from finishing.
+  Future<String?> _resyncTimersOnce(int gen) async {
+    final device = await _deviceId();
+    if (gen != _timerResyncGen) return null;
+    final events = _timerEventCount;
+    final answer = await _haTimers();
+    if (gen != _timerResyncGen || !_settings.get(defs.timersEnabled)) {
+      return null;
+    }
+    // An event that came in meanwhile is newer than the answer.
+    if (events != _timerEventCount) return 'a timer event came in';
+    final listed = answer.timers;
+    if (listed == null) return answer.error ?? 'no list';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final changes = timerResync(
+      device: device,
+      listed: listed,
+      known: [
+        for (final t in _timers.values)
+          (
+            id: t.id,
+            name: t.name,
+            totalSeconds: t.totalSeconds,
+            secondsLeft: t.active
+                ? t.secondsLeft - ((now - t.at) / 1000).floor()
+                : t.secondsLeft,
+            active: t.active,
+          ),
+      ],
+      ringing: _ringing,
+    );
+    if (changes.isEmpty) {
+      log.debug(name, 'timer resync: ${_timers.length} timers in step');
+    } else {
+      final summary = [
+        for (final c in changes)
+          '${c['id']} ${switch (c['type']) {
+            2 => 'cancelled',
+            3 => 'finished',
+            _ => 'updated',
+          }}',
+      ];
+      log.info(name, 'timer resync: ${summary.join(', ')}');
+      changes.forEach(_onTimerEvent);
+    }
+    // The timers the kiosk holds are in step either way. One it lacks
+    // waits for the device, which tells this kiosk's timers from others.
+    return device == null ? 'this kiosk\'s device is not known' : null;
+  }
+
+  /// The timers Home Assistant holds, as HassTimerStatus lists them, or why
+  /// it did not answer.
+  Future<({List<Object?>? timers, String? error})> _haTimers() async {
+    final answer = await _intentResponse('HassTimerStatus', const {});
+    final slots = answer.body?['speech_slots'];
+    final listed = slots is Map ? slots['timers'] : null;
+    return (timers: listed is List ? listed : null, error: answer.error);
+  }
+
+  /// Whether Home Assistant no longer holds the timer [id], asked after it
+  /// refused a change because it found no such timer. The kiosk then drops
+  /// the timer as cancelled, so one Home Assistant lost can be cleared from
+  /// the screen.
+  Future<bool> _dropLostTimer(String id) async {
+    final listed = (await _haTimers()).timers;
+    if (listed == null) return false;
+    if (listed.any((raw) => raw is Map && '${raw['id'] ?? ''}' == id)) {
+      return false;
+    }
+    final timer = _timers[id];
+    // Gone already: a timer event removed it meanwhile.
+    if (timer == null) return true;
+    log.info(name, 'timer $id is gone from Home Assistant');
+    _onTimerEvent({
+      'type': 2,
+      'id': id,
+      'name': timer.name,
+      'totalSeconds': timer.totalSeconds,
+      'secondsLeft': 0,
+      'isActive': false,
+    });
+    return true;
+  }
+
+  static const _timerLost = 'Home Assistant no longer has that timer';
+
+  /// How long after a timer ran out it still rings late, as Home
+  /// Assistant's `LATE_FINISH` for a timer that ran out while the device
+  /// was away or Home Assistant was stopped.
+  static const lateFinish = Duration(minutes: 15);
+
+  /// The timer events that bring the kiosk's timers ([known], their time
+  /// left counted down to now) in line with what HassTimerStatus [listed].
+  /// A listed timer of this [device] that the kiosk lacks or shows another
+  /// way comes as updated. A kiosk timer that Home Assistant no longer has
+  /// comes as finished when its countdown ran out at most [lateFinish] ago,
+  /// else as cancelled: Home Assistant drops a timer once it ends either
+  /// way, so the countdown is what tells them apart. Without a [device]
+  /// (its lookup failed) only the timers the kiosk holds are compared, by
+  /// their ids, and a listed timer it lacks is left out.
+  @visibleForTesting
+  static List<Map<String, Object?>> timerResync({
+    required String? device,
+    required List<Object?> listed,
+    required List<
+      ({String id, String name, int totalSeconds, int secondsLeft, bool active})
+    >
+    known,
+    required Set<String> ringing,
+  }) {
+    int number(Object? v) => (v as num?)?.toInt() ?? 0;
+    final byId = {for (final t in known) t.id: t};
+    final theirs = <String>{};
+    final changes = <Map<String, Object?>>[];
+    for (final raw in listed) {
+      if (raw is! Map) continue;
+      final id = '${raw['id'] ?? ''}';
+      if (device == null ? !byId.containsKey(id) : raw['device_id'] != device) {
+        continue;
+      }
+      if (id.isEmpty || ringing.contains(id)) continue;
+      theirs.add(id);
+      final left = number(raw['total_seconds_left']);
+      final active = raw['is_active'] == true;
+      final mine = byId[id];
+      // A second or two apart is the time the answer took.
+      if (mine != null &&
+          mine.active == active &&
+          (mine.secondsLeft - left).abs() <= 2) {
+        continue;
+      }
+      final started =
+          number(raw['start_hours']) * 3600 +
+          number(raw['start_minutes']) * 60 +
+          number(raw['start_seconds']);
+      changes.add({
+        'type': 1,
+        'id': id,
+        'name': '${raw['name'] ?? ''}',
+        'totalSeconds': mine?.totalSeconds ?? started,
+        'secondsLeft': left,
+        'isActive': active,
+      });
+    }
+    for (final t in known) {
+      if (theirs.contains(t.id)) continue;
+      // Home Assistant rings a timer late only up to lateFinish after it
+      // ran out, and drops an older one without a ring.
+      final due =
+          t.active &&
+          t.secondsLeft <= 2 &&
+          t.secondsLeft >= -lateFinish.inSeconds;
+      changes.add({
+        'type': due ? 3 : 2,
+        'id': t.id,
+        'name': t.name,
+        'totalSeconds': t.totalSeconds,
+        'secondsLeft': 0,
+        'isActive': false,
+      });
+    }
+    return changes;
   }
 
   /// Puts a timer change on Home Assistant's bus as
@@ -3686,7 +3888,7 @@ class VoiceManager extends Manager {
     final entity =
         homeAssistant.value.entities[slot == 2 ? 'pipeline_2' : 'pipeline'];
     if (entity == null) return null;
-    final state = await _migration.stateOf(entity);
+    final state = await _haEntityState(entity);
     final chosen = '${state?['state'] ?? ''}';
     if (chosen.isEmpty || chosen == 'preferred') return null;
     try {
@@ -3754,7 +3956,7 @@ class VoiceManager extends Manager {
     // The full screen view always names its timers. The name setting is
     // the pills' own.
     final showNames =
-        !_settings.get(defs.voiceTimerPills) ||
+        _settings.get(defs.timersDisplay) != defs.timersDisplayPills ||
         _settings.get(defs.voiceTimerNameInPill);
     unawaited(
       commands.execute('setVoiceTimers', {
@@ -3777,7 +3979,7 @@ class VoiceManager extends Manager {
   void _pushAlert() {
     // The finished pill and its name are the pills' own settings: the
     // full screen view always shows a finished timer and names it.
-    final pills = _settings.get(defs.voiceTimerPills);
+    final pills = _settings.get(defs.timersDisplay) == defs.timersDisplayPills;
     final showNames = !pills || _settings.get(defs.voiceTimerNameOnAlert);
     unawaited(
       commands.execute('setVoiceTimerAlert', {
@@ -3932,6 +4134,19 @@ class VoiceManager extends Manager {
     if ((action == 'add' || action == 'remove') && amount.isEmpty) {
       return 'the change needs a duration';
     }
+    // Home Assistant 2026.12 and later keep the kiosk's timers in a timer
+    // list, whose actions take the timer's id.
+    final byId = await _timerListControl(
+      id,
+      action,
+      seconds: hours * 3600 + minutes * 60 + seconds,
+    );
+    if (byId != null) {
+      if (byId.lost && await _dropLostTimer(id)) {
+        return action == 'cancel' ? null : _timerLost;
+      }
+      return byId.error;
+    }
     // The timer intents take no id: they find a timer by its name, else by
     // the duration it was started with, split the way it was asked for,
     // and this kiosk's device narrows that down. The split is not known,
@@ -3942,6 +4157,9 @@ class VoiceManager extends Manager {
       if (error != 'Timer not found') break;
     }
     if (error == null) return null;
+    if (error == 'Timer not found' && await _dropLostTimer(id)) {
+      return action == 'cancel' ? null : _timerLost;
+    }
     final twin = _timers.values.any(
       (t) =>
           t.id != timer.id &&
@@ -3953,6 +4171,82 @@ class VoiceManager extends Manager {
         ? 'another timer on this kiosk has the same name or duration, so '
               'Home Assistant cannot tell them apart'
         : error;
+  }
+
+  /// Runs a timer change through the `timer_list` action that takes the
+  /// timer's [id]. Null when Home Assistant has no timer list for this
+  /// kiosk (before 2026.12, or the entity is disabled) or the call did not
+  /// reach it, so the intents take over. Else the call's outcome: a null
+  /// error when it worked, and lost when Home Assistant has no timer with
+  /// that id.
+  Future<({String? error, bool lost})?> _timerListControl(
+    String id,
+    String action, {
+    required int seconds,
+  }) async {
+    final service = switch (action) {
+      'pause' => 'pause_timer',
+      'resume' => 'unpause_timer',
+      'cancel' => 'cancel_timer',
+      'add' => 'add_time',
+      'remove' => 'subtract_time',
+      _ => null,
+    };
+    if (service == null) return null;
+    final entity = await (_timerList ??= _findTimerList());
+    if (entity == null) return null;
+    try {
+      await _ha.request({
+        'type': 'call_service',
+        'domain': 'timer_list',
+        'service': service,
+        'target': {'entity_id': entity},
+        'service_data': {
+          'timer_id': id,
+          if (action == 'add' || action == 'remove') 'duration': seconds,
+        },
+      });
+      return (error: null, lost: false);
+    } on HaError catch (e) {
+      // Home Assistant ran the action and refused it.
+      log.warn(name, 'timer_list.$service on $id failed: ${e.message}');
+      return (error: e.message, lost: e.translationKey == 'timer_not_found');
+    } catch (e) {
+      log.debug(name, 'timer_list.$service not sent, using the intent: $e');
+      return null;
+    }
+  }
+
+  /// The lookup of this kiosk's timer list entity, once per connection to
+  /// Home Assistant. Home Assistant may add the entity after it takes the
+  /// satellite, so it is looked up when a timer first changes.
+  Future<String?>? _timerList;
+
+  Future<String?> _findTimerList() async {
+    final mac = (await _esphome.identityMac()).toLowerCase();
+    if (mac.isEmpty) return null;
+    try {
+      final list = await _ha.request({'type': 'config/entity_registry/list'});
+      if (list is List) {
+        for (final raw in list) {
+          if (raw is! Map ||
+              raw['platform'] != 'esphome' ||
+              '${raw['unique_id'] ?? ''}'.toLowerCase() != '$mac-timer_list' ||
+              raw['disabled_by'] != null) {
+            continue;
+          }
+          final entity = '${raw['entity_id']}';
+          log.debug(name, 'timers change through $entity');
+          return entity;
+        }
+      }
+      return null;
+    } catch (e) {
+      // Not known: look again next time.
+      _timerList = null;
+      log.debug(name, 'timer list lookup failed: $e');
+      return null;
+    }
   }
 
   /// The slots a timer intent can find a timer by: its name, else each way
@@ -4068,7 +4362,7 @@ class VoiceManager extends Manager {
     var chosen = '';
     if (entity != null) {
       try {
-        final state = await _migration.stateOf(entity);
+        final state = await _haEntityState(entity);
         chosen = '${state?['state'] ?? ''}';
       } catch (_) {}
     }
@@ -4150,6 +4444,7 @@ class VoiceManager extends Manager {
     _custom.dispose();
     _selectsTimer?.cancel();
     _wakeWordsTimer?.cancel();
+    _timerResyncRetry?.cancel();
     for (final sub in _subs) {
       await sub.cancel();
     }
@@ -4316,6 +4611,8 @@ class _VoiceMatch implements VoiceMatchPort {
     void Function(Map<String, Object?> event) onEvent, {
     bool follow = false,
     bool followup = false,
+    bool seamless = false,
+    bool asked = false,
     void Function(Uint8List pcm)? onAudio,
     void Function()? onLost,
   }) {
@@ -4337,33 +4634,68 @@ class _VoiceMatch implements VoiceMatchPort {
                   '(${clip.length ~/ 32} ms)',
       );
     }
-    // Chosen people with nobody chosen answers anyone enrolled.
-    final people = [
-      for (final p in defs.decodeVoiceMatchPeople(s.get(defs.voiceMatchPeople)))
-        p.id,
-    ];
-    final chosen = s.get(defs.voiceMatchPolicy) == 'people';
-    final policy = !chosen
-        ? 'anyone'
-        : (people.isEmpty ? 'enrolled' : 'people');
+    final rawPolicy = s.get(defs.voiceMatchPolicy);
+    final gate = _voice.resolveVoiceMatchGate != null
+        ? _voice.resolveVoiceMatchGate!(rawPolicy)
+        : (
+            policy: (rawPolicy == 'allowed' || rawPolicy == 'people')
+                ? 'enrolled'
+                : 'anyone',
+            people: const <String>[],
+          );
     final turn = VoiceMatchTurn.open(
       baseUrl: url,
       token: s.get(defs.haToken),
-      deviceId: defs.effectiveHostname(s.get(defs.deviceHostname), name),
+      ticket: _voice._groundControlTicket,
+      deviceId: defs.groundControlDeviceId(
+        s.get(defs.deviceHostname),
+        name,
+        s.get(defs.fleetId),
+      ),
       deviceName: name,
-      policy: policy,
-      people: people,
+      policy: gate.policy,
+      people: gate.people,
+      isolation: s.get(defs.voiceMatchIsolation),
+      wakeWordAligner: s.get(defs.voiceMatchWakeWordAligner),
       onEvent: (e) {
         if (e['type'] == 'speaker' && e['id'] is String) {
           _speaker = e['id'] as String;
         }
-        onEvent(e);
+        onEvent(_voice._withProfile(e));
       },
       log: (line) => _voice.log.info(_voice.name, line),
       follow: follow,
       anchor: _anchor,
       speaker: followup ? _speaker : null,
       continues: followup ? _conversation : null,
+      // A wake word someone said, not a turn Home Assistant or a button
+      // started: only that one has a clip.
+      wakeWord: clip == null ? null : _voice._wakePhrase,
+      wakeWordEngine: _voice._engine.name,
+      wakeWordModel: _voice._modelForSlot(_voice._assistant),
+      seamless: seamless && clip != null,
+      assistant: _voice._realtime.busy ? 'realtime' : 'assist',
+      // How the turn started. Ground Control takes a short answer like
+      // "yes" only for a reply to something Home Assistant asked.
+      interaction: followup
+          ? 'follow_up'
+          : asked
+          ? 'question'
+          : clip != null
+          ? 'wake_word'
+          : 'manual',
+      language: s.get(defs.uiLanguage),
+      kiosk: {
+        // Which echo canceller runs over the microphone, with Automatic's
+        // verdict as the one it picked.
+        'echo_cancellation': !s.get(defs.micSoftwareEchoCancellation)
+            ? 'off'
+            : s.get(defs.micEchoCancellationMethod).replaceFirst('auto:', ''),
+        'noise_suppression': s.get(defs.micNoiseSuppression),
+        'gain_db': s.get(defs.micGainDb),
+        if (_voice._realtime.busy)
+          'talk_over': s.get(defs.voiceRealtimeTalkOver),
+      },
       onReady: (session) => _conversation = session,
       onAudio: onAudio,
       onLost: onLost,
@@ -4380,8 +4712,15 @@ class _Turn implements VoiceMatchTurnPort {
   void feed(Uint8List pcm) => _turn.feed(pcm);
 
   @override
-  void end() => _turn.end();
+  void end({String? reason}) => _turn.end(reason: reason);
+
+  @override
+  void signal(String name, [Map<String, Object?> fields = const {}]) =>
+      _turn.signal(name, fields);
 
   @override
   bool get ready => _turn.ready;
+
+  @override
+  void interaction(String kind) => _turn.interaction(kind);
 }

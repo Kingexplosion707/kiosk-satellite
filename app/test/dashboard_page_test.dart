@@ -45,13 +45,60 @@ void main() {
     ],
   });
 
-  test('only Compass without a dashboard view drops the page', () async {
-    // Classic shows the page, whatever the layout says.
-    await set(defs.navCompassLayout.key, noDashboard);
-    expect(dashboardPageNeeded(c.settings), isTrue);
-    expect(c.browser.pageNeeded.value, isTrue);
+  test(
+    'a native start dashboard drops the page unless rotation or screensaver needs it',
+    () async {
+    await set(defs.startUrl.key, 'ks://dashboard/office');
+    expect(dashboardPageNeeded(c.settings), isFalse);
+    expect(c.browser.pageNeeded.value, isFalse);
 
-    await set(defs.navStyle.key, 'compass');
+    // View rotation moves through Home Assistant views. Turned on with
+    // nothing to rotate through it never moves and needs no page.
+    await c.settings.setFromJson(defs.haRotationEnabled.key, true);
+    await Future<void>.delayed(Duration.zero);
+    expect(c.browser.pageNeeded.value, isFalse);
+    await set(defs.haRotationDashboards.key, jsonEncode(['lovelace/0']));
+    expect(c.browser.pageNeeded.value, isTrue);
+    await set(defs.haRotationDashboards.key, '[]');
+    expect(c.browser.pageNeeded.value, isFalse);
+    await set(defs.haRotationUrls.key, jsonEncode(['https://example.com']));
+    expect(c.browser.pageNeeded.value, isTrue);
+    await c.settings.setFromJson(defs.haRotationEnabled.key, false);
+    await Future<void>.delayed(Duration.zero);
+    expect(c.browser.pageNeeded.value, isFalse);
+    await set(defs.haRotationUrls.key, '[]');
+
+    // So does the Home Assistant Dashboard screensaver.
+    await set(defs.screensaverMode.key, 'dashboard');
+    expect(c.browser.pageNeeded.value, isTrue);
+    await set(defs.screensaverMode.key, 'clock');
+
+    await set(defs.startUrl.key, 'https://ha.example/lovelace/0');
+    expect(c.browser.pageNeeded.value, isTrue);
+  });
+
+  test('Compass with a native start dashboard needs no page', () async {
+    // The default layout: the start dashboard in the center.
+    await set(defs.startUrl.key, 'ks://dashboard/home/home');
+    expect(dashboardPageNeeded(c.settings), isFalse);
+    expect(c.browser.pageNeeded.value, isFalse);
+
+    // A Home Assistant view placed beside it brings the page back, on
+    // Home Assistant's default dashboard.
+    await set(
+      defs.navCompassLayout.key,
+      jsonEncode({
+        'center': {'kind': 'dashboard'},
+        'right': [
+          {'kind': 'dashboard', 'path': 'lovelace/lights'},
+        ],
+      }),
+    );
+    expect(c.browser.pageNeeded.value, isTrue);
+  });
+
+  test('Compass without a dashboard view drops the page', () async {
+    await set(defs.navCompassLayout.key, noDashboard);
     expect(dashboardPageNeeded(c.settings), isFalse);
     expect(c.browser.pageNeeded.value, isFalse);
 
@@ -69,13 +116,10 @@ void main() {
 
     await set(defs.navCompassLayout.key, noDashboard);
     expect(c.browser.pageNeeded.value, isFalse);
-    await set(defs.navStyle.key, 'classic');
-    expect(c.browser.pageNeeded.value, isTrue);
   });
 
   test('what shows or runs in the page keeps it', () async {
     await set(defs.navCompassLayout.key, noDashboard);
-    await set(defs.navStyle.key, 'compass');
     expect(c.browser.pageNeeded.value, isFalse);
 
     // The Home Assistant Dashboard screensaver shows the page itself.
@@ -98,15 +142,10 @@ void main() {
     await c.settings.set(defs.screensaverScheduleEnabled, false);
     await Future<void>.delayed(Duration.zero);
     expect(c.browser.pageNeeded.value, isFalse);
-
-    // Voice Satellite running in the dashboard needs the page to run.
-    await set(defs.voiceRuntime.key, 'dashboard');
-    expect(c.browser.pageNeeded.value, isTrue);
   });
 
   test('no page loads nothing', () async {
     await set(defs.navCompassLayout.key, noDashboard);
-    await set(defs.navStyle.key, 'compass');
     await c.browser.loadUrl('https://example.com/lovelace/0');
     expect(
       c.log.recent.map((e) => e.message),
@@ -133,25 +172,26 @@ void main() {
     }
     c.homeAssistant.pageInUse = () => c.browser.pageNeeded.value;
     await set(defs.navCompassLayout.key, noDashboard);
-    await set(defs.navStyle.key, 'compass');
     expect(await c.homeAssistant.navigateToViewPath('lovelace/0'), 'failed');
     expect(ran, isEmpty);
   });
 
   test('late news from a closed page is turned away', () async {
-    // Classic built the page; Compass dropped it before it reported in.
     c.browser.onPageLoaded('https://ha.local/lovelace/0');
     expect(c.browser.currentUrl, 'https://ha.local/lovelace/0');
     await set(defs.navCompassLayout.key, noDashboard);
-    await set(defs.navStyle.key, 'compass');
     c.browser.detach();
     expect(c.browser.currentUrl, isEmpty);
     c.browser.onPageLoaded('https://ha.local/lovelace/0');
     c.browser.onUrlChanged('https://ha.local/lovelace/1');
     expect(c.browser.currentUrl, isEmpty);
 
-    // Back to Classic: the page reports in again.
-    await set(defs.navStyle.key, 'classic');
+    await set(
+      defs.navCompassLayout.key,
+      jsonEncode({
+        'center': {'kind': 'dashboard'},
+      }),
+    );
     c.browser.onPageLoaded('https://ha.local/lovelace/0');
     expect(c.browser.currentUrl, 'https://ha.local/lovelace/0');
   });

@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:ui' show Size;
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kiosk_satellite/core/command_registry.dart';
 import 'package:kiosk_satellite/core/event_bus.dart';
 import 'package:kiosk_satellite/core/events.dart';
+import 'package:kiosk_satellite/core/headless.dart';
 import 'package:kiosk_satellite/core/logging.dart';
 import 'package:kiosk_satellite/managers/btproxy/esp_entities.dart';
 import 'package:kiosk_satellite/managers/settings/definitions.dart' as defs;
@@ -33,7 +35,6 @@ void main() {
   double? cpuClock = 1785.6;
   var cameraFacings = <String>['front', 'back'];
   var bluetooth = <String, Object?>{};
-  var vsState = <String, Object?>{};
   var ips = <String, Object?>{};
   var deviceIp = '192.168.1.5';
   var dashboardsUnreachable = false;
@@ -62,11 +63,6 @@ void main() {
     dashboardsUnreachable = false;
     catalogChanges = 0;
     cameraFacings = ['front', 'back'];
-    vsState = {
-      'config': {'auto_start': true},
-      'satellite': 'assist_satellite.office_tablet',
-      'engine': {'running': true, 'canStart': true},
-    };
     ips = {
       'ipv4': {
         'wlan0': ['192.168.1.5'],
@@ -216,18 +212,6 @@ void main() {
         handler: (_) async => CommandResult.ok(bluetooth),
       ),
     );
-    commands.register(
-      Command(
-        name: 'vsEngineState',
-        description: 'stub',
-        handler: (_) async {
-          executed.add(('vsEngineState', const {}));
-          return vsState.isEmpty
-              ? const CommandResult.fail('no hook')
-              : CommandResult.ok(vsState);
-        },
-      ),
-    );
     stub('btProxyNearby', {'count': 13});
     stub('esphomeStatus', {
       'connections': ['AA:BB:CC:DD:EE:FF'],
@@ -282,6 +266,7 @@ void main() {
       'hideCalendar',
       'hideMusicLibrary',
       'hideAlarms',
+      'closeNativePopup',
       'hideAppLauncher',
       'hideOverlayPage',
       'showCameraView',
@@ -289,8 +274,6 @@ void main() {
       'installUpdate',
       'checkUpdateNow',
       'takeCameraSnapshot',
-      'vsEngine',
-      'vsSetBrowserSettings',
       'dismissNotification',
     ]) {
       stub(name, null);
@@ -402,13 +385,11 @@ void main() {
   });
 
   group('ESPHome vs_cancel', () {
-    test('is advertised only while Voice Satellite runs natively', () async {
+    test('is advertised only while Voice Satellite is enabled', () async {
       bool advertised() =>
           surface.buildServices().any((s) => s['name'] == 'vs_cancel');
-      await settings.set(defs.voiceRuntime, 'dashboard');
-      await settings.set(defs.voiceEnabled, true);
       expect(advertised(), isFalse);
-      await settings.set(defs.voiceRuntime, 'native');
+      await settings.set(defs.voiceEnabled, true);
       expect(advertised(), isTrue);
       final action = surface.buildServices().singleWhere(
         (service) => service['name'] == 'vs_cancel',
@@ -545,6 +526,71 @@ void main() {
       }
       expect(settings.get(defs.screensaverBrightnessLevel), 0.4);
       expect(executed, isEmpty);
+    });
+  });
+
+  group('ESPHome set_battery_saver', () {
+    test('advertises an enabled boolean argument and action responses', () {
+      final action = surface.buildServices().singleWhere(
+        (service) => service['name'] == 'set_battery_saver',
+      );
+      expect(action['supportsResponse'], isTrue);
+      expect(action['args'], [
+        {'name': 'enabled', 'type': 'bool'},
+      ]);
+    });
+
+    test('turns Battery Saver Mode on and off with esphome source', () async {
+      final changes = <SettingChanged>[];
+      final sub = bus.on<SettingChanged>().listen(changes.add);
+      addTearDown(sub.cancel);
+
+      expect(settings.get(defs.batterySaverEnabled), isFalse);
+      expect(
+        await surface.handleService('set_battery_saver', {'enabled': true}),
+        isEmpty,
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(settings.get(defs.batterySaverEnabled), isTrue);
+      expect(changes.last.key, defs.batterySaverEnabled.key);
+      expect(changes.last.source, 'esphome');
+
+      expect(
+        await surface.handleService('set_battery_saver', {'enabled': false}),
+        isEmpty,
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(settings.get(defs.batterySaverEnabled), isFalse);
+    });
+
+    test('rejects missing or nonboolean enabled values', () async {
+      for (final args in <Map<String, Object?>>[
+        {},
+        {'enabled': null},
+        {'enabled': 1},
+        {'enabled': 'true'},
+      ]) {
+        await expectLater(
+          surface.handleService('set_battery_saver', args),
+          throwsA(isA<StateError>()),
+        );
+      }
+      expect(settings.get(defs.batterySaverEnabled), isFalse);
+    });
+
+    test('is omitted and refused on headless devices', () async {
+      Headless.debugActive = true;
+      addTearDown(() => Headless.debugActive = false);
+
+      expect(
+        surface.buildServices().any((s) => s['name'] == 'set_battery_saver'),
+        isFalse,
+      );
+      await expectLater(
+        surface.handleService('set_battery_saver', {'enabled': true}),
+        throwsA(isA<StateError>()),
+      );
+      expect(settings.get(defs.batterySaverEnabled), isFalse);
     });
   });
 
@@ -749,6 +795,7 @@ void main() {
     expect(
       closed,
       containsAll([
+        'closeNativePopup',
         'hideCameraView',
         'hideCalendar',
         'hideMusicLibrary',
@@ -782,13 +829,17 @@ void main() {
     // Off at attach: no session, nothing to show.
     expect(pushed, contains(('now_playing', false)));
     pushed.clear();
-    // A session with a track to show is the view on screen; a session
-    // without one (the clock) is not.
-    bus.publish(const SendspinNowPlayingChanged(active: true, playing: true));
+    // The screensaver reports the view on screen, whether the takeover
+    // or someone opening it put it there. Other full screen views do not
+    // count.
     bus.publish(const ScreensaverStateChanged(active: true));
+    bus.publish(const FullscreenViewChanged(view: 'nowPlaying', shown: true));
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(pushed.last, ('now_playing', true));
-    bus.publish(const SendspinNowPlayingChanged(active: false));
+    bus.publish(const FullscreenViewChanged(view: 'intercom', shown: false));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(pushed.last, ('now_playing', true));
+    bus.publish(const FullscreenViewChanged(view: 'nowPlaying', shown: false));
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(pushed.last, ('now_playing', false));
     // Turning it on asks the Sendspin manager for the view; off while it
@@ -798,7 +849,7 @@ void main() {
     executed.clear();
     await surface.handleCommand('now_playing', false);
     expect(executed.map((e) => e.$1), isNot(contains('stopScreensaver')));
-    bus.publish(const SendspinNowPlayingChanged(active: true, playing: true));
+    bus.publish(const FullscreenViewChanged(view: 'nowPlaying', shown: true));
     await Future<void>.delayed(const Duration(milliseconds: 20));
     await surface.handleCommand('now_playing', false);
     expect(executed.map((e) => e.$1), contains('stopScreensaver'));
@@ -809,7 +860,7 @@ void main() {
     // switch must not start off asserting "off".
     for (final (name, result) in [
       ('isScreensaverActive', true),
-      ('sendspinStatus', {'fullscreenActive': true}),
+      ('isNowPlayingShown', true),
     ]) {
       commands.register(
         Command(
@@ -824,41 +875,27 @@ void main() {
     expect(pushed, contains(('now_playing', true)));
   });
 
-  test(
-    'Now Playing reflects a schedule hiding and restoring the view',
-    () async {
-      await settings.set(defs.screensaverScheduleEnabled, true);
-      await settings.set(
-        defs.screensaverSchedule,
-        '[{"at":"00:00","mode":"clock","now_playing":false}]',
-      );
-      await attach();
-      bus.publish(const SendspinNowPlayingChanged(active: true, playing: true));
-      bus.publish(const ScreensaverStateChanged(active: true));
-      await pumpEventQueue();
-      expect(pushed.last, ('now_playing', false));
-
-      await settings.set(
-        defs.screensaverSchedule,
-        '[{"at":"00:00","mode":"clock","now_playing":true}]',
-      );
-      bus.publish(const ScreensaverViewChanged(view: 'clock'));
-      await pumpEventQueue();
-      expect(pushed.last, ('now_playing', true));
-    },
-  );
+  test('Now Playing is listed with a player, takeover or not', () async {
+    // The view opens from the switch without "Now Playing" instead of the
+    // screensaver.
+    Future<List<String>> ids() async => [
+      for (final d in await surface.build()) '${d['objectId']}',
+    ];
+    await settings.set(defs.sendspinFullscreen, false);
+    await settings.set(defs.sendspinPlayerActive, true);
+    expect(await ids(), contains('now_playing'));
+    expect(await ids(), contains('now_playing_alongside_screensaver'));
+    await settings.set(defs.sendspinPlayerActive, false);
+    expect(await ids(), isNot(contains('now_playing')));
+  });
 
   group('the Voice Satellite sensor', () {
-    test('is listed only while Voice Satellite runs natively', () async {
+    test('is listed only while Voice Satellite is enabled', () async {
       Future<List<String>> ids() async => [
         for (final d in await surface.build()) '${d['objectId']}',
       ];
-      await settings.set(defs.haSatelliteEntity, 'assist_satellite.office');
-      await settings.set(defs.voiceRuntime, 'dashboard');
-      await settings.set(defs.voiceEnabled, true);
       expect(await ids(), isNot(contains('voice_satellite_state')));
-      expect(await ids(), contains('voice_satellite'));
-      await settings.set(defs.voiceRuntime, 'native');
+      await settings.set(defs.voiceEnabled, true);
       final catalog = await surface.build();
       final sensor = catalog.singleWhere(
         (d) => d['objectId'] == 'voice_satellite_state',
@@ -872,7 +909,6 @@ void main() {
     });
 
     test('is seeded at attach and follows the turn', () async {
-      await settings.set(defs.voiceRuntime, 'native');
       await settings.set(defs.voiceEnabled, true);
       commands.register(
         Command(
@@ -903,15 +939,13 @@ void main() {
       'finished': finished,
     };
 
-    test('are listed only while Voice Satellite runs natively', () async {
+    test('are listed only while Voice Satellite is enabled', () async {
       Future<List<String>> ids() async => [
         for (final d in await surface.build()) '${d['objectId']}',
       ];
-      await settings.set(defs.voiceRuntime, 'dashboard');
-      await settings.set(defs.voiceEnabled, true);
       expect(await ids(), isNot(contains('vs_timers')));
       expect(await ids(), isNot(contains('vs_next_timer')));
-      await settings.set(defs.voiceRuntime, 'native');
+      await settings.set(defs.voiceEnabled, true);
       final catalog = await surface.build();
       final count = catalog.singleWhere((d) => d['objectId'] == 'vs_timers');
       expect(count['type'], 'sensor');
@@ -928,7 +962,6 @@ void main() {
     test('go with Enable timers, with Mute timers and the actions', () async {
       // Issue #1508: a kiosk that leaves timers to the user's own setup
       // lists none of them.
-      await settings.set(defs.voiceRuntime, 'native');
       await settings.set(defs.voiceEnabled, true);
       const timerEntities = {'vs_timers', 'vs_next_timer', 'vs_mute_timers'};
       const timerActions = {
@@ -957,7 +990,6 @@ void main() {
     });
 
     test('count pending timers and show the soonest running end', () async {
-      await settings.set(defs.voiceRuntime, 'native');
       await settings.set(defs.voiceEnabled, true);
       commands.register(
         Command(
@@ -995,7 +1027,6 @@ void main() {
     });
 
     test('vs_list_timers answers with the list', () async {
-      await settings.set(defs.voiceRuntime, 'native');
       await settings.set(defs.voiceEnabled, true);
       final action = surface.buildServices().singleWhere(
         (service) => service['name'] == 'vs_list_timers',
@@ -1017,7 +1048,6 @@ void main() {
     });
 
     test('the timer actions run voiceTimerControl', () async {
-      await settings.set(defs.voiceRuntime, 'native');
       await settings.set(defs.voiceEnabled, true);
       final names = [for (final s in surface.buildServices()) '${s['name']}'];
       expect(
@@ -1065,6 +1095,111 @@ void main() {
       expect(
         () => surface.handleService('vs_cancel_timer', {'timer_id': 'b'}),
         throwsA(isA<StateError>()),
+      );
+    });
+  });
+
+  group('Alarm actions (#1726)', () {
+    const wake = {
+      'id': 'k3v9x2qa',
+      'time': '07:00',
+      'days': [1, 2, 3, 4, 5],
+      'label': 'Wake-up',
+      'tone': '',
+      'sunrise': false,
+      'on': true,
+      'speak': false,
+      'phrase': '',
+      'next': '2026-10-05T12:00:00.000Z',
+      'skipped': '2026-10-02T12:00:00.000Z',
+    };
+    const wakeAnswer = {
+      'alarm_id': 'k3v9x2qa',
+      'label': 'Wake-up',
+      'time': '07:00',
+      'days': ['mon', 'tue', 'wed', 'thu', 'fri'],
+      'enabled': true,
+      'next_ring': '2026-10-05T12:00:00.000Z',
+      'skipped_ring': '2026-10-02T12:00:00.000Z',
+    };
+
+    Map<String, Object?> action(String name) =>
+        surface.buildServices().singleWhere((s) => s['name'] == name);
+
+    test('alarm_list answers with every alarm and its alarm_id', () async {
+      expect(action('alarm_list')['supportsResponse'], isTrue);
+      expect(action('alarm_list')['args'], isEmpty);
+      commands.register(
+        Command(
+          name: 'alarmsStatus',
+          description: 'stub',
+          handler: (_) async => CommandResult.ok({
+            'phase': 'idle',
+            'alarms': [
+              wake,
+              {
+                'id': 'once',
+                'time': '18:30',
+                'days': <int>[],
+                'label': '',
+                'on': false,
+                'next': null,
+              },
+            ],
+          }),
+        ),
+      );
+      expect(await surface.handleService('alarm_list', const {}), {
+        'alarms': [
+          wakeAnswer,
+          {
+            'alarm_id': 'once',
+            'label': '',
+            'time': '18:30',
+            'days': <String>[],
+            'enabled': false,
+            'next_ring': null,
+            'skipped_ring': null,
+          },
+        ],
+      });
+    });
+
+    test('alarm_skip skips the alarm it names and no other', () async {
+      expect(action('alarm_skip')['supportsResponse'], isTrue);
+      expect(action('alarm_skip')['args'], [
+        {'name': 'alarm_id', 'type': 'string'},
+      ]);
+      String? refuse;
+      commands.register(
+        Command(
+          name: 'alarmSkip',
+          description: 'stub',
+          handler: (p) async {
+            executed.add(('alarmSkip', Map<String, Object?>.from(p)));
+            return refuse != null
+                ? CommandResult.fail(refuse)
+                : const CommandResult.ok(wake);
+          },
+        ),
+      );
+      expect(
+        await surface.handleService('alarm_skip', {'alarm_id': ' k3v9x2qa '}),
+        wakeAnswer,
+      );
+      expect(executed.last.$1, 'alarmSkip');
+      expect(executed.last.$2, {'id': 'k3v9x2qa', 'source': 'esphome'});
+      // An empty id is an error, never the next alarm.
+      executed.clear();
+      await expectLater(
+        surface.handleService('alarm_skip', {'alarm_id': ''}),
+        throwsA(isA<StateError>()),
+      );
+      expect(executed, isEmpty);
+      refuse = 'no such alarm';
+      await expectLater(
+        surface.handleService('alarm_skip', {'alarm_id': 'nope'}),
+        throwsA(isA<StateError>().having((e) => e.message, 'message', refuse)),
       );
     });
   });
@@ -1245,6 +1380,33 @@ void main() {
     expect(ids, isNot(contains('rtsp_streaming')));
     expect(ids, isNot(contains('take_snapshot')));
     expect(ids, isNot(contains('motion'))); // rides the camera
+  });
+
+  test('the Presence sensors are listed with their switch and follow '
+      'Ground Control\'s looks', () async {
+    var ids = [for (final d in await surface.build()) '${d['objectId']}'];
+    expect(ids, isNot(contains('presence')));
+    expect(ids, isNot(contains('looking')));
+    for (final def in [
+      defs.groundControlEnabled,
+      defs.visionMatchEnabled,
+      defs.visionMatchPresenceSensors,
+    ]) {
+      await settings.set(def, true);
+    }
+    final catalog = await surface.build();
+    ids = [for (final d in catalog) '${d['objectId']}'];
+    expect(ids, containsAll(['presence', 'looking']));
+    final presence = catalog.firstWhere((d) => d['objectId'] == 'presence');
+    expect(presence['type'], 'binary_sensor');
+    expect(presence['deviceClass'], 'occupancy');
+    await attach();
+    expect(pushed, contains(('presence', false)));
+    expect(pushed, contains(('looking', false)));
+    pushed.clear();
+    bus.publish(const VisionPresenceChanged(present: true, looking: true));
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(pushed, containsAll([('presence', true), ('looking', true)]));
   });
 
   test(
@@ -1505,7 +1667,58 @@ void main() {
     expect(executed.map((e) => e.$1).toList(), ['rebootDevice']);
   });
 
-  group('the LED Control Idle entities', () {
+  test('the alarm buttons run the alarm commands', () async {
+    final ran = <(String, Map<String, Object?>)>[];
+    for (final name in ['alarmStop', 'alarmSnooze', 'alarmSkip']) {
+      commands.register(
+        Command(
+          name: name,
+          description: 'stub',
+          handler: (p) async {
+            ran.add((name, Map<String, Object?>.from(p)));
+            return const CommandResult.ok();
+          },
+        ),
+      );
+    }
+    final catalog = await surface.build();
+    final skip = catalog.firstWhere((d) => d['objectId'] == 'alarm_skip');
+    expect(skip['type'], 'button');
+    expect(skip['name'], 'Skip next alarm');
+
+    await surface.handleCommand('alarm_stop', null);
+    await surface.handleCommand('alarm_snooze', null);
+    await surface.handleCommand('alarm_skip', null);
+    expect(ran.map((e) => e.$1), ['alarmStop', 'alarmSnooze', 'alarmSkip']);
+    for (final (_, params) in ran) {
+      expect(params, {'source': 'esphome'});
+    }
+  });
+
+  test('the Flashlight switch is listed only with a flash', () async {
+    var ids = [for (final d in await surface.build()) '${d['objectId']}'];
+    expect(ids, isNot(contains('flashlight')));
+
+    commands.register(
+      Command(
+        name: 'getFlashlightSupport',
+        description: 'stub',
+        handler: (_) async => CommandResult.ok({'supported': true}),
+      ),
+    );
+    final catalog = await surface.build();
+    final entity = catalog.firstWhere((d) => d['objectId'] == 'flashlight');
+    expect(entity['type'], 'switch');
+    expect(entity['name'], 'Flashlight');
+    expect(entity['category'], 1);
+
+    await surface.handleCommand('flashlight', true);
+    expect(settings.get(defs.cameraFlashlight), true);
+    await surface.handleCommand('flashlight', false);
+    expect(settings.get(defs.cameraFlashlight), false);
+  });
+
+  group('the LED Control entities', () {
     void lights() => commands.register(
       Command(
         name: 'ledStatus',
@@ -1514,30 +1727,74 @@ void main() {
       ),
     );
 
-    test('are listed only with lights and LED Control on', () async {
+    test('are listed only with lights, LED Control on or off', () async {
+      const all = ['led_control', 'led_idle', 'led_idle_effect'];
       var ids = [for (final d in await surface.build()) '${d['objectId']}'];
-      expect(ids, isNot(contains('led_idle')));
-      expect(ids, isNot(contains('led_idle_effect')));
+      for (final id in all) {
+        expect(ids, isNot(contains(id)));
+      }
 
       lights();
       final catalog = await surface.build();
       ids = [for (final d in catalog) '${d['objectId']}'];
-      expect(ids, containsAll(['led_idle', 'led_idle_effect']));
+      expect(ids, containsAll(all));
+      final master = catalog.firstWhere((d) => d['objectId'] == 'led_control');
+      expect(master['type'], 'light');
+      expect(master['name'], 'LED Control');
+      expect(master['colorCapable'], isNull);
+      expect(master['category'], isNull);
       final light = catalog.firstWhere((d) => d['objectId'] == 'led_idle');
       expect(light['type'], 'light');
       expect(light['name'], 'LED Control Idle');
       expect(light['colorCapable'], true);
       expect(light['category'], 1);
+      final labels = [
+        for (final o in defs.ledIdleStyle.options!)
+          defs.ledIdleStyle.optionLabels![o],
+      ];
+      expect(light['effects'], labels);
+      expect(labels, containsAll(['Solid', 'Breathing', 'Rainbow']));
       final effect = catalog.firstWhere(
         (d) => d['objectId'] == 'led_idle_effect',
       );
       expect(effect['name'], 'LED Control Idle Effect');
-      expect(effect['options'], ['Solid', 'Breathing']);
+      expect(effect['options'], labels);
 
+      // The LED Control light turns LED Control back on, so nothing goes
+      // with it.
       await settings.set(defs.ledEnabled, false);
       ids = [for (final d in await surface.build()) '${d['objectId']}'];
-      expect(ids, isNot(contains('led_idle')));
-      expect(ids, isNot(contains('led_idle_effect')));
+      expect(ids, containsAll(all));
+    });
+
+    test('the LED Control light drives the master switch and brightness '
+        '(issue #1688)', () async {
+      lights();
+      await surface.build();
+      await attach();
+      Object? led() => pushed.lastWhere((p) => p.$1 == 'led_control').$2;
+      expect(led(), {'on': true, 'brightness': 1.0});
+
+      await surface.handleCommand('led_control', {'on': false});
+      expect(settings.get(defs.ledEnabled), isFalse);
+      expect(led(), {'on': false, 'brightness': 1.0});
+
+      await surface.handleCommand('led_control', {
+        'on': true,
+        'brightness': 0.333,
+      });
+      expect(settings.get(defs.ledEnabled), isTrue);
+      expect(settings.get(defs.ledBrightness), 33);
+      expect(led(), {'on': true, 'brightness': 0.33});
+
+      // Dimmed all the way down, the lights still show at the lowest step.
+      await surface.handleCommand('led_control', {'brightness': 0.0});
+      expect(settings.get(defs.ledBrightness), 5);
+
+      // A change on the LED Control page reaches the light too.
+      await settings.set(defs.ledBrightness, 60);
+      await Future<void>.delayed(Duration.zero);
+      expect(led(), {'on': true, 'brightness': 0.6});
     });
 
     test('the light drives the Idle group and reports it back', () async {
@@ -1547,6 +1804,7 @@ void main() {
       Object? led() => pushed.lastWhere((p) => p.$1 == 'led_idle').$2;
       expect(led(), {
         'on': false,
+        'effect': 'Solid',
         'brightness': 0.1,
         'red': 1.0,
         'green': 1.0,
@@ -1555,17 +1813,18 @@ void main() {
 
       await surface.handleCommand('led_idle', {
         'on': true,
-        'brightness': 0.52,
+        'brightness': 0.524,
         'red': 1.0,
         'green': 0.5,
         'blue': 0.0,
       });
       expect(settings.get(defs.ledIdleEnabled), isTrue);
-      expect(settings.get(defs.ledIdleBrightness), 50);
+      expect(settings.get(defs.ledIdleBrightness), 52);
       expect(settings.get(defs.ledIdleLightColor), '255,128,0');
       expect(led(), {
         'on': true,
-        'brightness': 0.5,
+        'effect': 'Solid',
+        'brightness': 0.52,
         'red': 1.0,
         'green': 128 / 255,
         'blue': 0.0,
@@ -1577,6 +1836,32 @@ void main() {
 
       await surface.handleCommand('led_idle', {'on': false});
       expect(settings.get(defs.ledIdleEnabled), isFalse);
+    });
+
+    test('the light picks an effect by label in any case', () async {
+      lights();
+      await surface.build();
+      await attach();
+      Object? led() => pushed.lastWhere((p) => p.$1 == 'led_idle').$2;
+
+      await surface.handleCommand('led_idle', {
+        'on': true,
+        'effect': 'Candy Cane',
+      });
+      expect(settings.get(defs.ledIdleStyle), 'candy_cane');
+      expect((led() as Map)['effect'], 'Candy cane');
+
+      await surface.handleCommand('led_idle', {'effect': 'northern_lights'});
+      expect(settings.get(defs.ledIdleStyle), 'northern_lights');
+
+      // An effect the kiosk does not have leaves the look as it was.
+      await surface.handleCommand('led_idle', {'effect': 'None'});
+      expect(settings.get(defs.ledIdleStyle), 'northern_lights');
+
+      // The select changing the look moves the light's effect too.
+      await surface.handleCommand('led_idle_effect', 'Sparkle');
+      await Future<void>.delayed(Duration.zero);
+      expect((led() as Map)['effect'], 'Sparkle');
     });
 
     test('the effect select speaks in labels, stores the value', () async {
@@ -1690,6 +1975,22 @@ void main() {
     expect(pushed, containsAll([('url', null), ('dashboard_view', null)]));
   });
 
+  test('Current page stays within what Home Assistant accepts', () async {
+    await surface.build();
+    await attach();
+    pushed.clear();
+    final whole = 'https://ha.local/${'a' * 238}';
+    expect(whole, hasLength(255));
+    bus.publish(UrlChanged(url: whole));
+    // Home Assistant's login page (issue #2095).
+    bus.publish(PageChanged(url: '$whole-and-more'));
+    await pumpEventQueue();
+    expect(pushed.where((e) => e.$1 == 'url'), [
+      ('url', whole),
+      ('url', whole),
+    ]);
+  });
+
   test('attach pushes an initial snapshot from the live sources', () async {
     await surface.build();
     await attach();
@@ -1774,6 +2075,41 @@ void main() {
       );
       surface.detach();
     });
+  });
+
+  // Issue #1947: only a Kiosk Satellite Edition image for an Echo device
+  // answers with a wear reading, and an eMMC older than 5.0 has none.
+  test('storage wear and health are listed only with a reading', () async {
+    var ids = {for (final d in await surface.build()) d['objectId']};
+    expect(ids, isNot(contains('storage_wear')));
+    expect(ids, isNot(contains('storage_health')));
+
+    storage = {...?storage, 'wear': null, 'health': null};
+    ids = {for (final d in await surface.build()) d['objectId']};
+    expect(ids, isNot(contains('storage_wear')));
+    expect(ids, isNot(contains('storage_health')));
+
+    storage = {...?storage, 'wear': 40, 'health': null};
+    ids = {for (final d in await surface.build()) d['objectId']};
+    expect(ids, contains('storage_wear'));
+    expect(ids, isNot(contains('storage_health')));
+  });
+
+  test('storage wear and health report once per connection', () async {
+    storage = {...?storage, 'wear': 40, 'health': 'Normal'};
+    final catalog = await surface.build();
+    final byId = {for (final d in catalog) d['objectId']: d};
+    expect(byId['storage_wear']!['type'], 'sensor');
+    expect(byId['storage_wear']!['unit'], '%');
+    expect(byId['storage_wear']!['stateClass'], 1);
+    expect(byId['storage_wear']!['category'], 2);
+    expect(byId['storage_health']!['type'], 'text_sensor');
+    expect(byId['storage_health']!['category'], 2);
+
+    await attach();
+    expect(pushed, contains(('storage_wear', 40)));
+    expect(pushed, contains(('storage_health', 'Normal')));
+    expect(pushed.where((p) => p.$1 == 'storage_wear'), hasLength(1));
   });
 
   test('the admin URL follows an address that turns up after the start '
@@ -2106,6 +2442,19 @@ void main() {
     expect(pushed, contains(('screensaver_timeout', 600)));
   });
 
+  test('screensaver brightness level moves in 1% steps, volumes in 5% '
+      '(issue #1898)', () async {
+    final catalog = await surface.build();
+    final brightness = catalog.firstWhere(
+      (e) => e['objectId'] == 'screensaver_brightness_level',
+    );
+    expect(brightness['min'], 0);
+    expect(brightness['max'], 100);
+    expect(brightness['step'], 1);
+    final volume = catalog.firstWhere((e) => e['objectId'] == 'media_volume');
+    expect(volume['step'], 5);
+  });
+
   test(
     'screensaver timeout is a seconds box clamped to its own range',
     () async {
@@ -2146,7 +2495,7 @@ void main() {
       expect(screenOff['deviceClass'], 'duration');
       expect(screenOff['mode'], 2);
       expect(screenOff['min'], 0);
-      expect(screenOff['max'], 60);
+      expect(screenOff['max'], 120);
       expect(screenOff['step'], 1);
       expect(screenOff['category'], 1);
       await attach();
@@ -2155,8 +2504,8 @@ void main() {
       expect(settings.get(defs.screensaverScreenOffMinutes), 15);
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(pushed, contains(('screensaver_screen_off_after', 15)));
-      await surface.handleCommand('screensaver_screen_off_after', 90.0);
-      expect(settings.get(defs.screensaverScreenOffMinutes), 60);
+      await surface.handleCommand('screensaver_screen_off_after', 150.0);
+      expect(settings.get(defs.screensaverScreenOffMinutes), 120);
       await surface.handleCommand('screensaver_screen_off_after', -1.0);
       expect(settings.get(defs.screensaverScreenOffMinutes), 0);
     },
@@ -2628,6 +2977,52 @@ void main() {
     });
   });
 
+  group('the media_player_move action (issue #1857)', () {
+    test(
+      'moves the music to the player it names and answers with it',
+      () async {
+        final action = surface.buildServices().singleWhere(
+          (s) => s['name'] == 'media_player_move',
+        );
+        expect(action['supportsResponse'], isTrue);
+        expect(action['args'], [
+          {'name': 'player', 'type': 'string'},
+        ]);
+        String? refuse;
+        commands.register(
+          Command(
+            name: 'mediaPlayerMove',
+            description: 'stub',
+            handler: (p) async {
+              executed.add(('mediaPlayerMove', Map<String, Object?>.from(p)));
+              return refuse != null
+                  ? CommandResult.fail(refuse)
+                  : const CommandResult.ok({
+                      'source': 'music_assistant',
+                      'id': 'patio',
+                      'name': 'Patio',
+                    });
+            },
+          ),
+        );
+        expect(
+          await surface.handleService('media_player_move', {'player': 'Patio'}),
+          {'source': 'music_assistant', 'id': 'patio', 'name': 'Patio'},
+        );
+        expect(executed.last.$1, 'mediaPlayerMove');
+        expect(executed.last.$2, {'player': 'Patio'});
+        // What the kiosk refused reaches the automation as the error.
+        refuse = 'Nothing from Music Assistant to move.';
+        await expectLater(
+          surface.handleService('media_player_move', {'player': 'Patio'}),
+          throwsA(
+            isA<StateError>().having((e) => e.message, 'message', refuse),
+          ),
+        );
+      },
+    );
+  });
+
   group('the Person sensor (discussion #353, issue #734)', () {
     List<String> ids(List<Map<String, Object?>> catalog) => [
       for (final d in catalog) '${d['objectId']}',
@@ -2693,6 +3088,55 @@ void main() {
       await surface.build();
       await attach();
       expect(pushed, contains(('person', null)));
+    });
+  });
+
+  group('People count (issue #2015)', () {
+    void stub(String name, Object? result) => commands.register(
+      Command(
+        name: name,
+        description: name,
+        handler: (_) async => CommandResult.ok(result),
+      ),
+    );
+
+    test(
+      'listed next to Person, unknown without the AI metrics frames',
+      () async {
+        stub('getPersonSensorSupport', {'supported': true});
+        stub('getPersonSensor', {'running': true, 'present': false});
+        await settings.set(defs.personSensorEnabled, true);
+        final catalog = await surface.build();
+        final count = catalog.singleWhere(
+          (d) => d['objectId'] == 'people_count',
+        );
+        expect(count['type'], 'sensor');
+        expect(count['accuracyDecimals'], 0);
+        await attach();
+        expect(pushed, contains(('people_count', null)));
+      },
+    );
+
+    test('reads the count at attach and follows its changes', () async {
+      stub('getPersonSensorSupport', {'supported': true});
+      stub('getPersonSensor', {'running': true, 'present': true, 'people': 2});
+      await settings.set(defs.personSensorEnabled, true);
+      await surface.build();
+      await attach();
+      expect(pushed, contains(('people_count', 2)));
+      pushed.clear();
+      bus.publish(const PersonSensorChanged(present: true, people: 3));
+      await Future<void>.delayed(Duration.zero);
+      expect(pushed, contains(('people_count', 3)));
+      bus.publish(const PersonSensorChanged(present: true));
+      await Future<void>.delayed(Duration.zero);
+      expect(pushed.last, ('people_count', null));
+    });
+
+    test('not listed without the Person Sensor switch', () async {
+      stub('getPersonSensorSupport', {'supported': true});
+      final catalog = await surface.build();
+      expect(catalog.where((d) => d['objectId'] == 'people_count'), isEmpty);
     });
   });
 
@@ -2869,81 +3313,6 @@ void main() {
     expect(byId['last_interaction'], '2026-08-18T20:00:00.000Z');
   });
 
-  group('the Voice Satellite switches (issue #288)', () {
-    setUp(() async {
-      // The integration's engine in the dashboard: the kiosk runs no
-      // satellite of its own.
-      await settings.set(defs.voiceRuntime, 'dashboard');
-      await settings.set(
-        defs.haSatelliteEntity,
-        'assist_satellite.office_tablet',
-      );
-    });
-
-    test('exist only while a satellite is bound', () async {
-      var ids = [for (final d in await surface.build()) '${d['objectId']}'];
-      expect(ids, contains('voice_satellite'));
-      expect(ids, contains('voice_satellite_auto_start'));
-
-      // Nothing to start without a binding, so neither switch is published.
-      await settings.set(defs.haSatelliteEntity, '');
-      ids = [for (final d in await surface.build()) '${d['objectId']}'];
-      expect(ids, isNot(contains('voice_satellite')));
-      expect(ids, isNot(contains('voice_satellite_auto_start')));
-    });
-
-    test('report what the page says, not what was asked for', () async {
-      await surface.build();
-      await attach();
-      var byId = {for (final (id, value) in pushed) id: value};
-      expect(byId['voice_satellite'], true);
-      expect(byId['voice_satellite_auto_start'], true);
-
-      // A start the page refuses (no session behind it) must not leave the
-      // switch reading on.
-      vsState = {
-        'config': {'auto_start': false},
-        'engine': {'running': false, 'canStart': false},
-      };
-      pushed.clear();
-      executed.clear();
-      await surface.handleCommand('voice_satellite', true);
-      byId = {for (final (id, value) in pushed) id: value};
-      expect(executed.first.$1, 'vsEngine');
-      expect(executed.first.$2['action'], 'start');
-      expect(byId['voice_satellite'], false);
-    });
-
-    test(
-      'stop rides the same page path, auto start the settings hook',
-      () async {
-        await surface.build();
-        await attach();
-        executed.clear();
-        await surface.handleCommand('voice_satellite', false);
-        expect(executed.first.$1, 'vsEngine');
-        expect(executed.first.$2['action'], 'stop');
-
-        executed.clear();
-        await surface.handleCommand('voice_satellite_auto_start', false);
-        expect(executed.first.$1, 'vsSetBrowserSettings');
-        expect(executed.first.$2['settings'], {'auto_start': false});
-      },
-    );
-
-    test('a page with no Voice Satellite keeps the last known state', () async {
-      await surface.build();
-      await attach();
-      pushed.clear();
-      // Showing a website, or mid-load: the hook cannot answer, and a
-      // guess would be worse than the value Home Assistant already has.
-      vsState = {};
-      bus.publish(const WakeWordStateChanged(active: false, listening: false));
-      await Future<void>.delayed(const Duration(milliseconds: 900));
-      expect(pushed.any((p) => p.$1 == 'voice_satellite'), isFalse);
-    });
-  });
-
   group('the Ambient light limiter (issue #521)', () {
     List<Object?> lux() => [
       for (final p in pushed)
@@ -3060,5 +3429,367 @@ void main() {
         surface.detach();
       });
     });
+  });
+
+  group('native dashboards in the dashboard selects (discussion #1729)', () {
+    var natives = <String>['wall'];
+    String? shown;
+
+    setUp(() {
+      natives = ['wall'];
+      shown = null;
+      commands
+        ..register(
+          Command(
+            name: 'dashboardList',
+            description: 'stub',
+            handler: (_) async => CommandResult.ok([
+              for (final path in natives) {'path': path, 'title': path},
+            ]),
+          ),
+        )
+        ..register(
+          Command(
+            name: 'nativeDashboardShown',
+            description: 'stub',
+            handler: (_) async => CommandResult.ok({'link': shown}),
+          ),
+        );
+      for (final name in ['openNativeDashboard', 'closeNativeDashboard']) {
+        commands.register(
+          Command(
+            name: name,
+            description: 'stub',
+            handler: (p) async {
+              executed.add((name, Map<String, Object?>.from(p)));
+              return const CommandResult.ok();
+            },
+          ),
+        );
+      }
+    });
+
+    List<Object?> optionsOf(List<Map<String, Object?>> catalog, String id) =>
+        catalog.firstWhere((d) => d['objectId'] == id)['options']! as List;
+
+    test('they lead both selects, and a re-read from the page keeps '
+        'them', () async {
+      final catalog = await surface.build();
+      const all = [
+        'ks://dashboard/wall/home',
+        'ks://dashboard/wall/cameras',
+        'lovelace/home',
+        'lovelace/cameras',
+      ];
+      expect(optionsOf(catalog, 'dashboard_view'), all);
+      expect(optionsOf(catalog, 'default_dashboard'), all);
+      await attach();
+      await surface.relearnDashboardViews();
+      expect(catalogChanges, 0);
+    });
+
+    test('they join a list kept from before they existed', () async {
+      await settings.setInternal(
+        'mqtt_dashboard_views',
+        jsonEncode(['lovelace/home']),
+      );
+      final catalog = await surface.build();
+      expect(optionsOf(catalog, 'dashboard_view'), [
+        'ks://dashboard/wall/home',
+        'ks://dashboard/wall/cameras',
+        'lovelace/home',
+      ]);
+    });
+
+    test('a native start URL reads as its option and is set from '
+        'one', () async {
+      await settings.set(defs.startUrl, 'ks://dashboard/wall');
+      await surface.build();
+      await attach();
+      expect(
+        pushed,
+        contains(('default_dashboard', 'ks://dashboard/wall/home')),
+      );
+
+      await surface.handleCommand(
+        'default_dashboard',
+        'ks://dashboard/wall/cameras',
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(settings.get(defs.startUrl), 'ks://dashboard/wall/cameras');
+      expect(
+        pushed,
+        contains(('default_dashboard', 'ks://dashboard/wall/cameras')),
+      );
+    });
+
+    test('picking one opens it over the kiosk', () async {
+      await surface.build();
+      await attach();
+      executed.clear();
+      await surface.handleCommand(
+        'dashboard_view',
+        'ks://dashboard/wall/cameras',
+      );
+      expect(executed.map((e) => e.$1), [
+        'stopScreensaver',
+        'hideCameraView',
+        'openNativeDashboard',
+      ]);
+      expect(executed.last.$2, {'path': 'wall', 'view': 'cameras'});
+    });
+
+    test('the view select follows the native view on screen, and the page '
+        'once it closes', () async {
+      shown = 'ks://dashboard/wall/cameras';
+      await surface.build();
+      await attach();
+      // On screen at server start, over the page.
+      expect(
+        pushed,
+        contains(('dashboard_view', 'ks://dashboard/wall/cameras')),
+      );
+      expect(pushed, isNot(contains(('dashboard_view', 'lovelace/home'))));
+
+      pushed.clear();
+      // The page moving under a native dashboard leaves the select on it.
+      bus.publish(const UrlChanged(url: 'https://ha.local/lovelace/cameras'));
+      await pumpEventQueue();
+      expect(pushed, isNot(contains(('dashboard_view', 'lovelace/cameras'))));
+
+      bus.publish(const NativeDashboardShown(link: 'ks://dashboard/wall/home'));
+      await pumpEventQueue();
+      expect(pushed, contains(('dashboard_view', 'ks://dashboard/wall/home')));
+
+      bus.publish(const NativeDashboardShown(link: null));
+      await pumpEventQueue();
+      expect(pushed.last, ('dashboard_view', 'lovelace/cameras'));
+    });
+
+    test('a dashboard added or removed re-lists the catalog, and an edit '
+        'that keeps the views does not', () {
+      fakeAsync((async) {
+        surface.build();
+        async.flushMicrotasks();
+        surface.attach(
+          (objectId, value) async => pushed.add((objectId, value)),
+          (objectId, jpeg) async => images.add((objectId, jpeg)),
+        );
+        async.elapse(const Duration(milliseconds: 100));
+
+        bus.publish(const NativeDashboardsChanged());
+        async.elapse(const Duration(seconds: 2));
+        expect(catalogChanges, 0);
+
+        natives = ['wall', 'den'];
+        // A save fires once per dashboard: one re-read.
+        bus.publish(const NativeDashboardsChanged());
+        bus.publish(const NativeDashboardsChanged());
+        async.elapse(const Duration(seconds: 2));
+        expect(catalogChanges, 1);
+
+        natives = ['den'];
+        bus.publish(const NativeDashboardsChanged());
+        async.elapse(const Duration(seconds: 2));
+        expect(catalogChanges, 2);
+        surface.detach();
+      });
+      return surface.build().then((catalog) {
+        expect(optionsOf(catalog, 'dashboard_view'), [
+          'ks://dashboard/den/home',
+          'ks://dashboard/den/cameras',
+          'lovelace/home',
+          'lovelace/cameras',
+        ]);
+      });
+    });
+  });
+
+  group('the Screen orientation sensor (issue #1832)', () {
+    final binding = TestWidgetsFlutterBinding.instance;
+    final view = binding.platformDispatcher.implicitView!;
+
+    tearDown(view.resetPhysicalSize);
+
+    List<Object?> orientation() => [
+      for (final p in pushed)
+        if (p.$1 == 'screen_orientation') p.$2,
+    ];
+
+    test('is a diagnostic text sensor on every kiosk', () async {
+      final catalog = await surface.build();
+      final sensor = catalog.firstWhere(
+        (e) => e['objectId'] == 'screen_orientation',
+      );
+      expect(sensor['name'], 'Screen orientation');
+      expect(sensor['type'], 'text_sensor');
+      expect(sensor['category'], 2);
+    });
+
+    test('sends the orientation and each turn, but nothing else', () async {
+      view.physicalSize = const Size(1280, 800);
+      await surface.build();
+      await attach();
+      expect(orientation(), ['landscape']);
+      view.physicalSize = const Size(800, 1280);
+      await pumpEventQueue();
+      expect(orientation(), ['landscape', 'portrait']);
+      // A keyboard or a bar changes the metrics and not the orientation.
+      view.physicalSize = const Size(800, 1200);
+      await pumpEventQueue();
+      expect(orientation(), ['landscape', 'portrait']);
+      view.physicalSize = const Size(1280, 800);
+      await pumpEventQueue();
+      expect(orientation(), ['landscape', 'portrait', 'landscape']);
+      // A fresh hub after a restart gets the value again.
+      surface.detach();
+      view.physicalSize = const Size(800, 1280);
+      await pumpEventQueue();
+      expect(orientation(), ['landscape', 'portrait', 'landscape']);
+      await attach();
+      expect(orientation().last, 'portrait');
+      surface.detach();
+      view.physicalSize = const Size(1280, 800);
+      await pumpEventQueue();
+      expect(orientation().last, 'portrait');
+    });
+
+    test('reads a square as landscape and no window as nothing', () {
+      expect(screenOrientationOf(const Size(800, 800)), 'landscape');
+      expect(screenOrientationOf(const Size(600, 1024)), 'portrait');
+      expect(screenOrientationOf(Size.zero), isNull);
+      expect(screenOrientationOf(null), isNull);
+    });
+  });
+
+  group('Active user and Active role entities', () {
+    test(
+      'omits active_user and active_role when single-user and exposes them with live switching once users exist',
+      () async {
+        final initialCatalog = await surface.build();
+        expect(
+          initialCatalog.any((e) => e['objectId'] == 'active_user'),
+          isFalse,
+        );
+        expect(
+          initialCatalog.any((e) => e['objectId'] == 'active_role'),
+          isFalse,
+        );
+
+        var activeId = 'guest';
+        var activeName = 'Guest';
+        var activeRoleName = 'Guest';
+        var directoryUsers = <Map<String, Object?>>[
+          {
+            'id': 'u_xavier',
+            'name': 'Xavier',
+            'roleId': 'admin',
+            'allowedOnThisKiosk': true,
+          },
+          {
+            'id': 'u_maya',
+            'name': 'Maya',
+            'roleId': 'household',
+            'allowedOnThisKiosk': true,
+          },
+        ];
+
+        commands.register(
+          Command(
+            name: 'usersStatus',
+            description: 'stub',
+            handler: (_) async => CommandResult.ok({
+              'activeUserId': activeId,
+              'activeUserName': activeName,
+              'activeRoleName': activeRoleName,
+              'users': directoryUsers,
+            }),
+          ),
+        );
+        commands.register(
+          Command(
+            name: 'getActiveUser',
+            description: 'stub',
+            handler: (_) async => CommandResult.ok({
+              'id': activeId,
+              'name': activeName,
+              'isGuest': activeId == 'guest',
+              'role': {'name': activeRoleName},
+            }),
+          ),
+        );
+        Map<String, Object?>? lastSwitchArgs;
+        commands.register(
+          Command(
+            name: 'usersSwitchActive',
+            description: 'stub',
+            handler: (p) async {
+              lastSwitchArgs = Map<String, Object?>.from(p);
+              final targetId = '${p['userId']}';
+              if (targetId == 'u_xavier') {
+                activeId = 'u_xavier';
+                activeName = 'Xavier';
+                activeRoleName = 'Admin';
+              }
+              bus.publish(
+                ActiveUserChanged(
+                  userId: activeId,
+                  name: activeName,
+                  roleId: activeId == 'u_xavier' ? 'admin' : 'guest',
+                ),
+              );
+              return const CommandResult.ok();
+            },
+          ),
+        );
+
+        final catalog = await surface.build();
+        final userEntity = catalog.firstWhere(
+          (e) => e['objectId'] == 'active_user',
+        );
+        final roleEntity = catalog.firstWhere(
+          (e) => e['objectId'] == 'active_role',
+        );
+        expect(userEntity['type'], 'select');
+        expect(userEntity['options'], ['Xavier', 'Maya', 'Guest']);
+        expect(roleEntity['type'], 'text_sensor');
+
+        surface.attach(
+          (objectId, value) async => pushed.add((objectId, value)),
+          (objectId, jpeg) async => images.add((objectId, jpeg)),
+        );
+        await pumpEventQueue();
+        expect(pushed, contains(('active_user', 'Guest')));
+        expect(pushed, contains(('active_role', 'Guest')));
+
+        // Selecting Xavier from Home Assistant calls usersSwitchActive with bypassPin: true.
+        pushed.clear();
+        await surface.handleCommand('active_user', 'Xavier');
+        await pumpEventQueue();
+        expect(lastSwitchArgs, {'userId': 'u_xavier', 'bypassPin': true});
+        expect(pushed, contains(('active_user', 'Xavier')));
+        expect(pushed, contains(('active_role', 'Admin')));
+
+        // Editing non-name user fields fires UsersDirectoryChanged without bouncing the ESPHome catalog.
+        final beforeChanges = catalogChanges;
+        bus.publish(const UsersDirectoryChanged());
+        await pumpEventQueue();
+        expect(catalogChanges, beforeChanges);
+
+        // Adding or renaming a user changes selectable options and triggers onCatalogChanged once.
+        directoryUsers = [
+          ...directoryUsers,
+          {
+            'id': 'u_leo',
+            'name': 'Leo',
+            'roleId': 'restricted',
+            'allowedOnThisKiosk': true,
+          },
+        ];
+        bus.publish(const UsersDirectoryChanged());
+        await pumpEventQueue();
+        expect(catalogChanges, beforeChanges + 1);
+      },
+    );
   });
 }

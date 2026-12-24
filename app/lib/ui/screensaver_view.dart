@@ -26,13 +26,17 @@ import 'calendar_overlay.dart'
         CalendarPaint,
         CalendarScreen,
         calendarTime;
+import 'todo_widgets.dart' show TodoDisc;
 import '../managers/calendar/calendar_manager.dart';
 import '../managers/calendar/calendar_model.dart' as cal_model;
+import '../managers/todo/todo_manager.dart';
+import '../managers/todo/todo_model.dart' as todo_model;
 import '../app_container.dart';
 import '../l10n/messages.dart';
 import '../core/events.dart';
 import '../core/locale_dates.dart';
 import '../managers/browser/ha_session_script.dart';
+import '../managers/browser/render_scale_script.dart';
 import '../managers/browser/viewport_zoom_script.dart';
 import '../managers/browser/vs_suppress_script.dart';
 import '../managers/home_assistant/kiosk_mode.dart';
@@ -59,6 +63,8 @@ import '../managers/settings/definitions.dart' as defs;
 import '../managers/settings/settings_manager.dart';
 
 import 'camera_view_overlay.dart' show ClosingCameraPlayer;
+import 'native_dashboard/card_picture.dart' show allowAnimatedImage;
+import 'native_dashboard/screensaver_dashboard.dart';
 import 'clock_faces.dart';
 import 'digital_clock_face.dart';
 import 'weather_readings.dart';
@@ -69,9 +75,12 @@ import 'weather_mood_screensaver.dart';
 
 import 'glance_row.dart';
 import 'sendspin_player_overlay.dart' show SendspinFullscreenView;
+import 'render_scale.dart';
+import 'resized_image.dart' show SizedImage;
 import 'ui_scale.dart' show UiScaleExempt;
 import 'video_surface.dart';
 import 'webview_server_trust.dart';
+import '../managers/device/webview_freeze.dart';
 
 export 'photo_frames.dart' show photoCovers;
 
@@ -137,11 +146,15 @@ class _ScreensaverOverlayState extends State<ScreensaverOverlay> {
       defs.screensaverGlanceFontWeight.key,
       defs.screensaverClockNightHideWidgets.key,
       // The Now Playing transport, read at build by the full-screen view.
+      defs.sendspinFullscreen.key,
       defs.sendspinFullscreenControls.key,
       defs.sendspinFullscreenSplit.key,
       defs.sendspinFullscreenPhotoFill.key,
-      // Whether the dashboard mode's clear layer takes taps.
+      // Whether the dashboard modes' cover layer takes taps.
       defs.screensaverDashboardDoubleTap.key,
+      defs.screensaverNativeDashboardDoubleTap.key,
+      // The Native Dashboard mode's view, picked again while it shows.
+      defs.screensaverNativeDashboard.key,
       // The edge zones (issue #453), read at build by the row below the
       // mode, so the toggle mounts or unmounts them on the spot.
       for (final def in slideEdgeTapDefs.values) def.key,
@@ -217,13 +230,14 @@ class _ScreensaverOverlayState extends State<ScreensaverOverlay> {
           listenable: Listenable.merge([
             container.sendspin.fullscreenActive,
             container.screensaver.alarmTakeover,
+            container.screensaver.sessionNowPlaying,
           ]),
           builder: (context, child) {
             final nowPlaying = container.sendspin.fullscreenActive.value;
             final scheduled = container.screensaver.scheduleNowPlaying.value;
             final playing =
                 nowPlaying &&
-                container.settings.get(defs.sendspinFullscreen) &&
+                container.screensaver.sessionWantsNowPlaying &&
                 scheduled != false &&
                 container.screensaver.alarmTakeover.value == null;
             return Positioned.fill(
@@ -237,11 +251,11 @@ class _ScreensaverOverlayState extends State<ScreensaverOverlay> {
                 ),
                 screensaver: child!,
                 player: playing
-                    ? (shared) => _Dismissable(
+                    ? (sharedSide) => _Dismissable(
                         container: container,
                         child: SendspinFullscreenView(
                           container: container,
-                          alongsideScreensaver: shared,
+                          sharedSide: sharedSide,
                         ),
                       )
                     : null,
@@ -362,6 +376,23 @@ class _ScreensaverOverlayState extends State<ScreensaverOverlay> {
                     container: container,
                     child: const SizedBox.expand(),
                   ),
+                  // A native dashboard drawn by the kiosk, its cards under
+                  // the tap that dismisses. With Double tap to dismiss its
+                  // cards take single taps and the kiosk screen's raw
+                  // pointer reports run the manager's double-tap chain.
+                  'native_dashboard' => () {
+                    final interactive = container.settings.get(
+                      defs.screensaverNativeDashboardDoubleTap,
+                    );
+                    return _Dismissable(
+                      container: container,
+                      enabled: !interactive,
+                      child: NativeDashboardScreensaver(
+                        container: container,
+                        interactive: interactive,
+                      ),
+                    );
+                  }(),
                   // Dim beside a shared player: the page shows through,
                   // with nothing over it.
                   'dim' => _Dismissable(
@@ -398,9 +429,10 @@ class _ScreensaverOverlayState extends State<ScreensaverOverlay> {
                 // too, pinned to the bottom the way the Clock screensaver
                 // pins it. Black and Clock place their own row (centred,
                 // under the clock), and the calendar and the camera grid
-                // stay clear, the same line the corner widgets draw. IgnorePointer keeps
-                // taps falling through to the mode underneath: dismissal
-                // for the native modes, the page for the web ones.
+                // stay clear, the same line the corner widgets draw. The
+                // entities take their own taps (GlanceTap). Taps between
+                // them fall through to the mode underneath, dismissal for
+                // the native modes and the page for the web ones.
                 if (!blackBare &&
                     !weatherUnset &&
                     view != 'dim' &&
@@ -408,7 +440,8 @@ class _ScreensaverOverlayState extends State<ScreensaverOverlay> {
                     view != 'clock' &&
                     view != 'weather_mood' &&
                     view != 'calendar' &&
-                    view != 'camera')
+                    view != 'camera' &&
+                    view != 'native_dashboard')
                   _StepAside(
                     container: container,
                     child: ValueListenableBuilder<bool?>(
@@ -610,7 +643,10 @@ class _ScreensaverPlayerLayout extends StatelessWidget {
   final bool split;
   final String photoFill;
   final Widget screensaver;
-  final Widget Function(bool shared)? player;
+
+  /// The player, told the side it takes beside the screensaver: `right`
+  /// or `bottom`, null when it fills the screen.
+  final Widget Function(String? sharedSide)? player;
 
   /// [clip] is off for a pane that is the whole screen: the engine floors
   /// the clip to whole logical pixels when it applies it to a WebView's
@@ -710,7 +746,18 @@ class _ScreensaverPlayerLayout extends StatelessWidget {
               clip: shared,
             ),
           if (player != null)
-            _pane(context, playerRect, 'now-playing-pane', player!(shared)),
+            _pane(
+              context,
+              playerRect,
+              'now-playing-pane',
+              player!(
+                !shared
+                    ? null
+                    : landscape
+                    ? 'right'
+                    : 'bottom',
+              ),
+            ),
         ],
       );
     },
@@ -975,9 +1022,11 @@ class _ClockScreensaverState extends State<ClockScreensaver>
         _bgKey = null;
         _armBackgroundRefresh();
       }
-      // The seconds hand sets the tick rate, so turning it on must not
-      // leave the hand parked until the next minute.
-      if (e.key == defs.screensaverHandSeconds.key) {
+      // The seconds hand and the flip face's seconds card set the tick
+      // rate, so turning one on must not leave it parked until the next
+      // minute.
+      if (e.key == defs.screensaverHandSeconds.key ||
+          e.key == defs.screensaverFlipSeconds.key) {
         _tick?.cancel();
         _now = DateTime.now();
         _scheduleTick();
@@ -1063,14 +1112,15 @@ class _ClockScreensaverState extends State<ClockScreensaver>
   void _scheduleTick() {
     if (!_awake) return;
     final now = DateTime.now();
-    // Seconds only exist on the digital face and the hand clock's seconds
-    // hand. The flip face changes once a minute, so ticking it per second
-    // would be 60x the wakeups (and 60x the flip animations) for identical
-    // output; the roller runs its own per-frame ticker and ignores this
-    // timer entirely.
+    // Seconds only exist on the digital face, the hand clock's seconds
+    // hand and the flip face's seconds card. Without its seconds card the
+    // flip face changes once a minute, so ticking it per second would be
+    // 60x the wakeups for identical output; the roller runs its own
+    // per-frame ticker and ignores this timer entirely.
     final s = widget.container.settings;
     final secs = switch (s.get(defs.screensaverClockStyle)) {
       'digital' => s.get(defs.screensaverClockSeconds),
+      'flip' => s.get(defs.screensaverFlipSeconds),
       'hand' => s.get(defs.screensaverHandSeconds),
       _ => false,
     };
@@ -1298,6 +1348,7 @@ class _ClockScreensaverState extends State<ClockScreensaver>
     double scale,
     String? fontFamily, {
     required bool vertical,
+    required double room,
   }) {
     final weight = clockWeightOverride(
       widget.container.settings.get(defs.screensaverClockFontWeight),
@@ -1324,6 +1375,8 @@ class _ClockScreensaverState extends State<ClockScreensaver>
         weight: weight,
         opticalSize: opticalSize,
         vertical: vertical,
+        seconds: widget.container.settings.get(defs.screensaverFlipSeconds),
+        room: room,
       );
     }
     if (style == 'hand') {
@@ -1332,7 +1385,7 @@ class _ClockScreensaverState extends State<ClockScreensaver>
         color:
             _nightColor() ??
             _rgb(defs.screensaverHandColor, const Color(0xFFFAFAFA)),
-        scale: scale,
+        scale: scale * room,
         fontFamily: fontFamily,
         allNumbers:
             widget.container.settings.get(defs.screensaverHandNumbers) == 'all',
@@ -1346,7 +1399,7 @@ class _ClockScreensaverState extends State<ClockScreensaver>
       digitColor:
           _nightColor() ??
           _rgb(defs.screensaverRollerDigitColor, const Color(0xFFFAFAFA)),
-      scale: scale,
+      scale: scale * room,
       fontFamily: fontFamily,
       weight: weight,
       opticalSize: opticalSize,
@@ -1415,7 +1468,7 @@ class _ClockScreensaverState extends State<ClockScreensaver>
           _ => _rgb(defs.screensaverClockBgColor, Colors.black),
         };
     final Widget face = style != 'digital'
-        ? _styledFace(style, scale * clockShrink, font, vertical: vertical)
+        ? _styledFace(style, scale, font, vertical: vertical, room: clockShrink)
         : DigitalClockFace(
             time: _time(),
             vertical: vertical,
@@ -1617,8 +1670,10 @@ enum _CaptionHalf { left, right }
 }
 
 /// The At a Glance row over the photo and web modes: bottom-pinned at the
-/// Clock screensaver's inset, sized by its rule, and never in the way of a
-/// touch. Its own widget so the overlay's build stays a list of layers.
+/// Clock screensaver's inset and sized by its rule. The entities take
+/// their own touches (GlanceTap) and the room between them lets a touch
+/// through to the mode underneath. Its own widget so the overlay's build
+/// stays a list of layers.
 class _GlanceOverlay extends StatelessWidget {
   const _GlanceOverlay({
     required this.container,
@@ -1647,44 +1702,41 @@ class _GlanceOverlay extends StatelessWidget {
   Widget build(BuildContext context) {
     final height = MediaQuery.sizeOf(context).height;
     final scale = min(1.0, height / 480).clamp(0.75, 1.0);
-    return IgnorePointer(
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final (:bottom, :maxWidth, :narrow) = glancePlacement(
-            width: constraints.maxWidth,
-            inset: height * 0.06,
-            narrow: this.narrow,
-            corners: corners,
-            compactWidth: () =>
-                GlanceRow.compactWidth(context, container, scale),
-          );
-          return Align(
-            alignment: Alignment.bottomCenter,
-            child: ValueListenableBuilder<double>(
-              // A photo caption owns the bottom center (issue #1290): the
-              // row stacks on top of it rather than over it.
-              valueListenable: container.screensaver.captionFootprint,
-              builder: (context, caption, child) => Padding(
-                padding: EdgeInsets.only(
-                  bottom: caption > 0
-                      ? max(bottom, caption + 14 * scale)
-                      : bottom,
-                ),
-                child: child,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final (:bottom, :maxWidth, :narrow) = glancePlacement(
+          width: constraints.maxWidth,
+          inset: height * 0.06,
+          narrow: this.narrow,
+          corners: corners,
+          compactWidth: () => GlanceRow.compactWidth(context, container, scale),
+        );
+        return Align(
+          alignment: Alignment.bottomCenter,
+          child: ValueListenableBuilder<double>(
+            // A photo caption owns the bottom center (issue #1290): the
+            // row stacks on top of it rather than over it.
+            valueListenable: container.screensaver.captionFootprint,
+            builder: (context, caption, child) => Padding(
+              padding: EdgeInsets.only(
+                bottom: caption > 0
+                    ? max(bottom, caption + 14 * scale)
+                    : bottom,
               ),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: maxWidth),
-                child: GlanceRow(
-                  container: container,
-                  scale: scale,
-                  narrow: narrow,
-                  night: night,
-                ),
+              child: child,
+            ),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxWidth),
+              child: GlanceRow(
+                container: container,
+                scale: scale,
+                narrow: narrow,
+                night: night,
               ),
             ),
-          );
-        },
-      ),
+          ),
+        );
+      },
     );
   }
 }
@@ -2239,6 +2291,10 @@ class _AlarmWidgetOverlayState extends State<AlarmWidgetOverlay> {
 /// day, those listed first) and the title. Empty once nothing more is on
 /// today, so the corner stays clear.
 /// A tap opens the calendar, the alarm widget's twin.
+///
+/// With Show to-do items on, one more line says how many to-do items are
+/// due today and how many of those are overdue, with the marks of the
+/// lists they are on. A tap on it opens the To-do view on Today.
 class CalendarWidgetOverlay extends StatefulWidget {
   const CalendarWidgetOverlay({
     super.key,
@@ -2260,6 +2316,14 @@ class _CalendarWidgetOverlayState extends State<CalendarWidgetOverlay> {
   Offset _offset = Offset.zero;
 
   CalendarManager get _cal => widget.container.calendar;
+  TodoManager get _todo => widget.container.todo;
+
+  /// Show to-do items, off until asked for.
+  bool get _todos => widget.spec.config['todos'] == true;
+
+  /// Show calendar events. On unless switched off, and on with both off,
+  /// so the widget's own switches never leave it empty.
+  bool get _events => widget.spec.config['events'] != false || !_todos;
 
   @override
   void initState() {
@@ -2285,7 +2349,16 @@ class _CalendarWidgetOverlayState extends State<CalendarWidgetOverlay> {
 
   void _watchToday() {
     final today = cal_model.dateOnly(DateTime.now());
-    _cal.watch(this, today, cal_model.addDays(today, _days));
+    if (_events) {
+      _cal.watch(this, today, cal_model.addDays(today, _days));
+    } else {
+      _cal.unwatch(this);
+    }
+    if (_todos) {
+      _todo.watch(this);
+    } else {
+      _todo.unwatch(this);
+    }
   }
 
   @override
@@ -2304,7 +2377,16 @@ class _CalendarWidgetOverlayState extends State<CalendarWidgetOverlay> {
   void dispose() {
     _shift?.cancel();
     _cal.unwatch(this);
+    _todo.unwatch(this);
     super.dispose();
+  }
+
+  Color _listColor(todo_model.TodoList list) {
+    final rgb = cal_model.parseRgb(list.color);
+    final base = rgb == null
+        ? const Color(0xFF6C9B9F)
+        : Color.fromARGB(255, rgb.$1, rgb.$2, rgb.$3);
+    return Color.lerp(base, Colors.white, .3)!;
   }
 
   Color _dotColor(String entity) {
@@ -2324,26 +2406,50 @@ class _CalendarWidgetOverlayState extends State<CalendarWidgetOverlay> {
   );
 
   Widget _upNext(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([_cal.snapshot, _cal.hidden, _cal.calendars]),
+    listenable: Listenable.merge([
+      if (_events) ...[_cal.snapshot, _cal.hidden, _cal.calendars],
+      if (_todos) ...[_todo.items, _todo.lists, _todo.pictures],
+    ]),
     builder: (context, _) {
       final now = DateTime.now();
       final count = ((widget.spec.config['count'] as num?)?.toInt() ?? 3).clamp(
         1,
         5,
       );
-      final coming = cal_model
-          .upNext(
-            cal_model.visibleEvents(
-              _cal.snapshot.value.events,
-              _cal.hidden.value,
-            ),
-            now,
-            allDay: widget.spec.config['all_day'] != false,
-            days: _days,
-          )
-          .take(count)
-          .toList();
-      if (coming.isEmpty) return const SizedBox.shrink();
+      final coming = !_events
+          ? const <cal_model.CalendarEvent>[]
+          : cal_model
+                .upNext(
+                  cal_model.visibleEvents(
+                    _cal.snapshot.value.events,
+                    _cal.hidden.value,
+                  ),
+                  now,
+                  allDay: widget.spec.config['all_day'] != false,
+                  days: _days,
+                )
+                .take(count)
+                .toList();
+      // The to-do line: what is due today on the lists this kiosk shows,
+      // the overdue items counted in, and the lists those are on.
+      final due = !_todos
+          ? null
+          : todo_model.todayEntries(
+              [for (final l in _todo.shown) l.entity],
+              _todo.items.value,
+              now,
+            );
+      final overdue = due?.overdue.length ?? 0;
+      final toDo = overdue + (due?.today.length ?? 0);
+      final onLists = {
+        if (due != null)
+          for (final e in [...due.overdue, ...due.today]) e.entity,
+      };
+      final marks = [
+        for (final l in _todo.shown)
+          if (onLists.contains(l.entity)) l,
+      ].take(3).toList();
+      if (coming.isEmpty && toDo == 0) return const SizedBox.shrink();
       final corner = _cornerAlignment(widget.spec.position);
       final color =
           widget.nightColor ?? _widgetRgb(widget.spec.config['color']);
@@ -2389,20 +2495,24 @@ class _CalendarWidgetOverlayState extends State<CalendarWidgetOverlay> {
           : l10n(context).calendarHappeningNow;
       // The times share the widest one's width, so the titles line up.
       final timeStyle = style(textSize, alpha: .72);
-      final timeWidth = coming
-          .map(
-            (e) => (TextPainter(
-              text: TextSpan(
-                text: when(e),
-                // What the Text below draws with: the theme's
-                // family under the widget's own style.
-                style: DefaultTextStyle.of(context).style.merge(timeStyle),
-              ),
-              textDirection: Directionality.of(context),
-              textScaler: MediaQuery.textScalerOf(context),
-            )..layout()).width,
-          )
-          .reduce(max);
+      final timeWidth = coming.isEmpty
+          ? 0.0
+          : coming
+                .map(
+                  (e) => (TextPainter(
+                    text: TextSpan(
+                      text: when(e),
+                      // What the Text below draws with: the theme's
+                      // family under the widget's own style.
+                      style: DefaultTextStyle.of(
+                        context,
+                      ).style.merge(timeStyle),
+                    ),
+                    textDirection: Directionality.of(context),
+                    textScaler: MediaQuery.textScalerOf(context),
+                  )..layout()).width,
+                )
+                .reduce(max);
       // Each event's calendars as their people's pictures (the initial on
       // the calendar's color without one), or the colored dot when the
       // widget asks for it. Night mode keeps to the dots, so a bright
@@ -2412,12 +2522,15 @@ class _CalendarWidgetOverlayState extends State<CalendarWidgetOverlay> {
       final avatarSize = textSize * 1.1;
       final avatarPaint = CalendarPaint(context, _cal, dark: true);
       // The pictures' slot takes the widest stack, so the times line up.
+      // The to-do line's marks count as one more stack.
+      final widest = [
+        for (final e in coming) e.calendars.length,
+        marks.length,
+        1,
+      ].reduce(max);
       final leadWidth = dots
           ? textSize * .42
-          : avatarSize +
-                4 +
-                (avatarSize - 7) *
-                    (coming.map((e) => e.calendars.length).reduce(max) - 1);
+          : avatarSize + 4 + (avatarSize - 7) * (widest - 1);
       Widget lead(cal_model.CalendarEvent e) => dots
           ? SizedBox(
               width: textSize * .42,
@@ -2482,6 +2595,111 @@ class _CalendarWidgetOverlayState extends State<CalendarWidgetOverlay> {
           ),
         ],
       ];
+      if (toDo > 0) {
+        // One line for everything to do: the lists' marks, how many items
+        // are due today and how many of them are overdue.
+        const ring = Color(0xFF1A1B1E);
+        final step = avatarSize - 7;
+        final lead = dots
+            ? SizedBox(
+                width: textSize * .42,
+                height: textSize * .42,
+                child: CustomPaint(
+                  painter: CalendarBands([
+                    for (final l in marks) _listColor(l),
+                  ], circle: true),
+                ),
+              )
+            : SizedBox(
+                width: leadWidth,
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: SizedBox(
+                    width: avatarSize + 4 + step * (marks.length - 1),
+                    height: avatarSize + 4,
+                    child: Stack(
+                      children: [
+                        for (final (i, l) in marks.indexed)
+                          Positioned(
+                            left: i * step,
+                            top: 0,
+                            child: Container(
+                              padding: const EdgeInsets.all(2),
+                              decoration: const BoxDecoration(
+                                color: ring,
+                                shape: BoxShape.circle,
+                              ),
+                              child: TodoDisc(
+                                container: widget.container,
+                                list: l,
+                                size: avatarSize,
+                                dark: true,
+                                pictureUrl: l.person.isEmpty
+                                    ? null
+                                    : _todo.pictures.value[l.person],
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+        // Night mode draws in one color, so the count carries the warning.
+        final late = widget.nightColor ?? const Color(0xFFE08A63);
+        final strings = l10n(context);
+        rows.add(
+          Padding(
+            padding: EdgeInsets.only(top: rows.isEmpty ? 0 : textSize * .4),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => widget.container.commands.execute('openTodo', const {
+                'list': todoSmartToday,
+              }),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  lead,
+                  SizedBox(width: textSize * .55),
+                  ConstrainedBox(
+                    // As wide as an event's time and title together.
+                    constraints: BoxConstraints(
+                      maxWidth: timeWidth + textSize * .55 + size.width * .32,
+                    ),
+                    child: Text.rich(
+                      TextSpan(
+                        children: [
+                          TextSpan(
+                            text: strings.calendarWidgetTodoToday('$toDo'),
+                          ),
+                          if (overdue > 0) ...[
+                            TextSpan(
+                              text: ' · ',
+                              style: TextStyle(
+                                color: color.withValues(alpha: .62),
+                              ),
+                            ),
+                            TextSpan(
+                              text: strings.todoOverdueShort('$overdue'),
+                              style: TextStyle(
+                                color: late,
+                                fontWeight: font.weight ?? FontWeight.w400,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: style(textSize, weight: FontWeight.w500),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
       return Stack(
         fit: StackFit.expand,
         children: [
@@ -2496,10 +2714,14 @@ class _CalendarWidgetOverlayState extends State<CalendarWidgetOverlay> {
                 offset: _offset,
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
-                  onTap: () => widget.container.commands.execute(
-                    'openCalendar',
-                    const {'view': 'schedule'},
-                  ),
+                  onTap: () => _events
+                      ? widget.container.commands.execute(
+                          'openCalendar',
+                          const {'view': 'schedule'},
+                        )
+                      : widget.container.commands.execute('openTodo', const {
+                          'list': todoSmartToday,
+                        }),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: right
@@ -2772,6 +2994,18 @@ class _EntityWidgetOverlayState extends State<EntityWidgetOverlay> {
 
   @override
   Widget build(BuildContext context) {
+    if (entityWidgetShowsPicture(_entity.entityId)) {
+      return EntityWidgetPicture(
+        // Another entity starts over rather than keeping the picture of
+        // the one before.
+        key: ValueKey(_entity.entityId),
+        container: widget.container,
+        spec: widget.spec,
+        entity: _entity,
+        nightColor: widget.nightColor,
+        offset: _offset,
+      );
+    }
     // Nothing until the first reading, and nothing while the value is
     // blank: an empty corner beats a widget that says "…".
     if (_entity.state == null || glanceValueBlank(_entity)) {
@@ -2882,6 +3116,215 @@ class _EntityWidgetOverlayState extends State<EntityWidgetOverlay> {
   }
 }
 
+/// The entity widget over an image entity (issue #2073): its picture in the
+/// corner, such as a guest Wi-Fi QR code, with the name under it. Nothing
+/// shows until the picture is in, and the last one stays up while the next
+/// loads and while Home Assistant is away.
+class EntityWidgetPicture extends StatefulWidget {
+  const EntityWidgetPicture({
+    super.key,
+    required this.container,
+    required this.spec,
+    required this.entity,
+    required this.nightColor,
+    required this.offset,
+  });
+
+  final AppContainer container;
+  final ScreensaverWidget spec;
+  final GlanceEntity entity;
+  final Color? nightColor;
+
+  /// The pixel shift of the moment.
+  final Offset offset;
+
+  @override
+  State<EntityWidgetPicture> createState() => _EntityWidgetPictureState();
+}
+
+class _EntityWidgetPictureState extends State<EntityWidgetPicture> {
+  /// The picture on screen, and the one it should be. They differ while
+  /// one loads.
+  SizedImage? _shown;
+  SizedImage? _wanted;
+
+  /// The shown picture's width over its height.
+  double _aspect = 1;
+  Timer? _retry;
+
+  double get _width => entityWidgetPictureWidth(
+    MediaQuery.sizeOf(context).width,
+    _widgetScale(widget.container, widget.spec),
+  );
+
+  /// Leaves room for a widget in the corner above or below.
+  double get _maxHeight => MediaQuery.sizeOf(context).height * 0.4;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _follow();
+  }
+
+  @override
+  void didUpdateWidget(EntityWidgetPicture oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _follow();
+  }
+
+  /// Loads the picture when it is not the one asked for last. The state is
+  /// when Home Assistant last got a new picture, so it is part of the
+  /// address. The kiosk's own sign-in goes with it instead of the token in
+  /// entity_picture, which changes every few minutes and would fetch the
+  /// same picture again each time.
+  void _follow() {
+    final state = widget.entity.state;
+    if (state == null || state.isEmpty || state == 'unavailable') return;
+    final at = widget.container.nativeDashboards.haImage(
+      '/api/image_proxy/${widget.entity.entityId}'
+      '?state=${Uri.encodeQueryComponent(state)}',
+    );
+    if (at == null) return;
+    final ratio = MediaQuery.devicePixelRatioOf(context);
+    final image = SizedImage.network(
+      at.uri.toString(),
+      headers: at.headers,
+      width: max(1, (_width * ratio).ceil()),
+      height: max(1, (_maxHeight * ratio).ceil()),
+      cover: false,
+    );
+    if (image == _wanted) return;
+    _wanted = image;
+    unawaited(_load(image));
+  }
+
+  Future<void> _load(SizedImage image) async {
+    _retry?.cancel();
+    var failed = false;
+    await precacheImage(image, context, onError: (_, _) => failed = true);
+    if (!mounted || image != _wanted) return;
+    if (failed) {
+      _retry = Timer(const Duration(seconds: 20), () {
+        if (mounted && image == _wanted) unawaited(_load(image));
+      });
+      return;
+    }
+    final aspect = await _aspectOf(image);
+    if (!mounted || image != _wanted || aspect == null) return;
+    final last = _shown;
+    setState(() {
+      _shown = image;
+      _aspect = aspect;
+    });
+    if (last != null && last != image) {
+      PaintingBinding.instance.imageCache.evict(last);
+    }
+  }
+
+  /// The width over the height of [image], which is already loaded.
+  Future<double?> _aspectOf(SizedImage image) {
+    final done = Completer<double?>();
+    final stream = image.resolve(ImageConfiguration.empty);
+    late final ImageStreamListener listener;
+    void finish(double? aspect) {
+      if (!done.isCompleted) done.complete(aspect);
+      // A frame of an animated picture can land while this is let go.
+      scheduleMicrotask(() => stream.removeListener(listener));
+    }
+
+    listener = ImageStreamListener((info, _) {
+      final aspect = info.image.width / info.image.height;
+      info.dispose();
+      finish(aspect);
+    }, onError: (_, _) => finish(null));
+    stream.addListener(listener);
+    return done.future;
+  }
+
+  @override
+  void dispose() {
+    _retry?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = _shown;
+    if (shown == null) return const SizedBox.shrink();
+    final corner = _cornerAlignment(widget.spec.position);
+    final night = widget.nightColor;
+    final color = night ?? _widgetRgb(widget.spec.config['color']);
+    final scale = _widgetScale(widget.container, widget.spec);
+    final font = _widgetFont(widget.container, widget.spec);
+    // The box is the picture's own shape, so the name centers under the
+    // picture itself, a tall one included.
+    final width = min(_width, _maxHeight * _aspect);
+    Widget picture = allowAnimatedImage(
+      context,
+      Image(
+        image: shown,
+        width: width,
+        height: width / _aspect,
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+      ),
+    );
+    if (night != null) {
+      // White takes the night color, so a bright picture does not light up
+      // the room and a QR code can still be read.
+      picture = ColorFiltered(
+        colorFilter: ColorFilter.mode(night, BlendMode.modulate),
+        child: picture,
+      );
+    }
+    return IgnorePointer(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          _cornerVignette(corner, widget.container, radius: 0.5),
+          Align(
+            alignment: corner,
+            child: Padding(
+              padding: const EdgeInsets.all(28),
+              child: Transform.translate(
+                offset: widget.offset,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 6,
+                  children: [
+                    picture,
+                    if (widget.spec.config['show_name'] != false)
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: MediaQuery.sizeOf(context).width * 0.2,
+                        ),
+                        child: Text(
+                          widget.entity.displayName,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontFamily: font.family,
+                            color: color.withValues(alpha: 0.9),
+                            fontSize: 16 * scale,
+                            fontWeight: font.weight ?? FontWeight.w400,
+                            height: 1.35,
+                            shadows: _overlayTextShadows(widget.container),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// The entity widget's configuration as the row's own model: the id, the
 /// cached friendly name, a hand-chosen name (the "label" key, the Home
 /// Assistant name when empty) and the attribute shown instead of the state
@@ -2898,23 +3341,38 @@ GlanceEntity entityWidgetEntity(Map<String, Object?> config) {
   );
 }
 
-/// Whether the entity widget shows for this reading (issue #1066). An empty
-/// Visible states list always shows. Otherwise one entry has to match the
-/// displayed [text] ("Open") or the raw value behind it ("on"), ignoring
-/// case, so either way of writing it works.
+/// Whether the entity widget shows for this reading (issues #1066, #2026). An
+/// empty Visible states list always shows. Entries starting with ! exclude
+/// matching values, while plain entries restrict visibility to matching
+/// values. Every entry compares against both the displayed [text] ("Open") and
+/// the raw value behind it ("on"), ignoring case.
 bool entityWidgetStateVisible(
   Map<String, Object?> config,
   GlanceEntity entity,
   String text,
 ) {
-  final states = {
-    for (final s in '${config['show_states'] ?? ''}'.split(','))
-      if (s.trim().isNotEmpty) s.trim().toLowerCase(),
-  };
-  if (states.isEmpty) return true;
-  final raw = entity.attribute == null ? entity.state : entity.attributeValue;
-  return states.contains(text.trim().toLowerCase()) ||
-      (raw != null && states.contains(raw.trim().toLowerCase()));
+  final include = <String>{};
+  final exclude = <String>{};
+  for (final rawToken in '${config['show_states'] ?? ''}'.split(',')) {
+    final token = rawToken.trim();
+    if (token.isEmpty) continue;
+    if (token.startsWith('!')) {
+      final negated = token.substring(1).trim().toLowerCase();
+      if (negated.isNotEmpty) exclude.add(negated);
+    } else {
+      include.add(token.toLowerCase());
+    }
+  }
+  if (include.isEmpty && exclude.isEmpty) return true;
+  final display = text.trim().toLowerCase();
+  final rawValue =
+      (entity.attribute == null ? entity.state : entity.attributeValue)
+          ?.trim()
+          .toLowerCase();
+  bool matches(Set<String> set) =>
+      set.contains(display) || (rawValue != null && set.contains(rawValue));
+  if (exclude.isNotEmpty && matches(exclude)) return false;
+  return include.isEmpty || matches(include);
 }
 
 /// A Home Assistant weather entity with a prominent temperature, a labeled
@@ -3752,7 +4210,7 @@ class _ScreensaverWebViewState extends State<ScreensaverWebView> {
     final settings = widget.container.settings;
     await controller.evaluateJavascript(
       source: kioskModeApplyJs(
-        apply: settings.get(defs.haKioskMode),
+        apply: widget.container.users.effectiveHaKioskMode,
         hideHeader: settings.get(defs.haKioskHideHeader),
         hideSidebar: settings.get(defs.haKioskHideSidebar),
       ),
@@ -3768,9 +4226,22 @@ class _ScreensaverWebViewState extends State<ScreensaverWebView> {
       source: viewportZoomJs(
         zoom: settings.get(defs.screensaverWebsiteZoom),
         pinch: settings.get(defs.pinchToZoom),
+        render: _renderScale,
       ),
     );
   }
+
+  /// The Render scale setting as the factor a website is laid out at
+  /// (render_scale.dart). The Media deck is always drawn at the screen's
+  /// resolution: its photos would only get softer. The view's scripts carry
+  /// the factor from creation, so a change of the setting makes a new view.
+  late double _renderScale = _settingRenderScale;
+
+  double get _settingRenderScale => widget.mode == 'website'
+      ? renderScaleFactor(
+          widget.container.settings.get(defs.browserRenderScale),
+        )
+      : 1.0;
 
   /// Bumped to recreate the WebView after its renderer dies. Without the
   /// onRenderProcessGone handler below, Android answers a renderer death
@@ -3807,7 +4278,7 @@ class _ScreensaverWebViewState extends State<ScreensaverWebView> {
         _photoScreenOn = e.on;
         unawaited(_setPhotoActivity());
       });
-      widget.container.screensaver.attachSlides(_step);
+      widget.container.screensaver.attachSlides(_step, photos: () => _onScreen);
     }
     _kioskSub = widget.container.bus.on<SettingChanged>().listen((e) {
       if (!mounted) return;
@@ -3820,6 +4291,16 @@ class _ScreensaverWebViewState extends State<ScreensaverWebView> {
       }
       if (e.key == defs.screensaverMediaVideoLength.key) {
         unawaited(_applyVideoLength());
+      }
+      if (e.key == defs.browserRenderScale.key) {
+        final scale = _settingRenderScale;
+        if (scale != _renderScale) {
+          setState(() {
+            _renderScale = scale;
+            _epoch++;
+          });
+        }
+        return;
       }
       final controller = _webView;
       if (controller == null) return;
@@ -3864,6 +4345,26 @@ class _ScreensaverWebViewState extends State<ScreensaverWebView> {
   }
 
   /// A photo the Media page reported, or null for anything else.
+  /// The photo or video the page last showed, for the remote API. Empty
+  /// for a camera, which is no media item to name.
+  List<ScreensaverPhoto> _onScreen = const [];
+
+  static List<ScreensaverPhoto> _mediaOnScreen(List<dynamic> args) {
+    final slide = args.isEmpty ? null : args.first;
+    if (slide is! Map || slide['id'] is! String) return const [];
+    final photo = _mediaPhoto(args);
+    return [
+      ScreensaverPhoto(
+        source: 'media',
+        id: slide['id'] as String,
+        isVideo: slide['video'] == true,
+        details: photo == null
+            ? null
+            : () => remotePhotoDetails(photo.id, Uri.parse(photo.url)),
+      ),
+    ];
+  }
+
   static ({String id, String url})? _mediaPhoto(List<dynamic> args) {
     final photo = args.isEmpty ? null : args.first;
     if (photo is! Map) return null;
@@ -3955,7 +4456,7 @@ setInterval(function () {
       vsSuppressScript,
       ...externalKioskModeSources(
         origin: target.origin,
-        apply: settings.get(defs.haKioskMode),
+        apply: widget.container.users.effectiveHaKioskMode,
         hideHeader: settings.get(defs.haKioskHideHeader),
         hideSidebar: settings.get(defs.haKioskHideSidebar),
       ),
@@ -3970,6 +4471,14 @@ setInterval(function () {
     // An empty URL falls through to the bundled page, whose website mode
     // shows the same black screen it always has.
     final topLevel = website.isNotEmpty;
+    // A website at a lower render scale: the box sizes the view, with a
+    // margin of its own past the slot.
+    if (topLevel && _renderScale < 1) {
+      return RenderScaleBox(
+        scale: _renderScale,
+        child: _webViewWidget(website, topLevel),
+      );
+    }
     return LayoutBuilder(
       builder: (context, box) => OverflowBox(
         alignment: Alignment.topLeft,
@@ -4001,6 +4510,7 @@ setInterval(function () {
   }
 
   Widget _webViewWidget(String website, bool topLevel) {
+    WebViewFreeze.ensureHlsGuard();
     return InAppWebView(
       key: ValueKey(_epoch),
       initialUrlRequest: topLevel ? URLRequest(url: WebUri(website)) : null,
@@ -4030,6 +4540,14 @@ setInterval(function () {
             UserScript(
               source: _pixelShiftScript,
               injectionTime: UserScriptInjectionTime.AT_DOCUMENT_END,
+            ),
+          // A lower render scale, reported through devicePixelRatio as on
+          // the dashboard page.
+          if (_renderScale < 1)
+            UserScript(
+              source: renderScaleJs(_renderScale),
+              injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+              forMainFrameOnly: false,
             ),
         ] else
           // The config has to exist before the page's own script runs.
@@ -4075,7 +4593,8 @@ setInterval(function () {
         // This view outlives a settings change, so the flags baked in at
         // creation can be stale by the time a page loads.
         await _applyKiosk(controller);
-        if (widget.container.settings.get(defs.screensaverWebsiteZoom) != 1) {
+        if (widget.container.settings.get(defs.screensaverWebsiteZoom) != 1 ||
+            _renderScale < 1) {
           await _applyZoom(controller);
         }
         final inject = widget.container.settings.get(
@@ -4107,6 +4626,7 @@ setInterval(function () {
       },
       onWebViewCreated: (controller) {
         _webView = controller;
+        _onScreen = const [];
         if (_renderPaused) unawaited(controller.pause());
         controller.addJavaScriptHandler(
           handlerName: 'dismiss',
@@ -4134,8 +4654,8 @@ setInterval(function () {
         // The Media page names each photo it loads and shows, so the
         // metadata panel over it can read the photo's EXIF (issue #953):
         // 'photo' as the image starts loading, a head start for the
-        // lookup, and 'slide' once it is on screen (null for a video or a
-        // camera).
+        // lookup, and 'slide' once it is on screen (no url for a video,
+        // null for a camera).
         controller.addJavaScriptHandler(
           handlerName: 'photo',
           callback: (args) {
@@ -4151,6 +4671,7 @@ setInterval(function () {
           handlerName: 'slide',
           callback: (args) {
             widget.container.screensaver.mediaSlide.value = _mediaPhoto(args);
+            _onScreen = _mediaOnScreen(args);
             return null;
           },
         );
@@ -4199,9 +4720,17 @@ Widget _videoSlide(VideoPlayerController video, String fill, Size screen) {
   );
 }
 
-/// Whether a video slide stops once the seconds per photo run out instead
-/// of playing to its end (issue #1298).
-bool _videoFollowsInterval(String videoLength) => videoLength == 'interval';
+/// How long a video slide may play before the slideshow moves on, or null
+/// when it plays to its end. Same as photos uses the photo [interval] (issue
+/// #1298) and a number is a cap in seconds of its own (issue #1500). Either
+/// way a shorter video still ends on its own first.
+@visibleForTesting
+Duration? videoSlideHold(String videoLength, Duration interval) {
+  if (videoLength == 'interval') return interval;
+  final seconds = int.tryParse(videoLength);
+  if (seconds == null || seconds <= 0) return null;
+  return Duration(seconds: seconds);
+}
 
 /// Screen-off preserves the slide and its remaining hold. In-flight reads
 /// finish, but decoding and committing a new slide wait for the panel. The
@@ -4321,8 +4850,8 @@ mixin _PhotoScreenState<T extends StatefulWidget> on State<T> {
 
 /// The Local Media screensaver: photos and videos from a folder on this
 /// device, no Home Assistant involved. Photos hold for the configured
-/// interval; videos play to their end or for the same interval, as Video
-/// length says (muted — a screensaver that suddenly
+/// interval; videos play to their end, for the same interval or up to a
+/// cap, as Video length says (muted — a screensaver that suddenly
 /// has a voice at 2am is a defect, not a feature). The listing is read once
 /// per activation: a screensaver session is short, and re-listing between
 /// slides would hitch exactly when nothing should.
@@ -4372,6 +4901,9 @@ class _LocalMediaScreensaverState extends State<LocalMediaScreensaver>
   /// crash and teaches nothing.
   String? _problem;
 
+  /// What the last hand-off put on screen, for the remote API.
+  List<ScreensaverPhoto> _onScreen = const [];
+
   AppContainer get c => widget.container;
 
   @override
@@ -4387,7 +4919,10 @@ class _LocalMediaScreensaverState extends State<LocalMediaScreensaver>
       defs.screensaverGalleryInterval.key,
     }, _refreshPhoto);
 
-    c.screensaver.attachSlides(_step);
+    c.screensaver.attachSlides(
+      _step,
+      photos: () => _problem == null ? _onScreen : const [],
+    );
     _load();
   }
 
@@ -4484,6 +5019,19 @@ class _LocalMediaScreensaverState extends State<LocalMediaScreensaver>
     return dot >= 0 && _videoExt.contains(f.path.substring(dot).toLowerCase());
   }
 
+  ScreensaverPhoto _describe(File file) {
+    final video = _isVideo(file);
+    return ScreensaverPhoto(
+      source: widget.mode,
+      id: file.path,
+      isVideo: video,
+      details: () async => {
+        'fileName': file.uri.pathSegments.last,
+        if (!video) ...await localPhotoDetails(file.path),
+      },
+    );
+  }
+
   Future<void> _show(int index) async {
     await _waitForPhotoScreen();
     if (!mounted) return;
@@ -4561,10 +5109,11 @@ class _LocalMediaScreensaverState extends State<LocalMediaScreensaver>
         setState(() {
           _index = next;
           _image = null;
+          _onScreen = [_describe(file)];
         });
         _retirePhoto(oldPhoto);
         await video.play();
-        _holdVideoForInterval(video);
+        _startVideoHold(video);
       } catch (e) {
         // A codec the device lacks must not stall the slideshow. Skip past
         // `next` explicitly — _index never reached it, and retrying it
@@ -4610,6 +5159,7 @@ class _LocalMediaScreensaverState extends State<LocalMediaScreensaver>
         _photo = photo;
         _imageAspect = photo.aspect;
         _image = photo.image;
+        _onScreen = [_describe(file)];
       });
       _retirePhoto(oldPhoto);
       if (_files.length > 1) {
@@ -4631,19 +5181,20 @@ class _LocalMediaScreensaverState extends State<LocalMediaScreensaver>
         .clamp(2, 3600),
   );
 
-  /// With Video length on Same as photos, [video] gets the photo hold and
+  /// With Video length on Same as photos or a cap, [video] gets a hold and
   /// the slideshow moves on when it runs out or the video ends, whichever
   /// comes first. The hold pauses with the screen like a photo's.
-  void _holdVideoForInterval(VideoPlayerController video) {
+  void _startVideoHold(VideoPlayerController video) {
     final length = c.settings.get(
       _gallery
           ? defs.screensaverGalleryVideoLength
           : defs.screensaverLocalVideoLength,
     );
     if (!mounted || !identical(_video, video) || _files.length < 2) return;
-    if (!_videoFollowsInterval(length)) return;
+    final hold = videoSlideHold(length, _interval);
+    if (hold == null) return;
     _timer?.cancel();
-    _timer = PausableTimer(_interval, _advance, paused: !_awake);
+    _timer = PausableTimer(hold, _advance, paused: !_awake);
   }
 
   Future<void> _refreshPhoto() async {
@@ -4942,9 +5493,12 @@ Future<Uint8List> fetchScreensaverImage(
 /// One photo the Image URL screensaver fetched, numbered in fetch order so
 /// two answers from the same address still read as two slides.
 class _UrlSlide {
-  const _UrlSlide(this.serial, this.bytes);
+  const _UrlSlide(this.serial, this.url, this.bytes);
 
   final int serial;
+
+  /// The address it was fetched from.
+  final String url;
   final Uint8List bytes;
 }
 
@@ -4999,6 +5553,9 @@ class _ImageUrlScreensaverState extends State<ImageUrlScreensaver>
   /// The address a fetch in flight asked for.
   String? _fetching;
 
+  /// What the last hand-off put on screen, for the remote API.
+  List<ScreensaverPhoto> _onScreen = const [];
+
   AppContainer get c => widget.container;
 
   @override
@@ -5018,7 +5575,10 @@ class _ImageUrlScreensaverState extends State<ImageUrlScreensaver>
       if (_fetching == c.settings.get(defs.screensaverUrlImage).trim()) return;
       unawaited(_reload());
     });
-    c.screensaver.attachSlides(_step);
+    c.screensaver.attachSlides(
+      _step,
+      photos: () => _problem == null ? _onScreen : const [],
+    );
     unawaited(_run(_fetchNext));
   }
 
@@ -5067,6 +5627,7 @@ class _ImageUrlScreensaverState extends State<ImageUrlScreensaver>
       _fetching = url;
       slide = _UrlSlide(
         ++_serial,
+        url,
         await fetchScreensaverImage(url, timeout: _fetchTimeout),
       );
       if (!mounted || !await _present(slide)) return;
@@ -5123,6 +5684,13 @@ class _ImageUrlScreensaverState extends State<ImageUrlScreensaver>
       _problem = null;
       _slide = slide;
       _photo = photo;
+      _onScreen = [
+        ScreensaverPhoto(
+          source: 'url',
+          id: slide.url,
+          details: () => memoryPhotoDetails(slide.bytes),
+        ),
+      ];
     });
     _retirePhoto(old);
     _timer = PausableTimer(_interval, _advance, paused: !_awake);
@@ -5302,7 +5870,7 @@ class _ImageUrlScreensaverState extends State<ImageUrlScreensaver>
               container: c,
               mode: 'url',
               slide: '${slide.serial}',
-              details: () => memoryPhotoDetails('${slide.serial}', slide.bytes),
+              details: () => memoryPhotoDetails(slide.bytes),
             ),
         ],
       ),
@@ -5312,10 +5880,10 @@ class _ImageUrlScreensaverState extends State<ImageUrlScreensaver>
 
 /// The Immich Media screensaver: the playlist comes from the Immich server
 /// once per activation, images arrive as screen-sized previews (through the
-/// local cache when enabled), videos stream muted and play in full. The next
-/// image is prefetched while the current one holds and decoded before the
-/// crossfade begins, so a hand-off never waits on the network and never
-/// fades through black.
+/// local cache when enabled), videos stream muted and play as Video length
+/// says. The next image is prefetched while the current one holds and
+/// decoded before the crossfade begins, so a hand-off never waits on the
+/// network and never fades through black.
 class ImmichScreensaver extends StatefulWidget {
   const ImmichScreensaver({
     super.key,
@@ -5334,10 +5902,22 @@ class ImmichScreensaver extends StatefulWidget {
 }
 
 class _ImmichSlide {
-  _ImmichSlide(this.photo, this.pair, this.pairIndex, this.pairing);
+  _ImmichSlide(
+    this.photo,
+    this.pair,
+    this.pairIndex,
+    this.pairing, {
+    this.faces = const [],
+    this.pairFaces = const [],
+  });
   final PreparedPhoto photo;
   final PreparedPhoto? pair;
   final int? pairIndex;
+
+  /// The faces in each photo, for Crop around faces. Empty for a photo
+  /// shown whole, with the setting off or when Immich found none.
+  final List<Rect> faces;
+  final List<Rect> pairFaces;
 
   /// How the two halves share the screen, null without a pair.
   final ImmichPairing? pairing;
@@ -5364,6 +5944,11 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
   /// Width over height of the current image, or null when unknown; feeds
   /// the fill-the-screen decision.
   double? _imageAspect;
+
+  /// The faces in the current photo and in its partner, which move the
+  /// crop off center (Crop around faces).
+  List<Rect> _faces = const [];
+  List<Rect> _pairFaces = const [];
 
   /// The second half of a pair of photos: the playlist index right after
   /// [_index], its decoded provider and its aspect. Null whenever one photo
@@ -5458,6 +6043,9 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
     _retryDelay = delay * 2 > _retryCeiling ? _retryCeiling : delay * 2;
   }
 
+  /// What the last hand-off put on screen, for the remote API.
+  List<ScreensaverPhoto> _onScreen = const [];
+
   AppContainer get c => widget.container;
 
   @override
@@ -5466,13 +6054,18 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
     _watchPhotoScreen(c);
     _watchPhotoSettings(c, {
       defs.screensaverImmichFill.key,
+      defs.screensaverImmichCropFaces.key,
+      defs.screensaverImmichCropVideos.key,
       defs.screensaverImmichTransition.key,
       defs.screensaverImmichInterval.key,
       defs.screensaverImmichPairPortrait.key,
       defs.screensaverImmichPairLandscape.key,
     }, _refreshPhoto);
 
-    c.screensaver.attachSlides(_step);
+    c.screensaver.attachSlides(
+      _step,
+      photos: () => _problem == null ? _onScreen : const [],
+    );
     _load();
   }
 
@@ -5564,6 +6157,21 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
       }
     }
   }
+
+  ScreensaverPhoto _describe(ImmichAsset asset) => ScreensaverPhoto(
+    source: 'immich',
+    id: asset.id,
+    isVideo: asset.isVideo,
+    origin: {
+      for (final (key, pick) in [
+        ('album', asset.album),
+        ('person', asset.person),
+        ('tag', asset.tag),
+      ])
+        if (pick != null) key: pick.toJson(),
+    },
+    details: () => c.immich.assetDetails(asset),
+  );
 
   Future<void> _show(int index) async {
     await _waitForPhotoScreen();
@@ -5670,6 +6278,8 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
         _failures = 0;
         _lastFailure = null;
         _video = video;
+        // The last photo's finished hold is not this video's.
+        _timer = null;
         final oldPhoto = _photo;
         final oldPairPhoto = _pairPhoto;
         setState(() {
@@ -5677,10 +6287,13 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
           _photo = null;
           _pairPhoto = null;
           _image = null;
+          _faces = const [];
+          _pairFaces = const [];
           _pairIndex = null;
           _pairImage = null;
           _pairAspect = null;
           _pairing = null;
+          _onScreen = [_describe(asset)];
         });
         _claimCorners();
         _retirePhoto(oldPhoto);
@@ -5691,7 +6304,7 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
         // would share the heap (see ImmichManager.videoFits).
         _prepared.clear();
         await video.play();
-        _holdVideoForInterval(video);
+        _startVideoHold(video);
       } catch (e) {
         c.log.warn('screensaver', 'immich video failed (${asset.id}): $e');
         await opened?.dispose();
@@ -5736,14 +6349,21 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
         _pairPhoto = slide.pair;
         _imageAspect = slide.photo.aspect;
         _image = slide.photo.image;
+        _faces = slide.faces;
+        _pairFaces = slide.pairFaces;
         _pairIndex = slide.pairIndex;
         _pairImage = slide.pair?.image;
         _pairAspect = slide.pair?.aspect;
         _pairing = slide.pairing;
+        _onScreen = [
+          _describe(asset),
+          if (slide.pairIndex case final i?) _describe(_assets[i]),
+        ];
       });
       _claimCorners();
       _retirePhoto(oldPhoto);
       _retirePhoto(oldPairPhoto);
+      _timer = null;
       if (_assets.length > _span) {
         _timer = PausableTimer(_interval, _advance, paused: !_awake);
         _prefetch(next + _span);
@@ -5759,13 +6379,49 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
         .clamp(2, 3600),
   );
 
-  /// See the Local Media state's [_holdVideoForInterval].
-  void _holdVideoForInterval(VideoPlayerController video) {
+  /// How far the slide on screen is through its hold, for the progress
+  /// bar, or null when nothing counts down to a next slide: a playlist of
+  /// one, a problem message or a slide still loading. A photo follows its
+  /// timer. A video follows its own length, or the timer when Video length
+  /// limits it and the timer runs out first.
+  _SlideProgress? _slideProgress() {
+    if (_problem != null || _assets.length < 2) return null;
+    final timer = _timer;
+    final video = _video;
+    if (video != null && video.value.isInitialized) {
+      final length = video.value.duration;
+      if (timer != null && timer.total < length) {
+        return (
+          done: timer.progress,
+          length: timer.total,
+          running: timer.isRunning,
+        );
+      }
+      if (length <= Duration.zero) return null;
+      final played =
+          video.value.position.inMicroseconds / length.inMicroseconds;
+      return (
+        done: played.clamp(0.0, 1.0),
+        length: length,
+        running: video.value.isPlaying && !video.value.isBuffering,
+      );
+    }
+    if (_image == null || timer == null) return null;
+    return (
+      done: timer.progress,
+      length: timer.total,
+      running: timer.isRunning,
+    );
+  }
+
+  /// See the Local Media state's [_startVideoHold].
+  void _startVideoHold(VideoPlayerController video) {
     final length = c.settings.get(defs.screensaverImmichVideoLength);
     if (!mounted || !identical(_video, video) || _assets.length < 2) return;
-    if (!_videoFollowsInterval(length)) return;
+    final hold = videoSlideHold(length, _interval);
+    if (hold == null) return;
     _timer?.cancel();
-    _timer = PausableTimer(_interval, _advance, paused: !_awake);
+    _timer = PausableTimer(hold, _advance, paused: !_awake);
   }
 
   /// The photo that should share the screen with the one at [index], or
@@ -5834,7 +6490,33 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
     c.settings.get(defs.screensaverImmichTransition),
     c.settings.get(defs.screensaverImmichPairPortrait),
     c.settings.get(defs.screensaverImmichPairLandscape),
+    c.settings.get(defs.screensaverImmichCropFaces),
   );
+
+  /// How long a slide waits on Immich for its faces once the photo has
+  /// decoded. A slower server shows the photo centered, and the answer it
+  /// sends later is kept for the next lap.
+  static const _faceWait = Duration(seconds: 2);
+
+  /// The faces in [asset] when Crop around faces is on and the photo will
+  /// be cropped in a frame of [frameAspect]. Started before the decode so
+  /// the two overlap. A photo shown whole asks nothing of the server.
+  Future<List<Rect>> _facesFor(
+    ImmichAsset asset,
+    String fill,
+    double? aspect,
+    double frameAspect,
+  ) {
+    if (!c.settings.get(defs.screensaverImmichCropFaces) ||
+        !photoCovers(fill, aspect, frameAspect) ||
+        !photoCropped(aspect, frameAspect)) {
+      return Future.value(const []);
+    }
+    return c.immich.faces(asset);
+  }
+
+  Future<List<Rect>> _awaitFaces(Future<List<Rect>> faces) =>
+      faces.timeout(_faceWait, onTimeout: () => const []);
 
   Future<_ImmichSlide> _prepareSlide(int index, bool Function() valid) async {
     bool current() => mounted && valid();
@@ -5868,6 +6550,11 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
       'zoom',
       'random',
     ].contains(c.settings.get(defs.screensaverImmichTransition));
+    final frameAspect = frame.height == 0 ? 1.0 : frame.width / frame.height;
+    final faces = _facesFor(_assets[index], fill, aspect, frameAspect);
+    final pairFaces = pair == null
+        ? Future.value(const <Rect>[])
+        : _facesFor(_assets[pair.index], fill, pair.aspect, frameAspect);
     final photo = await PreparedPhoto.prepare(
       bytes,
       context: context,
@@ -5892,12 +6579,33 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
               valid: current,
               beforeDecode: _waitForPhotoScreen,
             );
-      return _ImmichSlide(photo, partner, pair?.index, pair?.pairing);
+      final found = await Future.wait([
+        _awaitFaces(faces),
+        _awaitFaces(pairFaces),
+      ]);
+      if (!mounted || !valid()) {
+        partner?.dispose();
+        throw PhotoPreparationCancelled();
+      }
+      return _ImmichSlide(
+        photo,
+        partner,
+        pair?.index,
+        pair?.pairing,
+        faces: found[0],
+        pairFaces: found[1],
+      );
     } catch (e) {
       photo.dispose();
       if (e is PhotoPreparationCancelled || !mounted || !valid()) rethrow;
       // A broken optional partner must not discard the usable first photo.
       c.log.debug('screensaver', 'immich partner decode failed: $e');
+      final singleFaces = _facesFor(
+        _assets[index],
+        fill,
+        aspect,
+        mq.size.height == 0 ? 1 : mq.size.width / mq.size.height,
+      );
       final single = await PreparedPhoto.prepare(
         bytes,
         context: context,
@@ -5908,7 +6616,12 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
         valid: current,
         beforeDecode: _waitForPhotoScreen,
       );
-      return _ImmichSlide(single, null, null, null);
+      final found = await _awaitFaces(singleFaces);
+      if (!mounted || !valid()) {
+        single.dispose();
+        throw PhotoPreparationCancelled();
+      }
+      return _ImmichSlide(single, null, null, null, faces: found);
     }
   }
 
@@ -6013,6 +6726,7 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
     required double frameAspect,
     required int index,
     required String transition,
+    List<Rect> faces = const [],
   }) {
     final fill = PhotoFillOverride.resolve(
       context,
@@ -6020,9 +6734,13 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
     );
     final fillWanted = fill != 'off';
     final covers = photoCovers(fill, aspect, frameAspect);
+    // Framed against the frame this build has, not the one the faces were
+    // looked up for, so a rotated panel still crops around them.
+    final framing = covers ? photoFraming(faces, aspect, frameAspect) : null;
     Widget picture = Image(
       image: image,
       fit: covers ? BoxFit.cover : BoxFit.contain,
+      alignment: framing?.crop ?? Alignment.center,
       gaplessPlayback: true,
       errorBuilder: (_, _, _) => const SizedBox.expand(),
     );
@@ -6033,6 +6751,7 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
       picture = _KenBurnsDrift(
         index: index,
         active: _awake,
+        anchor: framing?.focus,
         duration:
             Duration(
               seconds: c.settings
@@ -6123,12 +6842,16 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
       final size = MediaQuery.of(context).size;
       final Widget inner;
       if (isVideoSlide) {
+        // Crop videos off keeps every video whole, whatever photos do
+        // (issue #1586).
         inner = _videoSlide(
           video,
-          PhotoFillOverride.resolve(
-            context,
-            c.settings.get(defs.screensaverImmichFill),
-          ),
+          c.settings.get(defs.screensaverImmichCropVideos)
+              ? PhotoFillOverride.resolve(
+                  context,
+                  c.settings.get(defs.screensaverImmichFill),
+                )
+              : 'off',
           size,
         );
       } else if (pairIndex == null) {
@@ -6139,6 +6862,7 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
           frameAspect: size.height == 0 ? 1 : size.width / size.height,
           index: _index,
           transition: transition,
+          faces: _faces,
         );
       } else {
         // Two photos, half the panel each: no gutter between them, since
@@ -6162,6 +6886,7 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
               frameAspect: half,
               index: _index,
               transition: transition,
+              faces: _faces,
             ),
           ),
           Expanded(
@@ -6172,6 +6897,7 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
               frameAspect: half,
               index: pairIndex,
               transition: transition,
+              faces: _pairFaces,
             ),
           ),
         ];
@@ -6203,56 +6929,260 @@ class _ImmichScreensaverState extends State<ImmichScreensaver>
     final pairIndex = _pairIndex;
     return ColoredBox(
       color: Colors.black,
-      child: showMetadata
-          ? Stack(
-              fit: StackFit.expand,
-              children: [
-                body,
-                // A pair gets a panel per photo, each on its own half,
-                // rather than one panel speaking for a photo it may not
-                // even be next to. The corners are fixed here (the widget
-                // layer stands down from both while the pair holds them).
-                if (pairIndex == null)
-                  _immichMetadata(_assets[_index])
-                else ...[
-                  if (_pairing == ImmichPairing.stacked)
-                    // The top photo's panel lives in the top half, so its
-                    // bottom corner is the middle of the screen: the photo
-                    // keeps its details under it, and the screen's top
-                    // corners stay the widgets'.
-                    // Its caption likewise sits over the seam, under its
-                    // own photo, and stays out of the At a Glance row's
-                    // reckoning since it is nowhere near the bottom.
-                    Positioned(
-                      left: 0,
-                      top: 0,
-                      right: 0,
-                      height: MediaQuery.sizeOf(context).height / 2,
-                      child: _immichMetadata(
-                        _assets[_index],
-                        corner: _pairCorners[0],
-                        reportCaption: false,
-                      ),
-                    )
-                  else
-                    _immichMetadata(
-                      _assets[_index],
-                      corner: _pairCorners[0],
-                      captionHalf: _CaptionHalf.left,
-                    ),
-                  _immichMetadata(
-                    _assets[pairIndex],
-                    corner: _pairCorners[1],
-                    captionHalf: _pairing == ImmichPairing.stacked
-                        ? null
-                        : _CaptionHalf.right,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          body,
+          if (showMetadata) ...[
+            // A pair gets a panel per photo, each on its own half,
+            // rather than one panel speaking for a photo it may not
+            // even be next to. The corners are fixed here (the widget
+            // layer stands down from both while the pair holds them).
+            if (pairIndex == null)
+              _immichMetadata(_assets[_index])
+            else ...[
+              if (_pairing == ImmichPairing.stacked)
+                // The top photo's panel lives in the top half, so its
+                // bottom corner is the middle of the screen: the photo
+                // keeps its details under it, and the screen's top
+                // corners stay the widgets'.
+                // Its caption likewise sits over the seam, under its
+                // own photo, and stays out of the At a Glance row's
+                // reckoning since it is nowhere near the bottom.
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  right: 0,
+                  height: MediaQuery.sizeOf(context).height / 2,
+                  child: _immichMetadata(
+                    _assets[_index],
+                    corner: _pairCorners[0],
+                    reportCaption: false,
                   ),
-                ],
-              ],
-            )
-          : body,
+                )
+              else
+                _immichMetadata(
+                  _assets[_index],
+                  corner: _pairCorners[0],
+                  captionHalf: _CaptionHalf.left,
+                ),
+              _immichMetadata(
+                _assets[pairIndex],
+                corner: _pairCorners[1],
+                captionHalf: _pairing == ImmichPairing.stacked
+                    ? null
+                    : _CaptionHalf.right,
+              ),
+            ],
+          ],
+          Positioned.fill(
+            child: IgnorePointer(
+              child: _SlideProgressBar(
+                container: c,
+                active: _awake,
+                progress: _slideProgress,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
+}
+
+/// How far a slide is through its hold, from 0 to 1, how long the whole
+/// hold is and whether it is counting down right now.
+typedef _SlideProgress = ({double done, Duration length, bool running});
+
+/// The Immich slideshow's progress bar (issue #1522): a strip along the
+/// top or bottom edge that fills over each slide's hold, in the color and
+/// transparency its settings name. It hides while [progress] answers null.
+///
+/// The bar animates from where the hold is to its end, so it moves at
+/// the display's frame rate. Its ticker only runs while a hold counts
+/// down on a screen that is on. A light poll checks the hold against the
+/// animation and restarts it on a new slide, a pause or a video that
+/// drifted.
+class _SlideProgressBar extends StatefulWidget {
+  const _SlideProgressBar({
+    required this.container,
+    required this.active,
+    required this.progress,
+  });
+
+  final AppContainer container;
+
+  /// False while the screen is off or covered, which stops the bar.
+  final bool active;
+
+  final _SlideProgress? Function() progress;
+
+  @override
+  State<_SlideProgressBar> createState() => _SlideProgressBarState();
+}
+
+class _SlideProgressBarState extends State<_SlideProgressBar>
+    with SingleTickerProviderStateMixin {
+  static const _thickness = 8.0;
+
+  /// Room under the bar for its shadow.
+  static const _shadow = 4.0;
+
+  /// How often the bar checks the hold. A slide that changes without a
+  /// rebuild (a video handing its hold to the interval timer) is caught
+  /// within this.
+  static const _poll = Duration(milliseconds: 250);
+
+  /// How far the animation may stray from the hold before it is put
+  /// back. A video's position only updates every 100 ms or so, so a
+  /// tighter limit would restart the animation on every poll.
+  static const _drift = 0.01;
+
+  static final _keys = {
+    defs.screensaverImmichProgressBar.key,
+    defs.screensaverImmichProgressBarPosition.key,
+    defs.screensaverImmichProgressBarColor.key,
+    defs.screensaverImmichProgressBarTransparency.key,
+  };
+
+  late final AnimationController _bar = AnimationController(vsync: this);
+  StreamSubscription<SettingChanged>? _settingsSub;
+  Timer? _timer;
+
+  SettingsManager get _settings => widget.container.settings;
+
+  bool get _on => _settings.get(defs.screensaverImmichProgressBar);
+
+  @override
+  void initState() {
+    super.initState();
+    _settingsSub = widget.container.bus.on<SettingChanged>().listen((e) {
+      if (!mounted || !_keys.contains(e.key)) return;
+      setState(() {});
+      _sync();
+    });
+    _sync();
+  }
+
+  /// The parent rebuilds on every slide change, so a new slide starts its
+  /// bar at once instead of on the next poll.
+  @override
+  void didUpdateWidget(_SlideProgressBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _sync();
+  }
+
+  void _sync() {
+    _timer?.cancel();
+    _timer = null;
+    if (!_on || !widget.active) {
+      _bar.stop();
+      return;
+    }
+    _check();
+    _timer = Timer.periodic(_poll, (_) => _check());
+  }
+
+  void _check() {
+    if (!mounted) return;
+    final progress = widget.progress();
+    if (progress == null) {
+      _bar.value = 0;
+      return;
+    }
+    final running = progress.running && progress.done < 1;
+    final strayed = (progress.done - _bar.value).abs() > _drift;
+    if (!strayed && running == _bar.isAnimating) return;
+    _bar.value = progress.done;
+    if (running) {
+      unawaited(
+        _bar.animateTo(1, duration: progress.length * (1 - progress.done)),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _settingsSub?.cancel();
+    _bar.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_on) return const SizedBox.shrink();
+    final transparency =
+        _settings
+            .get(defs.screensaverImmichProgressBarTransparency)
+            .toDouble()
+            .clamp(0.0, 90.0) /
+        100;
+    final color = _rgbOr(
+      _settings.get(defs.screensaverImmichProgressBarColor),
+      Colors.white,
+    ).withValues(alpha: 1 - transparency);
+    final top =
+        _settings.get(defs.screensaverImmichProgressBarPosition) == 'top';
+    return Align(
+      alignment: top ? Alignment.topCenter : Alignment.bottomCenter,
+      child: SizedBox(
+        width: double.infinity,
+        height: _thickness + _shadow,
+        child: RepaintBoundary(
+          child: CustomPaint(
+            painter: _SlideProgressPainter(_bar, color, _thickness, top: top),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The bar rests on a soft dark shadow, like the screensaver's text: a
+/// light bar over a bright photo is otherwise nearly invisible. The
+/// shadow falls toward the middle of the screen and fades with the bar's
+/// own transparency.
+class _SlideProgressPainter extends CustomPainter {
+  _SlideProgressPainter(
+    this.done,
+    this.color,
+    this.thickness, {
+    required this.top,
+  }) : super(repaint: done);
+
+  final Animation<double> done;
+  final Color color;
+  final double thickness;
+
+  /// Whether the bar runs along the top edge rather than the bottom.
+  final bool top;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final value = done.value;
+    if (value <= 0) return;
+    final bar = Rect.fromLTWH(
+      0,
+      top ? 0 : size.height - thickness,
+      size.width * value,
+      thickness,
+    );
+    canvas.drawRect(
+      bar.translate(0, top ? 1 : -1),
+      Paint()
+        ..color = Colors.black.withValues(alpha: 0.55 * color.a)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 1.5),
+    );
+    canvas.drawRect(bar, Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(_SlideProgressPainter old) =>
+      old.color != color ||
+      old.done != done ||
+      old.thickness != thickness ||
+      old.top != top;
 }
 
 /// The metadata panel in a corner of a photo screensaver: album, date,
@@ -6689,10 +7619,16 @@ class _KenBurnsDrift extends StatefulWidget {
     required this.duration,
     required this.active,
     required this.child,
+    this.anchor,
   });
 
   final bool active;
   final int index;
+
+  /// The point the zoom holds still, in place of the corner [index] picks:
+  /// where the faces of a photo cropped around them land, so the zoom
+  /// cannot push them back out of the frame.
+  final Alignment? anchor;
   final Duration duration;
   final Widget child;
 
@@ -6763,7 +7699,7 @@ class _KenBurnsDriftState extends State<_KenBurnsDrift> {
       animation: _progress,
       builder: (context, child) => Transform.scale(
         scale: 1 + 0.1 * _progress.value,
-        alignment: _anchors[widget.index % _anchors.length],
+        alignment: widget.anchor ?? _anchors[widget.index % _anchors.length],
         child: child,
       ),
       child: widget.child,
@@ -6916,8 +7852,8 @@ class _CameraScreensaverState extends State<CameraScreensaver>
   }
 
   /// Two steps, never one. The grid on screen is taken down first, which
-  /// runs [ClosingCameraPlayer]'s exit: the page stops its streams from a
-  /// mounted widget and is dropped after the shutdown grace. Only then is
+  /// runs [ClosingCameraPlayer]'s exit: the player stops its streams while
+  /// still mounted and is dropped after the shutdown grace. Only then is
   /// the next view mounted, so two grids never run at once (a second set
   /// of peer connections and decoders on top of one still winding down is
   /// exactly what a low-RAM tablet cannot take) and no player is disposed

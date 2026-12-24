@@ -23,23 +23,38 @@ abstract final class CompassTouchClaims {
 }
 
 /// Marks every touch that lands on [child] for [CompassTouchClaims]. Only a
-/// touch that hits the child counts.
+/// touch that hits the child counts, and with [where] only one that lands
+/// where it says, in the child's own coordinates.
 class CompassClaimTouches extends StatelessWidget {
   const CompassClaimTouches({
     super.key,
     required this.child,
     this.behavior = HitTestBehavior.deferToChild,
+    this.where,
   });
 
   final Widget child;
   final HitTestBehavior behavior;
+  final bool Function(Offset local)? where;
 
   @override
   Widget build(BuildContext context) => Listener(
     behavior: behavior,
-    onPointerDown: (e) => CompassTouchClaims.claim(e.pointer),
+    onPointerDown: (e) {
+      if (where?.call(e.localPosition) ?? true) {
+        CompassTouchClaims.claim(e.pointer);
+      }
+    },
     onPointerUp: (e) => CompassTouchClaims.release(e.pointer),
     onPointerCancel: (e) => CompassTouchClaims.release(e.pointer),
     child: child,
   );
+}
+
+/// Whether a Compass swipe is under a finger or settling. The dashboard
+/// carousel is a gesture recognizer on a native dashboard and Compass reads
+/// the raw touches, so the carousel is told here that a drag is Compass's:
+/// one finger never slides the dashboard's views and moves Compass too.
+abstract final class CompassSwipe {
+  static bool active = false;
 }

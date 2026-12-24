@@ -195,6 +195,19 @@
       ]
     }
   },
+  "gestureToggleEntity": "Toggle",
+  "@gestureToggleEntity": {
+    "context": "Settings > Screensaver > At a Glance > Entities > Tap action",
+    "description": "Tap action that switches the tapped At a Glance entity on or off, or locks or unlocks it, from its current state. A verb, like a light switch's Toggle.",
+    "x-locations": {
+      "device": [
+        "Settings > Screensaver > At a Glance > Entities"
+      ],
+      "remoteAdmin": [
+        "Screensaver > At a Glance > Entities"
+      ]
+    }
+  },
   "gestureRefresh": "Refresh the dashboard",
   "@gestureRefresh": {
     "context": "Settings > Gestures > Add gesture > Choose an action",
@@ -608,6 +621,97 @@
   "@gestureOpenNextAlarm": {
     "context": "Settings > Gestures > Add gesture > Choose an action",
     "description": "Gesture action that opens the alarm that rings next on its details page.",
+    "x-locations": {
+      "device": [
+        "Settings > Gestures > Add gesture > Choose an action"
+      ],
+      "remoteAdmin": [
+        "Gestures > Add gesture > Choose an action"
+      ]
+    }
+  },
+  "gesturePluginViewOpen": "Open a plugin view",
+  "@gesturePluginViewOpen": {
+    "context": "Settings > Gestures > Add gesture > Choose an action",
+    "description": "Gesture action option that opens a full-screen plugin view.",
+    "x-locations": {
+      "device": [
+        "Settings > Gestures > Add gesture > Choose an action"
+      ],
+      "remoteAdmin": [
+        "Gestures > Add gesture > Choose an action"
+      ]
+    }
+  },
+  "gesturePluginView": "Plugin view",
+  "@gesturePluginView": {
+    "context": "Settings > Gestures > Add gesture > Choose an action",
+    "description": "Modal title when picking a single plugin view for a gesture.",
+    "x-locations": {
+      "device": [
+        "Settings > Gestures > Add gesture > Choose an action"
+      ],
+      "remoteAdmin": [
+        "Gestures > Add gesture > Choose an action"
+      ]
+    }
+  },
+  "gesturePluginViews": "Plugin views",
+  "@gesturePluginViews": {
+    "context": "Settings > Gestures > Add gesture > Choose an action",
+    "description": "Dialog heading when plugin views are unavailable or empty.",
+    "x-locations": {
+      "device": [
+        "Settings > Gestures > Add gesture > Choose an action"
+      ],
+      "remoteAdmin": [
+        "Gestures > Add gesture > Choose an action"
+      ]
+    }
+  },
+  "gesturePluginViewHelp": "Enable a plugin with views in Plugin Manager first.",
+  "@gesturePluginViewHelp": {
+    "context": "Settings > Gestures > Add gesture > Choose an action",
+    "description": "Guidance shown when no enabled plugin offers a full-screen view.",
+    "x-locations": {
+      "device": [
+        "Settings > Gestures > Add gesture > Choose an action"
+      ],
+      "remoteAdmin": [
+        "Gestures > Add gesture > Choose an action"
+      ]
+    }
+  },
+  "gesturePluginViewFailed": "Could not load plugin views.",
+  "@gesturePluginViewFailed": {
+    "context": "Settings > Gestures > Add gesture > Choose an action",
+    "description": "Error message when plugin views could not be queried.",
+    "x-locations": {
+      "device": [
+        "Settings > Gestures > Add gesture > Choose an action"
+      ],
+      "remoteAdmin": [
+        "Gestures > Add gesture > Choose an action"
+      ]
+    }
+  },
+  "gesturePluginViewClose": "Close the plugin view",
+  "@gesturePluginViewClose": {
+    "context": "Settings > Gestures > Add gesture > Choose an action",
+    "description": "Gesture action option or description that closes the active plugin view.",
+    "x-locations": {
+      "device": [
+        "Settings > Gestures > Add gesture > Choose an action"
+      ],
+      "remoteAdmin": [
+        "Gestures > Add gesture > Choose an action"
+      ]
+    }
+  },
+  "gesturePluginViewToggle": "Toggle the plugin view",
+  "@gesturePluginViewToggle": {
+    "context": "Settings > Gestures > Add gesture > Choose an action",
+    "description": "Gesture action option or description that toggles a plugin view.",
     "x-locations": {
       "device": [
         "Settings > Gestures > Add gesture > Choose an action"

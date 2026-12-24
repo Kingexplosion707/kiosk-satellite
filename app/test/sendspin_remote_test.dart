@@ -147,6 +147,7 @@ class _FakeRemote extends MaRemotePlayer {
     required super.log,
     super.label,
     super.showInputs,
+    super.showBluetooth,
   });
 
   final sent = <String>[];
@@ -571,6 +572,7 @@ void main() {
             required log,
             String label = 'remote player',
             bool showInputs = false,
+            bool showBluetooth = true,
           }) => fake = _FakeRemote(
             baseUrl: baseUrl,
             token: token,
@@ -579,6 +581,7 @@ void main() {
             log: log,
             label: label,
             showInputs: showInputs,
+            showBluetooth: showBluetooth,
           );
       await sendspin.init();
       await Future<void>.delayed(Duration.zero);
@@ -702,11 +705,24 @@ void main() {
       final first = fake!;
       expect(first.showInputs, isFalse);
 
-      await settings.set(defs.sendspinMaInputs, true);
+      await settings.set(defs.sendspinShowInputs, true);
       await Future<void>.delayed(Duration.zero);
       expect(first.stopped, isTrue);
       expect(fake, isNot(same(first)));
       expect(fake!.showInputs, isTrue);
+      expect(fake!.playerId, 'p1');
+    });
+
+    test('Show Bluetooth rebuilds the follower with it', () async {
+      await build();
+      final first = fake!;
+      expect(first.showBluetooth, isTrue);
+
+      await settings.set(defs.sendspinShowBluetooth, false);
+      await Future<void>.delayed(Duration.zero);
+      expect(first.stopped, isTrue);
+      expect(fake, isNot(same(first)));
+      expect(fake!.showBluetooth, isFalse);
       expect(fake!.playerId, 'p1');
     });
 
@@ -931,6 +947,44 @@ void main() {
         expect(methods(), contains('stop'));
         expect(settings.get(defs.sendspinKeptFor), '');
       });
+    });
+
+    test('a track the follower only holds waits off the card', () async {
+      await build();
+      fake!.onSnapshot({
+        'title': 'Hit List',
+        'playing': false,
+        'held': true,
+        'volume': 30,
+        'muted': true,
+        'supportedCommands': ['play', 'volume'],
+      });
+      // No card and no view, and the track a play would start is there
+      // for a dashboard's player card with its volume.
+      expect(sendspin.nowPlaying.value, isNull);
+      expect(sendspin.fullscreenActive.value, isFalse);
+      expect(sendspin.queued.value?['title'], 'Hit List');
+      expect(sendspin.volumeAvailable, isTrue);
+      expect(sendspin.volumeLevel, 30);
+      expect(sendspin.muted, isTrue);
+      expect(await sendspin.control('play'), isTrue);
+      expect(fake!.sent, ['play']);
+      // Playing, it is on show and no longer waiting.
+      fake!.onSnapshot({'title': 'Hit List', 'playing': true});
+      expect(sendspin.nowPlaying.value?['playing'], isTrue);
+      expect(sendspin.queued.value, isNull);
+    });
+
+    test('opening Now Playing shows the held track paused', () async {
+      await build();
+      fake!.onSnapshot({'title': 'Hit List', 'playing': false, 'held': true});
+      await sendspin.showFullscreen();
+      expect(sendspin.nowPlaying.value, {
+        'title': 'Hit List',
+        'playing': false,
+      });
+      expect(sendspin.queued.value, isNull);
+      expect(fake!.revealed, isTrue);
     });
 
     test('the follower runs without the local player enabled', () async {

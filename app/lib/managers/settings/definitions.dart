@@ -13,8 +13,19 @@ import '../../l10n/generated/setting_option_ids.dart';
 
 import '../audio/adaptive_volume_curve.dart';
 import '../btproxy/node_name.dart';
+import '../music_library/library_hidden.dart';
 import '../music_library/music_pick.dart';
+import '../native_dashboards/dashboard_gradient.dart'
+    show defaultGradient, isGradient;
 import '../navigation/compass_layout.dart';
+import '../todo/todo_model.dart' show validateTodoSources;
+import '../users/user_model.dart'
+    show
+        validateAllowedProfilesJson,
+        validateGuestUserJson,
+        validateRolesJson,
+        validateUserSecretsJson,
+        validateUsersJson;
 
 enum SettingType { string, boolean, number, select, password }
 
@@ -50,6 +61,7 @@ class SettingDef<T> {
     this.multiline = false,
     this.placeholder,
     this.linksTo,
+    this.groundControl,
   });
 
   final String key;
@@ -182,6 +194,13 @@ class SettingDef<T> {
   /// synced; [defaultValue] only keeps the type.
   final String? linksTo;
 
+  /// A setting outside Settings > Ground Control that only works with it:
+  /// `vision` for Vision Match, `voice` for Voice Match. Both UIs mark its
+  /// row with a GC tag in that feature's icon, and a tap on the tag says
+  /// what Ground Control is. Shown only while the feature is on, through
+  /// [dependsOn].
+  final String? groundControl;
+
   /// Example text shown in the empty editor instead of [description] —
   /// a code sample reads better than prose where code is expected.
   final String? placeholder;
@@ -256,10 +275,18 @@ final Map<String, Set<String>> deviceHiddenOptions = {};
 /// after every push and look changed here, so the leader would push again.
 final Set<String> devicePinnedKeys = {};
 
+/// The hint for [subpage] on [category]'s page: the category's own when
+/// two pages share a name, such as Theme.
+String? subpageHintFor(String category, String subpage) =>
+    subpageHints['$category/$subpage'] ?? subpageHints[subpage];
+
 const Map<String, String> subpageHints = {
   'Localization Credits': 'Contributors by language',
   'User Interface': 'Kiosk mode, dashboard carousel, haptics, tap sounds',
   'Theme': 'Match the app, or switch dark and light on a schedule',
+  // A subpage name two categories share takes its category first.
+  'Native Dashboards/User Interface':
+      'Skin, sizing, carousel, haptics and tap sounds',
   'Custom Pages': 'Your custom HTML pages served as a dashboard',
   // Web Browsing.
   'URL Filter': 'Block or allow pages by address pattern or regular expression',
@@ -277,8 +304,13 @@ const Map<String, String> subpageHints = {
   // Native Voice Satellite's own pages.
   'Assistant': 'Pipelines, follow-ups',
   'Realtime': 'OpenAI, xAI Grok, Gemini, tools, talk over answers',
-  'Ground Control Voice Match': 'Who is talking, other voices, enrollment',
   'Conversation': 'What the overlay shows and for how long',
+  'Companion screens':
+      'Show voice sessions on other kiosks or another kiosk\'s here',
+  // Ground Control's feature pages.
+  'Voice Match': 'Recognition, Trimming and Isolation',
+  'Vision Match':
+      'Face recognition, detection, hand gestures and presence detection',
   // Its entry row sits under the tester, not with the three pages above.
   'Wake word diagnostics':
       'Recent activations and near misses with audio clips',
@@ -316,7 +348,7 @@ const Map<String, String> subpageHints = {
       'Switch to a different screensaver at set times of day.',
   // Media Player.
   'Sendspin Player': 'Make this device a synchronized Music Assistant player',
-  'Music Assistant': 'Server, token, kiosk menu shortcut',
+  'Music Assistant': 'Server, token, Quick Controls shortcut',
   'Sonos': 'Speakers on the network, add one by address',
   'AirPlay': 'Play audio from an iPhone, iPad or Mac',
   'Floating Player': 'The small card over the dashboard',
@@ -329,12 +361,18 @@ const Map<String, String> subpageHints = {
   'Bluetooth Proxy': 'Relay nearby Bluetooth devices to Home Assistant',
   'GPS Sensor': 'Expose GPS sensor data to Home Assistant',
   'Advanced settings': 'Real or spoofed Wi-Fi MAC address',
-  // Kiosk.
-  'Allowed Actions': 'Which quick actions the kiosk menu offers',
+  // Timers. Full screen view and Pills show with their Show timers as
+  // choice and carry its name.
+  'Full screen view': 'When the Timers view opens, screensaver',
+  'Pills': 'Timer name, size, finished timers',
+  'Shared timers': 'Timers on other kiosks, timers they share',
+  'When a timer ends': 'Sound, silence and dismiss, spoken phrase',
   // Device.
   'Kiosk Satellite Service':
       'Status, what keeps it running, required permissions',
   'Remote Administration': 'Manage this kiosk from a browser on your network',
+  'Battery Saver Mode':
+      'Release locks and pause background work to save battery',
   'TLS': 'Connection encryption and certificates',
   'Updates': 'Where the app looks for new releases',
   'Shizuku': 'Connection, Android permissions and setup',
@@ -600,34 +638,28 @@ const autoReloadOnError = SettingDef<bool>(
   category: 'Browser',
 );
 
-const pullToRefresh = SettingDef<bool>(
-  key: 'browser.pull_to_refresh',
-  type: SettingType.boolean,
-  defaultValue: false,
-  title: 'Enable pull to refresh',
+/// The share of the screen's resolution a web page is drawn at (issue
+/// #1846). Below 100 the dashboard page, a page opened over it and the
+/// Website screensaver are laid out smaller and painted back up to their
+/// place on the screen (RenderScaleBox), so a canvas, a 3D scene or a large
+/// repaint costs the GPU that much less on a 2.5K or 4K panel. The page
+/// keeps its layout: the viewport scale takes the factor in and
+/// devicePixelRatio reports it (render_scale_script.dart). Read when a
+/// WebView is created, so a change rebuilds it.
+const browserRenderScale = SettingDef<num>(
+  key: 'browser.render_scale',
+  type: SettingType.number,
+  defaultValue: 100,
+  title: 'Render scale',
   description:
-      'Drag down from the top of the page to reload it. Off by '
-      'default: on a scrolling dashboard an accidental pull is easy.',
+      'Draws dashboards and web pages at a lower resolution and scales them '
+      'up to fill the screen. Lower values reduce GPU load and heat on high '
+      'resolution screens and make text softer. Changing it reloads the page.',
   category: 'Browser',
-  offWhen: 'nav.style',
-  offWhenValue: 'compass',
-  offNote: 'settingOffUnderCompass',
-);
-
-const pullToRefreshClearCache = SettingDef<bool>(
-  key: 'browser.pull_to_refresh_clear_cache',
-  type: SettingType.boolean,
-  defaultValue: false,
-  title: 'Clear cache when pulling to refresh',
-  description:
-      'A pull also clears the web cache and wake word models before '
-      'reloading, so everything comes back fresh. Login and saved page '
-      'data are kept.',
-  category: 'Browser',
-  dependsOn: 'browser.pull_to_refresh',
-  offWhen: 'nav.style',
-  offWhenValue: 'compass',
-  offNote: 'settingOffUnderCompass',
+  min: 50,
+  max: 100,
+  step: 5,
+  unit: '%',
 );
 
 const browserZoom = SettingDef<num>(
@@ -1007,7 +1039,8 @@ const kioskExitGesture = SettingDef<String>(
   defaultValue: 'taps7',
   title: 'Kiosk exit gesture',
   description:
-      'Fast taps anywhere open the menu, after the PIN if one is set. '
+      'Fast taps anywhere unlock Quick Controls (or open Settings when '
+      'Quick Controls is not in the layout), after the PIN if one is set. '
       'Hold variants need the last tap held down. When disabled, only '
       'the remote admin can reach settings.',
   category: 'Kiosk',
@@ -1028,8 +1061,8 @@ const kioskPin = SettingDef<String>(
   defaultValue: '',
   title: 'Kiosk mode PIN',
   description:
-      'Asked after the exit gesture before the menu opens. Leave empty '
-      'for no PIN.',
+      'Asked after the exit gesture before unlocking Quick Controls or '
+      'Settings. Leave empty for no PIN.',
   category: 'Kiosk',
   secret: true,
   dependsOn: 'kiosk.enabled',
@@ -1090,34 +1123,6 @@ const kioskDisableContextMenus = SettingDef<bool>(
   title: 'Disable context menus',
   description:
       'Suppress long-press menus and text selection inside the web view.',
-  category: 'Kiosk',
-  dependsOn: 'kiosk.enabled',
-);
-
-const kioskDisablePullRefresh = SettingDef<bool>(
-  key: 'kiosk.disable_pull_to_refresh',
-  type: SettingType.boolean,
-  defaultValue: false,
-  title: 'Disable pull to refresh',
-  description: 'Ignore the pull-to-refresh gesture while kiosk mode is on.',
-  category: 'Kiosk',
-  dependsOn: 'kiosk.enabled',
-  offWhen: 'nav.style',
-  offWhenValue: 'compass',
-  offNote: 'settingOffUnderCompass',
-);
-
-// Gestures themselves are not a kiosk feature: anything configured on the
-// Gestures page works whenever the app is running. This is the kiosk-time
-// opt-out for the locked-down tablet whose owner wants nothing hidden
-// armed while guests hold it.
-const kioskDisableGestures = SettingDef<bool>(
-  key: 'kiosk.disable_gestures',
-  type: SettingType.boolean,
-  defaultValue: false,
-  title: 'Disable Gestures',
-  description:
-      'Ignore the gestures from the Gestures page while kiosk mode is on.',
   category: 'Kiosk',
   dependsOn: 'kiosk.enabled',
 );
@@ -1192,217 +1197,12 @@ const kioskAllowDrawer = SettingDef<bool>(
   key: 'kiosk.allow_drawer',
   type: SettingType.boolean,
   defaultValue: false,
-  title: 'Allow menu with quick actions',
+  title: 'Allow Quick Controls while locked',
   description:
-      'Shows the menu without the exit gesture or PIN, limited to the '
-      'actions selected below. In Classic navigation an edge swipe opens '
-      'it. In Compass it is the Quick Controls view.',
+      'Allow swiping to Quick Controls without the exit gesture or PIN, '
+      'limited to the active user\'s role permissions.',
   category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
   dependsOn: 'kiosk.enabled',
-);
-
-const kioskAllowDashboard = SettingDef<bool>(
-  key: 'kiosk.allow_dashboard',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Dashboard',
-  description: 'Reload the start page.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-// The menu's HA Kiosk Mode row (issue #422).
-const kioskAllowHaKiosk = SettingDef<bool>(
-  key: 'kiosk.allow_ha_kiosk',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'HA Kiosk Mode',
-  description: 'Show or hide the Home Assistant header and sidebar.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowCamera = SettingDef<bool>(
-  key: 'kiosk.allow_camera',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Camera View',
-  description: 'Open the default camera view.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowIntercom = SettingDef<bool>(
-  key: 'kiosk.allow_intercom',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Intercom',
-  description: 'Call other kiosks from the kiosk menu.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowAlarms = SettingDef<bool>(
-  key: 'kiosk.allow_alarms',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Alarms',
-  description: 'Set and manage alarms from the kiosk menu.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowTimers = SettingDef<bool>(
-  key: 'kiosk.allow_timers',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Timers',
-  description: 'Open the timers view from the kiosk menu.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-  alsoDependsOn: 'timers.enabled',
-);
-
-const kioskAllowCalendar = SettingDef<bool>(
-  key: 'kiosk.allow_calendar',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Calendar',
-  description: 'Open the family calendar from the kiosk menu.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowMusicLibrary = SettingDef<bool>(
-  key: 'kiosk.allow_music_library',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Music Library',
-  description: 'Browse music and play it on a speaker.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowMusic = SettingDef<bool>(
-  key: 'kiosk.allow_music',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Music Assistant',
-  description: 'Open the Music Assistant web interface.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowSendspinPlayer = SettingDef<bool>(
-  key: 'kiosk.allow_sendspin_player',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Floating Player',
-  description: 'Show or hide the floating player and open Now Playing.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowScreensaver = SettingDef<bool>(
-  key: 'kiosk.allow_screensaver',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Start Screensaver',
-  description: 'Start the screensaver now.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowHold = SettingDef<bool>(
-  key: 'kiosk.allow_hold',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Hold Mode',
-  description: 'Turn hold mode on or off.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowLockdown = SettingDef<bool>(
-  key: 'kiosk.allow_lockdown',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Lockdown Mode',
-  description: 'Lock the screen until the exit gesture or a remote unlock.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowTheme = SettingDef<bool>(
-  key: 'kiosk.allow_theme',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Theme picker',
-  description: 'Switch between the light and dark themes.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-const kioskAllowApps = SettingDef<bool>(
-  key: 'kiosk.allow_apps',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Apps',
-  description:
-      'Open the app launcher. With Disable home button on, launching an '
-      'app unpins the kiosk until it returns.',
-  category: 'Kiosk',
-  section: 'Allowed Actions',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_drawer',
-);
-
-// The launcher's apps a locked kiosk still offers (issue #1067): a JSON
-// list of packages, a subset of launcher.apps in no order of its own. The
-// launcher opened while kiosk mode is on shows only these, and the full
-// list waits behind the exit gesture and PIN. Hand-built switch rows on
-// the device and in the remote admin write it. An upgrade seeds it with
-// every launcher app, so an existing quick menu keeps what it offered.
-const kioskAllowedApps = SettingDef<String>(
-  key: 'kiosk.allowed_apps',
-  type: SettingType.string,
-  defaultValue: '[]',
-  title: 'Allowed Apps',
-  description: 'The launcher apps offered while kiosk mode is on.',
-  category: 'Kiosk',
-  section: 'Allowed Apps',
-  subpage: 'Allowed Actions',
-  dependsOn: 'kiosk.allow_apps',
 );
 
 // ── Lockdown Mode (discussion #143) ────────────────────────────────────
@@ -1436,8 +1236,8 @@ const lockdownMenu = SettingDef<bool>(
   key: 'lockdown.menu',
   type: SettingType.boolean,
   defaultValue: false,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Lockdown',
   linksTo: 'ui.drawer_items',
 );
@@ -1452,8 +1252,8 @@ const lockdownAutoUnlockMinutes = SettingDef<num>(
   defaultValue: 0,
   title: 'Unlock automatically after',
   description:
-      'Turns Lockdown Mode off after this long when it is started from the '
-      'kiosk menu. Set to 0 to stay locked.',
+      'Turns Lockdown Mode off after this long when it is started from '
+      'Quick Controls. Set to 0 to stay locked.',
   category: 'Lockdown',
   min: 0,
   max: 10,
@@ -1488,6 +1288,38 @@ const lockdownAllowScreensaver = SettingDef<bool>(
   dependsOn: 'lockdown.enabled',
 );
 
+/// The At a Glance entities run their tap actions on the screensaver while
+/// Lockdown Mode holds. The shield lets touches through while the
+/// screensaver shows and the in-app shield passes only the ones that land
+/// on an entity with a tap action; everything else stays locked. Off by
+/// default: a locked tablet answers no touch.
+const lockdownAllowGlance = SettingDef<bool>(
+  key: 'lockdown.allow_glance',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Allow At a Glance tap actions',
+  description:
+      'Lets the At a Glance entities run their tap actions on the '
+      'screensaver while locked. The rest of the screen stays locked.',
+  category: 'Lockdown',
+  dependsOn: 'lockdown.allow_screensaver',
+);
+
+/// Voice Satellite keeps listening while Lockdown Mode holds: the wake
+/// word engine stays on, and the answer shows under the shield, which
+/// still takes every touch. Off by default: a locked tablet answers
+/// neither touch nor voice.
+const lockdownAllowVoice = SettingDef<bool>(
+  key: 'lockdown.allow_voice',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Allow Voice Satellite',
+  description:
+      'Keeps listening for the wake word while locked. Touches stay blocked.',
+  category: 'Lockdown',
+  dependsOn: 'lockdown.enabled',
+);
+
 const lockdownExitGesture = SettingDef<String>(
   key: 'lockdown.exit_gesture',
   type: SettingType.select,
@@ -1508,6 +1340,67 @@ const lockdownExitGesture = SettingDef<String>(
   },
   dependsOn: 'lockdown.enabled',
 );
+
+/// Kiosk Mode > Ground Control Vision Match: the menu opens after the exit
+/// gesture without the PIN while an allowed user with an Admin role is
+/// recognized at the kiosk.
+const kioskFaceSkipPin = SettingDef<bool>(
+  key: 'kiosk.face_skip_pin',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Skip PIN when an admin is recognized',
+  description:
+      'Open the menu without asking for the PIN when an administrator is '
+      'recognized at the screen.',
+  category: 'Kiosk',
+  section: 'Ground Control Vision Match',
+  dependsOn: 'kiosk.enabled',
+  alsoDependsOn: 'vision_match.face_recognition',
+  groundControl: 'vision',
+);
+
+/// Lockdown Mode > Ground Control Vision Match: Lockdown Mode is turned off
+/// when an allowed user whose role can disable Lockdown Mode arrives at the
+/// kiosk, and the exit gesture skips the kiosk PIN while one of them is there.
+/// Shown with Lockdown Mode off too, since it acts on a lock from Home
+/// Assistant.
+const lockdownFaceDisable = SettingDef<bool>(
+  key: 'lockdown.face_disable',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Disable Lockdown Mode for allowed users',
+  description:
+      'Unlock the screen automatically when a user with permission to disable '
+      'Lockdown Mode is recognized. Turn this off before cleaning the screen.',
+  category: 'Lockdown',
+  section: 'Ground Control Vision Match',
+  alsoDependsOn: 'vision_match.face_recognition',
+  groundControl: 'vision',
+);
+
+/// Lockdown Mode on again [lockdownFaceRelockAfter] after no allowed user who
+/// can disable Lockdown Mode is in view. Off by default.
+const lockdownFaceRelock = SettingDef<bool>(
+  key: 'lockdown.face_relock',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Turn Lockdown Mode back on',
+  description:
+      'Lock the screen again 10 seconds after everyone with permission to '
+      'disable Lockdown Mode leaves camera view.',
+  category: 'Lockdown',
+  section: 'Ground Control Vision Match',
+  dependsOn: 'lockdown.face_disable',
+  groundControl: 'vision',
+);
+
+/// How long after the last allowed user was in view Turn Lockdown Mode back on
+/// locks again.
+const lockdownFaceRelockAfter = Duration(seconds: 10);
+
+/// Maps legacy `'people'` / `'recognized'` option values to `'allowed'`.
+Object normalizeAllowedUsersOption(Object value) =>
+    value == 'people' || value == 'recognized' ? 'allowed' : value;
 
 // ── App Launcher ───────────────────────────────────────────────────────
 // The minimal app selector (issue #114): a dedicated kiosk that doubles as
@@ -1539,6 +1432,63 @@ const launcherApps = SettingDef<String>(
   defaultValue: '[]',
   title: 'Apps',
   description: 'The apps the launcher offers.',
+  category: 'Launcher',
+  dependsOn: 'launcher.enabled',
+);
+
+// Issue #1942: a kiosk with a second screen (a remote with a keypad panel,
+// a tablet on HDMI) opens its apps there and stays on its own. The value
+// is the display's name, because Android gives a display a new id each
+// time it is connected, and empty is the kiosk's own display. The choices
+// are the displays the device lists (AppLauncherManager), and the row is
+// left out while the device has only one.
+const launcherDisplay = SettingDef<String>(
+  key: 'launcher.display',
+  type: SettingType.select,
+  defaultValue: '',
+  options: [''],
+  // Android's own names, filled in live (SettingsManager.optionLabel).
+  optionLabels: {},
+  title: 'Open apps in this display',
+  description: 'The display where apps open.',
+  category: 'Launcher',
+  dependsOn: 'launcher.enabled',
+);
+
+/// What the row above says under its name while the saved display is not
+/// connected, in both settings UIs.
+const launcherDisplayMissingNotice =
+    'This display is not connected. Apps open on the kiosk display.';
+
+// The display of each launcher app that does not follow the one above: a
+// JSON map of package to the display's name, with an empty name for the
+// kiosk's own display. An app left out follows launcher.display. In a
+// setting of its own, like the kiosk's allowed apps, so the apps list and
+// its picker stay as they are. Hand-built on both UIs as a group of its
+// own, a row per launcher app, shown with a second display connected.
+const launcherAppDisplays = SettingDef<String>(
+  key: 'launcher.app_displays',
+  type: SettingType.string,
+  defaultValue: '{}',
+  title: 'Display per app',
+  description: 'Default follows the display picked above.',
+  category: 'Launcher',
+  dependsOn: 'launcher.enabled',
+  hidden: true,
+);
+
+// The way back by hand on a device with no Home key and no gesture
+// navigation (issue #2076): a button over an app opened through launchApp.
+// Independent of Return automatically and shown on the same trigger. It
+// needs the same draw-over-apps grant.
+const launcherReturnButton = SettingDef<bool>(
+  key: 'launcher.return_button',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Show return button',
+  description:
+      'Shows a button over the other app that brings the kiosk back. Drag '
+      'it to move it.',
   category: 'Launcher',
   dependsOn: 'launcher.enabled',
 );
@@ -1595,8 +1545,8 @@ const launcherMenu = SettingDef<bool>(
   key: 'launcher.menu',
   type: SettingType.boolean,
   defaultValue: true,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Launcher',
   dependsOn: 'launcher.enabled',
   linksTo: 'ui.drawer_items',
@@ -1695,7 +1645,7 @@ const defaultBrightness = SettingDef<num>(
   section: 'Screen',
   min: 0,
   max: 1,
-  step: 0.05,
+  step: 0.01,
   unit: '%',
   dependsOn: 'screen.set_brightness_on_launch',
 );
@@ -1751,6 +1701,28 @@ const adaptiveLightEntity = SettingDef<String>(
   dependsOn: 'screen.adaptive_use_entity',
 );
 
+// A hand reaching for a button or tapping the screen shades a bezel light
+// sensor for a second or two (discussion #2004). Waiting before dimming
+// lets passing shadows clear without moving the panel, while brightening
+// still happens right away when room lights come on.
+const adaptiveResponseDelay = SettingDef<num>(
+  key: 'screen.adaptive_response_delay',
+  type: SettingType.number,
+  defaultValue: 4,
+  min: 0,
+  max: 15,
+  step: 1,
+  unit: 's',
+  title: 'Response delay',
+  description:
+      'Wait this long after the light drops before dimming the screen, so '
+      'passing shadows do not dim it. Set to 0 to dim right away.',
+  category: 'Screen & Audio',
+  subpage: 'Adaptive brightness',
+  section: 'Adaptive brightness',
+  dependsOn: 'screen.adaptive_brightness',
+);
+
 const adaptiveMinBrightness = SettingDef<num>(
   key: 'screen.adaptive_min_brightness',
   type: SettingType.number,
@@ -1762,7 +1734,7 @@ const adaptiveMinBrightness = SettingDef<num>(
   section: 'Brightness curve',
   min: 0,
   max: 1,
-  step: 0.05,
+  step: 0.01,
   unit: '%',
   dependsOn: 'screen.adaptive_brightness',
   crossValidator: validateMinBelowMax,
@@ -1779,7 +1751,7 @@ const adaptiveMaxBrightness = SettingDef<num>(
   section: 'Brightness curve',
   min: 0,
   max: 1,
-  step: 0.05,
+  step: 0.01,
   unit: '%',
   dependsOn: 'screen.adaptive_brightness',
   crossValidator: validateMaxAboveMin,
@@ -2397,6 +2369,7 @@ const screensaverMode = SettingDef<String>(
     'website',
     'camera',
     'dashboard',
+    'native_dashboard',
   ],
   optionLabels: {
     'dim': 'Dim',
@@ -2413,7 +2386,37 @@ const screensaverMode = SettingDef<String>(
     'website': 'Website',
     'camera': 'Camera Streams',
     'dashboard': 'Home Assistant Dashboard',
+    'native_dashboard': 'Native Dashboard',
   },
+);
+
+// The Native Dashboard mode shows this view of a native dashboard, its
+// ks://dashboard link, drawn by the kiosk with no WebView. Picked from the
+// native dashboards in both UIs, never typed. Empty shows black.
+const screensaverNativeDashboard = SettingDef<String>(
+  key: 'screensaver.native_dashboard',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Native dashboard',
+  description: 'The native dashboard view the screensaver shows.',
+  category: 'Screensaver',
+  section: 'Native Dashboard screensaver',
+  dependsOn: 'screensaver.mode',
+  dependsOnValue: 'native_dashboard',
+);
+
+// Single taps reach the native dashboard's cards, as on the Home Assistant
+// Dashboard mode, and a double tap dismisses.
+const screensaverNativeDashboardDoubleTap = SettingDef<bool>(
+  key: 'screensaver.native_dashboard_double_tap',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Double tap to dismiss',
+  description: 'Single taps interact with the dashboard instead of dismissing.',
+  category: 'Screensaver',
+  section: 'Native Dashboard screensaver',
+  dependsOn: 'screensaver.mode',
+  dependsOnValue: 'native_dashboard',
 );
 
 // The Home Assistant Dashboard mode shows this view in the dashboard's own
@@ -3612,6 +3615,22 @@ const screensaverClockSeconds = SettingDef<bool>(
   dependsOnValue: 'digital',
 );
 
+// The Flip Clock's seconds (issue #1866), a third card after the minutes.
+// A switch of its own, like the hand clock's: a kiosk that had seconds on
+// for the digital face and now shows the flip face keeps its two cards.
+const screensaverFlipSeconds = SettingDef<bool>(
+  key: 'screensaver.flip_seconds',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Show seconds',
+  description: 'Include seconds in the clock.',
+  category: 'Screensaver',
+  section: 'Clock screensaver',
+  subpage: 'Clock screensaver',
+  dependsOn: 'screensaver.clock_style',
+  dependsOnValue: 'flip',
+);
+
 const screensaverClockDate = SettingDef<bool>(
   key: 'screensaver.clock_show_date',
   type: SettingType.boolean,
@@ -4142,11 +4161,27 @@ const screensaverMediaRecursive = SettingDef<bool>(
 // How long a video slide plays (issue #1298). Videos play to their end by
 // default, as they always have. 'interval' cuts one off once the slideshow's
 // seconds per photo run out, so a long clip does not hold the screen for
-// minutes. Each slideshow mode has its own row, like its interval.
-const _videoLengthOptions = ['full', 'interval'];
+// minutes. The numbers are a cap in seconds of their own (issue #1500): a
+// short clip still plays to its end and a long one stops at the cap, without
+// tying videos to how long photos show. Each slideshow mode has its own row,
+// like its interval.
+const _videoLengthOptions = [
+  'full',
+  'interval',
+  '15',
+  '30',
+  '60',
+  '120',
+  '300',
+];
 const _videoLengthLabels = {
   'full': 'Whole video',
   'interval': 'Same as photos',
+  '15': 'Up to 15 seconds',
+  '30': 'Up to 30 seconds',
+  '60': 'Up to 1 minute',
+  '120': 'Up to 2 minutes',
+  '300': 'Up to 5 minutes',
 };
 const _videoLengthDescription = 'How long each video plays before the next.';
 
@@ -5061,6 +5096,44 @@ const screensaverImmichFill = SettingDef<String>(
   dependsOn: 'screensaver.immich_validated',
 );
 
+// A photo cropped to fill the screen slides so the faces Immich detected in
+// it stay in view, instead of keeping the middle and cutting off heads
+// (issue #1552). The boxes come from the face.read endpoint, so a key
+// without that permission keeps the centered crop.
+const screensaverImmichCropFaces = SettingDef<bool>(
+  key: 'screensaver.immich_crop_faces',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Crop around faces',
+  description:
+      'Photos cropped to fill the screen keep the faces Immich found in '
+      'view. Needs the face.read permission.',
+  category: 'Screensaver',
+  section: 'Slideshow',
+  subpage: 'Immich Media screensaver',
+  dependsOn: 'screensaver.immich_fill',
+  dependsOnValue: ['smart', 'always'],
+);
+
+// Videos follow Fill the screen like photos (issue #1298), and with Always
+// a portrait video on a landscape screen loses most of its frame. Off shows
+// every video whole between black bars while photos keep filling the
+// screen (issue #1586).
+const screensaverImmichCropVideos = SettingDef<bool>(
+  key: 'screensaver.immich_crop_videos',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Crop videos',
+  description:
+      'Videos are cropped to fill the screen like photos. Turn off to show '
+      'every video whole.',
+  category: 'Screensaver',
+  section: 'Slideshow',
+  subpage: 'Immich Media screensaver',
+  dependsOn: 'screensaver.immich_fill',
+  dependsOnValue: ['smart', 'always'],
+);
+
 // Two portrait photos side by side instead of one framed by empty screen:
 // the pair fills a landscape panel the way a single portrait shot never
 // can. On by default, like Fill the screen's Smart setting, since filling
@@ -5104,6 +5177,82 @@ const screensaverImmichEdgeTaps = SettingDef<bool>(
   section: 'Slideshow',
   subpage: 'Immich Media screensaver',
   dependsOn: 'screensaver.immich_validated',
+);
+
+// A photo frame that only shows Immich should not close on a stray touch
+// (issue #1692). The same chain as the Website and Home Assistant Dashboard
+// toggles, run in the screensaver manager. The edge zones still step the
+// slides.
+const screensaverImmichDoubleTap = SettingDef<bool>(
+  key: 'screensaver.immich_double_tap',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Double tap to dismiss',
+  description:
+      'A single tap does nothing and a double tap dismisses the screensaver.',
+  category: 'Screensaver',
+  section: 'Slideshow',
+  subpage: 'Immich Media screensaver',
+  dependsOn: 'screensaver.immich_validated',
+);
+
+// A bar along the top or bottom edge that fills over each slide's hold, so a
+// photo worth calling someone over for says how long it has left (issue
+// #1522). Videos fill it over their own length unless Video length holds
+// them to Seconds per image.
+const screensaverImmichProgressBar = SettingDef<bool>(
+  key: 'screensaver.immich_progress_bar',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Show progress bar',
+  description: 'A thin bar shows the time left before the next slide.',
+  category: 'Screensaver',
+  section: 'Slideshow',
+  subpage: 'Immich Media screensaver',
+  dependsOn: 'screensaver.immich_validated',
+);
+
+const screensaverImmichProgressBarPosition = SettingDef<String>(
+  key: 'screensaver.immich_progress_bar_position',
+  type: SettingType.select,
+  defaultValue: 'bottom',
+  title: 'Progress bar position',
+  description: 'The edge of the screen the progress bar runs along.',
+  category: 'Screensaver',
+  section: 'Slideshow',
+  subpage: 'Immich Media screensaver',
+  options: ['top', 'bottom'],
+  optionLabels: {'top': 'Top', 'bottom': 'Bottom'},
+  dependsOn: 'screensaver.immich_progress_bar',
+);
+
+const screensaverImmichProgressBarColor = SettingDef<String>(
+  key: 'screensaver.immich_progress_bar_color',
+  type: SettingType.string,
+  defaultValue: '255,255,255',
+  title: 'Progress bar color',
+  description: 'The color of the progress bar.',
+  category: 'Screensaver',
+  section: 'Slideshow',
+  subpage: 'Immich Media screensaver',
+  dependsOn: 'screensaver.immich_progress_bar',
+);
+
+// Stops short of 100 percent, which would hide the bar the switch shows.
+const screensaverImmichProgressBarTransparency = SettingDef<num>(
+  key: 'screensaver.immich_progress_bar_transparency',
+  type: SettingType.number,
+  defaultValue: 20,
+  title: 'Progress bar transparency',
+  description: 'How much of the photo shows through the progress bar.',
+  category: 'Screensaver',
+  section: 'Slideshow',
+  subpage: 'Immich Media screensaver',
+  dependsOn: 'screensaver.immich_progress_bar',
+  min: 0,
+  max: 90,
+  step: 5,
+  unit: '%',
 );
 
 const screensaverImmichCache = SettingDef<bool>(
@@ -5452,8 +5601,8 @@ const screensaverMenu = SettingDef<bool>(
   key: 'screensaver.menu',
   type: SettingType.boolean,
   defaultValue: true,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Screensaver',
   linksTo: 'ui.drawer_items',
 );
@@ -5569,7 +5718,7 @@ const screensaverDimLevel = SettingDef<num>(
   dependsOnValue: 'dim',
   min: 0,
   max: 1,
-  step: 0.05,
+  step: 0.01,
   unit: '%',
 );
 
@@ -5595,7 +5744,7 @@ const screensaverBrightnessLevel = SettingDef<num>(
   dependsOn: 'screensaver.brightness_enabled',
   min: 0,
   max: 1,
-  step: 0.05,
+  step: 0.01,
   unit: '%',
 );
 
@@ -5651,7 +5800,7 @@ const screensaverScreenOffMinutes = SettingDef<num>(
   type: SettingType.number,
   defaultValue: 0,
   min: 0,
-  max: 60,
+  max: 120,
   step: 1,
   unit: ' min',
   title: 'Turn screen off after',
@@ -5943,6 +6092,58 @@ const screensaverGlanceNowPlaying = SettingDef<bool>(
 /// readable across a room, which is the whole point of the row.
 const screensaverGlanceMax = 4;
 
+// A tap on a chip that has a tap action runs it, and the screensaver stays
+// up. This adds a buzz to that tap, at the strength the dashboard's
+// Haptics use. On by default: the tap runs something in the room, and the
+// buzz says it landed without anyone looking at the chip. A device
+// without a vibration motor ignores it.
+const screensaverGlanceHaptics = SettingDef<bool>(
+  key: 'screensaver.glance_haptics',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Haptic feedback',
+  description:
+      'Vibrate when you tap an entity that has a tap action. Requires a '
+      'vibration motor.',
+  category: 'Screensaver',
+  section: 'At a Glance',
+  subpage: 'At a Glance',
+  dependsOn: 'screensaver.glance_enabled',
+);
+
+// The audible twin of Haptic feedback, for the devices without a
+// vibration motor: a short wooden tock when a tap runs an action. It plays
+// on the media stream, the volume slider being a share of the media
+// volume.
+const screensaverGlanceTapSound = SettingDef<bool>(
+  key: 'screensaver.glance_tap_sound',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Play tap sounds',
+  description:
+      'Play a short sound when you tap an entity that has a tap action.',
+  category: 'Screensaver',
+  section: 'At a Glance',
+  subpage: 'At a Glance',
+  dependsOn: 'screensaver.glance_enabled',
+);
+
+const screensaverGlanceTapSoundVolume = SettingDef<num>(
+  key: 'screensaver.glance_tap_sound_volume',
+  type: SettingType.number,
+  defaultValue: 50,
+  min: 5,
+  max: 100,
+  step: 5,
+  unit: '%',
+  title: 'Tap sound volume',
+  description: 'How loud the tap sound plays, as a share of the media volume.',
+  category: 'Screensaver',
+  section: 'At a Glance',
+  subpage: 'At a Glance',
+  dependsOn: 'screensaver.glance_tap_sound',
+);
+
 // default because turning it on asks for the camera. When on, the camera runs
 // only while the screensaver is showing.
 const screensaverDismissOnMotion = SettingDef<bool>(
@@ -6151,6 +6352,163 @@ const facePreview = SettingDef<bool>(
   section: 'Camera Preview',
   subpage: 'Face Detection',
   dependsOn: 'screensaver.dismiss_on_face',
+);
+
+/// Ground Control Vision Match > Detect faces: whose face dismisses or
+/// postpones the screensaver, anyone or allowed users on this kiosk.
+const screensaverFaceWho = SettingDef<String>(
+  key: 'screensaver.face_who',
+  type: SettingType.select,
+  defaultValue: 'anyone',
+  title: 'Detect faces',
+  description:
+      'Choose whether any face or only recognized users allowed on this kiosk '
+      'can dismiss or postpone the screensaver.',
+  category: 'Screensaver',
+  section: 'Ground Control Vision Match',
+  subpage: 'Face Detection',
+  options: ['anyone', 'allowed'],
+  optionLabels: {
+    'anyone': 'Anyone',
+    'allowed': 'Allowed users on this kiosk',
+  },
+  normalizer: normalizeAllowedUsersOption,
+  dependsOn: 'screensaver.dismiss_on_face',
+  alsoDependsOn: 'vision_match.face_recognition',
+  groundControl: 'vision',
+);
+
+/// On Allowed users on this kiosk, nothing at the kiosk but an allowed user's
+/// face dismisses the screensaver: touch, keys, motion, the other sensors and
+/// gestures from anyone else are ignored and the screensaver takes no touches.
+/// Kiosk Satellite's own features and Home Assistant still dismiss it. It
+/// stays locked while Face Recognition can't run.
+const screensaverFaceLock = SettingDef<bool>(
+  key: 'screensaver.face_lock',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Only allowed users dismiss it',
+  description:
+      'Touch, buttons, motion, sensors and gestures from anyone else no '
+      'longer dismiss the screensaver. Kiosk Satellite and Home Assistant '
+      'still can.',
+  category: 'Screensaver',
+  section: 'Ground Control Vision Match',
+  subpage: 'Face Detection',
+  dependsOn: 'screensaver.face_who',
+  dependsOnValue: 'allowed',
+  groundControl: 'vision',
+);
+
+/// Ground Control Vision Match > Look for faces in the dark: a face look a
+/// second goes to Ground Control while the camera's frame is dark, with
+/// nothing moving. The motion gate needs a change a person standing in a
+/// dark room does not make, so the kiosk did not look at someone waiting in
+/// front of it until they moved. Off by default: a kiosk in a dark room
+/// then sends looks all night.
+const screensaverFaceDarkLooks = SettingDef<bool>(
+  key: 'screensaver.face_dark_looks',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Look for faces in the dark',
+  description:
+      'Check for faces every second while the room is dark, even when '
+      'nothing moves.',
+  category: 'Screensaver',
+  section: 'Ground Control Vision Match',
+  subpage: 'Face Detection',
+  alsoDependsOn: 'vision_match.face_detection',
+  groundControl: 'vision',
+);
+
+/// Ground Control Vision Match > Face light: a light for a face that is too
+/// dark to recognize (FaceLight). Ground Control asks for it when a face
+/// looking at the kiosk is close, dark and partly matches someone enrolled
+/// but still has no name. A touch on a screensaver only chosen people
+/// dismiss turns it on in a dark room too. Off by default and per device,
+/// with its brightness and its fade: a light that comes on by itself is
+/// chosen room by room, and what is gentle on one panel is not on another.
+const screensaverFaceLight = SettingDef<bool>(
+  key: 'screensaver.face_light',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Face light',
+  description:
+      'Turn on a light when a face looking at the kiosk is too dark to '
+      'recognize.',
+  category: 'Screensaver',
+  section: 'Ground Control Vision Match',
+  subpage: 'Face Detection',
+  alsoDependsOn: 'vision_match.face_recognition',
+  perDevice: true,
+  groundControl: 'vision',
+);
+
+/// The light the face light turns on: a soft white view over the
+/// screensaver or the camera flash. Hidden where the device has no flash
+/// (deviceHiddenKeys, filled at boot by FaceLight), which leaves the screen
+/// light. Per device: it is a pick of this kiosk's hardware and of where
+/// its flash points.
+const screensaverFaceLightSource = SettingDef<String>(
+  key: 'screensaver.face_light_source',
+  type: SettingType.select,
+  defaultValue: 'screen',
+  title: 'Light',
+  description:
+      'The screen light shows over the screensaver. The flashlight is the '
+      'camera flash.',
+  category: 'Screensaver',
+  section: 'Ground Control Vision Match',
+  subpage: 'Face Detection',
+  options: ['screen', 'flashlight'],
+  optionLabels: {'screen': 'Screen light', 'flashlight': 'Flashlight'},
+  perDevice: true,
+  dependsOn: 'screensaver.face_light',
+  groundControl: 'vision',
+);
+
+/// The panel brightness the screen light stops at. Low by default: it comes
+/// on in a dark room, where a little light is a lot.
+const screensaverFaceLightBrightness = SettingDef<num>(
+  key: 'screensaver.face_light_brightness',
+  type: SettingType.number,
+  defaultValue: 0.25,
+  title: 'Screen light brightness',
+  description: 'The brightest the screen light gets.',
+  category: 'Screensaver',
+  section: 'Ground Control Vision Match',
+  subpage: 'Face Detection',
+  min: 0.05,
+  max: 1,
+  step: 0.01,
+  unit: '%',
+  dependsOn: 'screensaver.face_light_source',
+  dependsOnValue: 'screen',
+  alsoDependsOn: 'screensaver.face_light',
+  perDevice: true,
+  groundControl: 'vision',
+);
+
+/// How long the screen light takes to fade in, so it never comes on as a
+/// flash.
+const screensaverFaceLightFade = SettingDef<num>(
+  key: 'screensaver.face_light_fade',
+  type: SettingType.number,
+  defaultValue: 3,
+  title: 'Screen light fade-in',
+  description: 'How long the screen light takes to reach its brightness.',
+  category: 'Screensaver',
+  section: 'Ground Control Vision Match',
+  subpage: 'Face Detection',
+  min: 0,
+  max: 10,
+  step: 0.5,
+  unit: 's',
+  dependsOn: 'screensaver.face_light_source',
+  dependsOnValue: 'screen',
+  alsoDependsOn: 'screensaver.face_light',
+  perDevice: true,
+  groundControl: 'vision',
 );
 
 const facePreviewSeconds = SettingDef<num>(
@@ -6364,6 +6722,39 @@ const cameraScanScreenLight = SettingDef<bool>(
   hidden: true,
   perDevice: true,
 );
+
+/// Extra clockwise turn on top of the orientation the camera reports
+/// (issue #1616). Some vendor HALs report one fixed orientation for every
+/// USB webcam, so the frames arrive sideways and cannot be fixed on the
+/// device. Applied natively to every frame reader: face and hand
+/// detection, Vision Match, the camera preview, plugins, snapshots and the
+/// RTSP and intercom video. Per device, since it depends on how the camera
+/// is mounted.
+const cameraRotation = SettingDef<String>(
+  key: 'camera.rotation',
+  type: SettingType.select,
+  defaultValue: '0',
+  title: 'Camera rotation',
+  description: 'Turn the camera image if it shows sideways or upside down.',
+  category: 'Camera',
+  options: ['0', '90', '180', '270'],
+  optionLabels: {
+    '0': 'Automatic',
+    '90': '90° clockwise',
+    '180': '180°',
+    '270': '90° counterclockwise',
+  },
+  dependsOn: 'camera.enabled',
+  perDevice: true,
+);
+
+/// The [cameraRotation] value in degrees, 0 for anything unknown.
+int cameraRotationDegrees(String value) => switch (value) {
+  '90' => 90,
+  '180' => 180,
+  '270' => 270,
+  _ => 0,
+};
 
 // The tiers are the standard 4:3 ladder (640x480, 960x720, 1440x1080)
 // that Android cameras virtually always offer, so the "p" labels match
@@ -6790,7 +7181,7 @@ const cameraRtspDateTime = SettingDef<bool>(
   defaultValue: false,
   title: 'Show date and time',
   description:
-      'Show the device date and time in the upper-left corner of the video using its date format and 12/24-hour setting.',
+      'Show the device date and time in the upper-left corner of the video using its date format.',
   category: 'Camera',
   section: 'Overlays',
   subpage: 'RTSP & ONVIF Streaming',
@@ -6808,6 +7199,37 @@ const cameraRtspDateTimeBackground = SettingDef<bool>(
   section: 'Overlays',
   subpage: 'RTSP & ONVIF Streaming',
   dependsOn: 'camera.rtsp.datetime',
+);
+
+/// The stream's time in 24 hours or with AM/PM, apart from Android's clock
+/// (issue #1953). Seeded once from Android's clock (see
+/// SettingsManager.init) so an update keeps what the stream showed.
+const cameraRtspDateTime24h = SettingDef<bool>(
+  key: 'camera.rtsp.datetime_24h',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: '24-hour clock',
+  description: 'Show a 24-hour time instead of AM/PM.',
+  category: 'Camera',
+  section: 'Overlays',
+  subpage: 'RTSP & ONVIF Streaming',
+  dependsOn: 'camera.rtsp.datetime',
+);
+
+// The camera flash as a steady light (issue #1574), for example to watch
+// a 3D printer on the camera stream at night. It needs no camera session of
+// the app's, so it does not gate on the Camera switch. Hidden where the
+// device has no flash (deviceHiddenKeys, filled at boot by the flashlight
+// manager). Per device: the light belongs to the spot this kiosk watches.
+const cameraFlashlight = SettingDef<bool>(
+  key: 'camera.flashlight',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Turn on flashlight',
+  description: 'Use the camera flash as a steady light.',
+  category: 'Camera',
+  section: 'Flashlight',
+  perDevice: true,
 );
 
 String? validateRtspPort(Object? value) {
@@ -6846,7 +7268,7 @@ const screensaverScheduleEnabled = SettingDef<bool>(
 );
 
 /// JSON list of `{"at": "HH:MM", "mode": "...", "brightness": 0..1,
-/// "screen_off": 0..60}` entries, kept sorted by time. Each entry applies
+/// "screen_off": 0..120}` entries, kept sorted by time. Each entry applies
 /// from its time until the next entry's; the latest entry of the day
 /// carries over past midnight. The brightness, when present, overrides the
 /// global screensaver brightness while the entry is active; absent (issue
@@ -7015,7 +7437,7 @@ const micGainDb = SettingDef<num>(
   type: SettingType.number,
   defaultValue: 0,
   min: -24,
-  max: 24,
+  max: 36,
   step: 1,
   unit: ' dB',
   title: 'Microphone gain',
@@ -7216,24 +7638,6 @@ const wakeWordEnabled = SettingDef<bool>(
   normalizer: alwaysOnSetting,
 );
 
-/// Kiosk Satellite fetches the quantized `int8/` model siblings by default
-/// (~35% faster inference, same manifest and thresholds). This opts back into
-/// the original fp32 files the integration serves, for users who want zero
-/// quantization drift. Native Voice Satellite bundles the int8 build only.
-const wakeWordPreferFp32 = SettingDef<bool>(
-  key: 'wake_word.prefer_fp32',
-  type: SettingType.boolean,
-  defaultValue: false,
-  title: 'Prefer fp32 vsWakeWord models',
-  description:
-      'Uses fp32 models instead of smaller int8 versions. Adds 10-30% '
-      'more CPU usage while listening to avoid about 2% confidence drift.',
-  category: 'Voice Satellite',
-  subpage: 'Wake Word',
-  dependsOn: 'voice.runtime',
-  dependsOnValue: 'dashboard',
-);
-
 const wakeWordBackground = SettingDef<bool>(
   key: 'wake_word.background',
   type: SettingType.boolean,
@@ -7261,23 +7665,6 @@ const wakeWordReturnToBackground = SettingDef<bool>(
   dependsOn: 'wake_word.background',
 );
 
-/// The dashboard runtime's self-heal for a page that never hands the wake
-/// word back. The native runtime ends its own turns, so it has no row.
-const wakeWordResumeTimeoutSeconds = SettingDef<num>(
-  key: 'wake_word.resume_timeout_seconds',
-  type: SettingType.number,
-  defaultValue: 60,
-  title: 'Resume timeout (seconds)',
-  description:
-      'Self-heal: resume listening if the page never calls '
-      'setWakeWordActive(true) after a handoff. Waits while a voice turn is '
-      'still streaming audio, so a long turn is never cut short.',
-  category: 'Voice Satellite',
-  subpage: 'Wake Word',
-  dependsOn: 'voice.runtime',
-  dependsOnValue: 'dashboard',
-);
-
 /// Keeps the last 10 wake word activations with a short clip of each, for
 /// telling a false trigger from a real one and hearing what the microphone
 /// picked up. Audio stays on the device and goes away with the switch.
@@ -7299,31 +7686,12 @@ const wakeWordDiagnostics = SettingDef<bool>(
 // ── Native Voice Satellite ─────────────────────────────────────────────
 //
 // The kiosk as an Assist satellite of its own: its ESPHome device carries
-// the satellite in Home Assistant and the app runs every turn. Kiosks that
-// ran Voice Satellite in the dashboard keep doing so ('dashboard') until
-// they migrate; everyone else is native. The visible rows gate on it, so a
-// dashboard runtime never shows them.
-
-/// Where Voice Satellite runs on this kiosk: 'native' (the app, through its
-/// ESPHome device) or 'dashboard' (the integration's engine in the page).
-/// Hidden: the migration wizard and Run from the dashboard again own it.
-const voiceRuntime = SettingDef<String>(
-  key: 'voice.runtime',
-  type: SettingType.select,
-  defaultValue: 'native',
-  title: 'Voice Satellite runtime',
-  description: 'Where Voice Satellite runs on this kiosk.',
-  category: 'Voice Satellite',
-  options: ['native', 'dashboard'],
-  hidden: true,
-  perDevice: true,
-);
+// the satellite in Home Assistant and the app runs every turn.
 
 /// The native satellite's master switch. On, the kiosk's ESPHome device
 /// becomes an Assist satellite in Home Assistant and the microphone listens
 /// for the wake word; off, neither. Off for a new install: a kiosk that
-/// never wanted voice must not start listening on an update. The migration
-/// turns it on.
+/// never wanted voice must not start listening on an update.
 const voiceEnabled = SettingDef<bool>(
   key: 'voice.enabled',
   type: SettingType.boolean,
@@ -7333,8 +7701,6 @@ const voiceEnabled = SettingDef<bool>(
       'Turns this kiosk into a voice assistant for Home Assistant through '
       'its ESPHome server.',
   category: 'Voice Satellite',
-  dependsOn: 'voice.runtime',
-  dependsOnValue: 'native',
 );
 
 const voiceMute = SettingDef<bool>(
@@ -7424,6 +7790,32 @@ const voiceTtsOutputMode = SettingDef<String>(
   section: 'Speaker',
   dependsOn: 'voice.tts_output',
   dependsOnValue: {'ne': ''},
+);
+
+/// The volume the speaker plays the kiosk's sounds at as announcements
+/// (issue #1882), or 0 for the speaker's own volume. Home Assistant's
+/// Sonos integration takes it as `extra.volume` and Music Assistant's as
+/// `extra.announce_volume`. Both put the speaker's volume back after the
+/// sound. Other speakers ignore it, and normal playback never sends it.
+const voiceTtsOutputVolume = SettingDef<num>(
+  key: 'voice.tts_output_volume',
+  type: SettingType.number,
+  defaultValue: 0,
+  min: 0,
+  max: 100,
+  step: 5,
+  unit: '%',
+  title: 'Announcement volume',
+  description:
+      'Sonos and Music Assistant speakers play the sounds at this volume, '
+      'then go back to their own. Set to 0 to keep the speaker volume.',
+  category: 'Voice Satellite',
+  subpage: 'Assistant',
+  section: 'Speaker',
+  dependsOn: 'voice.tts_output_mode',
+  dependsOnValue: 'announcement',
+  alsoDependsOn: 'voice.tts_output',
+  alsoDependsOnValue: {'ne': ''},
 );
 
 const voiceWakeWordEngine = SettingDef<String>(
@@ -7563,7 +7955,7 @@ const voiceEngine1 = SettingDef<String>(
   title: 'Wake word 1',
   description: 'What answers wake word 1.',
   category: 'Voice Satellite',
-  options: ['assist', 'openai', 'xai', 'gemini'],
+  options: ['assist', 'openai', 'xai', 'gemini', 'vercel'],
   hidden: true,
 );
 
@@ -7574,12 +7966,13 @@ const voiceEngine2 = SettingDef<String>(
   title: 'Wake word 2',
   description: 'What answers wake word 2.',
   category: 'Voice Satellite',
-  options: ['assist', 'openai', 'xai', 'gemini'],
+  options: ['assist', 'openai', 'xai', 'gemini', 'vercel'],
   hidden: true,
 );
 
 // Realtime: wake words answered by a speech to speech model, full duplex.
-// OpenAI, xAI Grok and Google Gemini side by side, each with its own connection, and the
+// OpenAI, xAI Grok, Google Gemini and Vercel AI Gateway side by side, each
+// with its own connection, and the
 // conversation and the tools shared. A provider's settings are edited in
 // its Configure dialog, which saves them only once they connect: the
 // Providers group shows one row per provider in their place
@@ -7914,6 +8307,104 @@ const voiceRealtimeGeminiValidated = SettingDef<String>(
   perDevice: true,
 );
 
+const voiceRealtimeVercelApiKey = SettingDef<String>(
+  key: 'voice.realtime_vercel_api_key',
+  type: SettingType.password,
+  defaultValue: '',
+  title: 'API key',
+  description: 'Leave empty when a relay adds it.',
+  category: 'Voice Satellite',
+  subpage: 'Realtime',
+  section: 'Providers',
+  secret: true,
+  dependsOn: 'voice.enabled',
+);
+
+/// The gateway's realtime models, each named after its provider
+/// (SettingsManager's realtime catalog); '' is its default.
+const voiceRealtimeVercelModel = SettingDef<String>(
+  key: 'voice.realtime_vercel_model',
+  type: SettingType.select,
+  defaultValue: '',
+  title: 'Model',
+  description: 'The speech to speech model that answers.',
+  category: 'Voice Satellite',
+  subpage: 'Realtime',
+  section: 'Providers',
+  options: [''],
+  optionLabels: {'': 'Provider default'},
+  dependsOn: 'voice.enabled',
+);
+
+/// The voices of the model's provider; '' is that provider's default.
+const voiceRealtimeVercelVoice = SettingDef<String>(
+  key: 'voice.realtime_vercel_voice',
+  type: SettingType.select,
+  defaultValue: '',
+  title: 'Voice',
+  description: 'How the assistant sounds.',
+  category: 'Voice Satellite',
+  subpage: 'Realtime',
+  section: 'Providers',
+  options: [''],
+  optionLabels: {'': 'Provider default'},
+  dependsOn: 'voice.enabled',
+);
+
+/// OpenAI's reasoning effort, which reaches only the gateway's OpenAI
+/// models: Gemini read its thinking aloud and the others have none.
+const voiceRealtimeVercelReasoning = SettingDef<String>(
+  key: 'voice.realtime_vercel_reasoning',
+  type: SettingType.select,
+  defaultValue: '',
+  title: 'Reasoning effort',
+  description:
+      'More effort answers harder questions better. Only for '
+      'openai/gpt-realtime-2 models.',
+  category: 'Voice Satellite',
+  subpage: 'Realtime',
+  section: 'Providers',
+  options: ['', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+  optionLabels: {
+    '': 'Model default',
+    'minimal': 'Minimal',
+    'low': 'Low',
+    'medium': 'Medium',
+    'high': 'High',
+    'xhigh': 'Extra high',
+  },
+  dependsOn: 'voice.enabled',
+);
+
+const voiceRealtimeVercelEndpoint = SettingDef<String>(
+  key: 'voice.realtime_vercel_endpoint',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Endpoint',
+  description:
+      'Leave empty to use the provider. Use a relay on your network to keep '
+      'this kiosk offline.',
+  category: 'Voice Satellite',
+  subpage: 'Realtime',
+  section: 'Providers',
+  placeholder: 'Provider default',
+  dependsOn: 'voice.enabled',
+);
+
+/// What Vercel's last successful Save & Validate checked: a hash of
+/// its endpoint and key. The Assistant selects offer it only while that
+/// still matches. Per device: each kiosk reaches the provider on its own.
+const voiceRealtimeVercelValidated = SettingDef<String>(
+  key: 'voice.realtime_vercel_validated',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Realtime connection validated',
+  description: '',
+  category: 'Voice Satellite',
+  hidden: true,
+  perDevice: true,
+);
+
 /// The settings each provider's Configure dialog holds, by provider id.
 /// Neither UI draws them as rows: the first one's place in the Providers
 /// group takes the provider's row, the others add nothing.
@@ -7937,6 +8428,13 @@ const realtimeProviderSettings = <String, List<SettingDef<String>>>{
     voiceRealtimeGeminiVoice,
     voiceRealtimeGeminiEndpoint,
     voiceRealtimeGeminiReasoning,
+  ],
+  'vercel': [
+    voiceRealtimeVercelApiKey,
+    voiceRealtimeVercelModel,
+    voiceRealtimeVercelVoice,
+    voiceRealtimeVercelEndpoint,
+    voiceRealtimeVercelReasoning,
   ],
 };
 
@@ -8117,8 +8615,8 @@ const groundControlEnabled = SettingDef<bool>(
   defaultValue: false,
   title: 'Enable Ground Control',
   description:
-      'Connect to Kiosk Satellite Ground Control, which runs Voice Match on '
-      'a capable machine.',
+      'Connect to Kiosk Satellite Ground Control, which runs Voice Match and '
+      'Vision Match on a capable machine.',
   category: 'Ground Control',
 );
 
@@ -8131,28 +8629,313 @@ const groundControlAddress = SettingDef<String>(
       'Leave empty to find Ground Control on the network. Enter one for '
       'Ground Control on another network.',
   category: 'Ground Control',
-  section: 'Connection',
   placeholder: '192.168.1.10:10900',
   dependsOn: 'ground_control.enabled',
 );
 
-/// Ground Control's features, each a row under Features that opens its page:
-/// Voice Match lives under Voice Satellite. Vision Match, coming soon,
-/// is a row of its own under this one (GroundControlComingSoonRow, and
-/// ground_control.js on the remote).
-const groundControlVoiceMatch = SettingDef<bool>(
-  key: 'ground_control.voice_match',
+// Ground Control's feature pages, Voice Match and Vision Match, follow
+// Connection on its page.
+
+// Vision Match, with Ground Control: the camera's face and hand looks run on
+// Ground Control instead of this device, each feature by its own switch. The
+// camera and motion detection stay here, and motion still decides when a
+// frame is worth sending. A feature on Ground Control waits for it when it
+// doesn't answer: the models on this device stand in only with it off.
+
+const visionMatchEnabled = SettingDef<bool>(
+  key: 'vision_match.enabled',
   type: SettingType.boolean,
   defaultValue: false,
-  title: 'Voice Match',
-  description: 'Speaker recognition, other voices removal and enrollment.',
+  title: 'Enable Vision Match',
+  description:
+      'Face Detection, Hand Gestures and Face Recognition. Needs Ground '
+      'Control.',
   category: 'Ground Control',
-  section: 'Features',
-  linksTo: 'voice_match.enabled',
+  subpage: 'Vision Match',
+  dependsOn: 'camera.enabled',
+  alsoDependsOn: 'ground_control.enabled',
 );
 
-// Voice Match: Ground Control tells who is talking and when someone else (a
-// TV) starts, so a turn ends at the speaker's last word.
+/// Dismiss and Postpone on face, on Ground Control.
+const visionMatchFaceDetection = SettingDef<bool>(
+  key: 'vision_match.face_detection',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Enable Face Detection',
+  description:
+      'Run face detection on Ground Control. Disable to run on-device.',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Face Detection',
+  dependsOn: 'vision_match.enabled',
+);
+
+/// Vision Match > Face Detection > Presence sensors: the Presence and
+/// Looking at the kiosk binary sensors in Home Assistant, from Ground
+/// Control's face looks (VisionPresence). Off by default: with it on the
+/// camera stays bound and faces are looked for after motion with the screen
+/// off too.
+const visionMatchPresenceSensors = SettingDef<bool>(
+  key: 'vision_match.presence_sensors',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Presence sensors',
+  description:
+      'Add the Presence and Looking at the kiosk sensors to Home Assistant. '
+      'The camera stays on and faces are checked whenever something moves, '
+      'even with the screen off.',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Face Detection',
+  dependsOn: 'vision_match.enabled',
+  alsoDependsOn: 'vision_match.face_detection',
+);
+
+/// Who is looking at the kiosk, from the faces enrolled on Ground Control,
+/// in the Face sensor. Needs Face Detection on Ground Control: its looks are
+/// what Ground Control recognizes.
+const visionMatchFaceRecognition = SettingDef<bool>(
+  key: 'vision_match.face_recognition',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Enable Face Recognition',
+  description:
+      'Recognize who is looking at the kiosk and show it in the Face sensor. '
+      'Needs Face Detection on Ground Control.',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Face Recognition',
+  dependsOn: 'vision_match.enabled',
+  alsoDependsOn: 'vision_match.face_detection',
+);
+
+/// Confirm voices with faces: a voice under the recognition threshold is
+/// taken for the person Face Recognition sees at the kiosk, when they are
+/// also the closest voiceprint. Off by default: a guest talking while
+/// someone enrolled stands at the kiosk can then be taken for them now and
+/// then.
+const visionMatchFaceConfirmsVoice = SettingDef<bool>(
+  key: 'vision_match.face_confirms_voice',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Confirm voices with faces',
+  description:
+      "Accept a close voice match when the same person's face is recognized "
+      'at the kiosk. Only the person with the closest voiceprint can be '
+      'matched this way.',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Face Recognition',
+  dependsOn: 'vision_match.face_recognition',
+  alsoDependsOn: 'voice_match.enabled',
+);
+
+/// Vision Match > Recognition cards: a card with the person's picture and
+/// name when someone arrives at the kiosk (RecognitionCards). Shown again
+/// for the same person after [recognitionArrivalAway] away.
+const visionMatchShowArrivals = SettingDef<bool>(
+  key: 'vision_match.show_arrivals',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Show arrivals',
+  description:
+      "Show a card with the person's picture and name when someone is "
+      'recognized at the kiosk. It shows again for the same person after they '
+      'have been away for a minute.',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Recognition cards',
+  dependsOn: 'vision_match.face_recognition',
+);
+
+/// A small card each time a recognized face lets something through: the
+/// kiosk PIN skipped, Lockdown Mode turned off, a voice confirmed.
+const visionMatchShowActions = SettingDef<bool>(
+  key: 'vision_match.show_actions',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Show face actions',
+  description:
+      'Show a small card each time something on the kiosk changes because a '
+      'face was recognized.',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Recognition cards',
+  dependsOn: 'vision_match.face_recognition',
+);
+
+/// The corner both cards show in. While the camera preview shows, they show
+/// beside it in the preview's corner instead.
+const visionMatchCardPosition = SettingDef<String>(
+  key: 'vision_match.card_position',
+  type: SettingType.select,
+  defaultValue: 'bottom_left',
+  title: 'Card position',
+  description:
+      'The corner of the screen where both cards show. While the camera '
+      'preview shows, they show next to it.',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Recognition cards',
+  options: cornerOptions,
+  optionLabels: cornerLabels,
+  dependsOn: 'vision_match.face_recognition',
+);
+
+/// How long someone has to be out of view before their arrival card shows
+/// again.
+const recognitionArrivalAway = Duration(minutes: 1);
+
+/// Vision Match > Used in other settings: rows to the settings outside
+/// Ground Control that react to Face Recognition, with their value.
+const visionMatchLinkUsersSwitch = SettingDef<String>(
+  key: 'vision_match.link_users_switch',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Switch profile with Vision Match',
+  description: 'Users & Roles > This Kiosk',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Used in other settings',
+  dependsOn: 'vision_match.face_recognition',
+  linksTo: 'users.vision_switch',
+);
+
+const visionMatchLinkFaceWho = SettingDef<String>(
+  key: 'vision_match.link_face_who',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Detect faces',
+  description: 'Screensaver > Face Detection > Ground Control Vision Match',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Used in other settings',
+  dependsOn: 'vision_match.face_recognition',
+  linksTo: 'screensaver.face_who',
+);
+
+const visionMatchLinkScreensaverLock = SettingDef<String>(
+  key: 'vision_match.link_screensaver_lock',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Only allowed users dismiss it',
+  description: 'Screensaver > Face Detection > Ground Control Vision Match',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Used in other settings',
+  dependsOn: 'vision_match.face_recognition',
+  linksTo: 'screensaver.face_lock',
+);
+
+const visionMatchLinkFaceDarkLooks = SettingDef<String>(
+  key: 'vision_match.link_face_dark_looks',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Look for faces in the dark',
+  description: 'Screensaver > Face Detection > Ground Control Vision Match',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Used in other settings',
+  dependsOn: 'vision_match.face_detection',
+  linksTo: 'screensaver.face_dark_looks',
+);
+
+const visionMatchLinkFaceLight = SettingDef<String>(
+  key: 'vision_match.link_face_light',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Face light',
+  description: 'Screensaver > Face Detection > Ground Control Vision Match',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Used in other settings',
+  dependsOn: 'vision_match.face_recognition',
+  linksTo: 'screensaver.face_light',
+);
+
+const visionMatchLinkKioskPin = SettingDef<String>(
+  key: 'vision_match.link_kiosk_pin',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Skip PIN when an admin is recognized',
+  description: 'Kiosk Mode > Ground Control Vision Match',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Used in other settings',
+  dependsOn: 'vision_match.face_recognition',
+  linksTo: 'kiosk.face_skip_pin',
+);
+
+const visionMatchLinkLockdownDisable = SettingDef<String>(
+  key: 'vision_match.link_lockdown_disable',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Disable Lockdown Mode for allowed users',
+  description: 'Lockdown Mode > Ground Control Vision Match',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Used in other settings',
+  dependsOn: 'vision_match.face_recognition',
+  linksTo: 'lockdown.face_disable',
+);
+
+const visionMatchLinkLockdownRelock = SettingDef<String>(
+  key: 'vision_match.link_lockdown_relock',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Turn Lockdown Mode back on',
+  description: 'Lockdown Mode > Ground Control Vision Match',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Used in other settings',
+  dependsOn: 'vision_match.face_recognition',
+  linksTo: 'lockdown.face_relock',
+);
+
+const visionMatchLinkCalendarFocus = SettingDef<String>(
+  key: 'vision_match.link_calendar_focus',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Focus on who is at the kiosk',
+  description: 'Calendar > Ground Control Vision Match',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Used in other settings',
+  dependsOn: 'vision_match.face_recognition',
+  linksTo: 'calendar.face_focus',
+);
+
+const visionMatchLinkTodoFocus = SettingDef<String>(
+  key: 'vision_match.link_todo_focus',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Focus on who is at the kiosk',
+  description: 'To-do > Ground Control Vision Match',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Used in other settings',
+  dependsOn: 'vision_match.face_recognition',
+  linksTo: 'todo.face_focus',
+);
+
+/// Show fingers gestures, on Ground Control.
+const visionMatchHandGestures = SettingDef<bool>(
+  key: 'vision_match.hand_gestures',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Enable Hand Gestures',
+  description:
+      'Run palm and fingers gestures detection on Ground Control. Disable to '
+      'run on-device.',
+  category: 'Ground Control',
+  subpage: 'Vision Match',
+  section: 'Hand Gestures',
+  dependsOn: 'vision_match.enabled',
+);
+
+// Voice Match, with Ground Control: Recognition (who is talking), Trimming
+// (other voices cut out between the user's words, and the command ends when
+// they stop) and Isolation (other voices removed under their words too).
 
 const voiceMatchEnabled = SettingDef<bool>(
   key: 'voice_match.enabled',
@@ -8160,111 +8943,49 @@ const voiceMatchEnabled = SettingDef<bool>(
   defaultValue: false,
   title: 'Enable Voice Match',
   description:
-      'Recognize who is talking and stop listening when someone else takes '
-      'over. Needs Ground Control.',
-  category: 'Voice Satellite',
-  subpage: 'Ground Control Voice Match',
+      'Who is talking, and only their voice in the command. Needs Ground '
+      'Control.',
+  category: 'Ground Control',
+  subpage: 'Voice Match',
   dependsOn: 'voice.enabled',
   alsoDependsOn: 'ground_control.enabled',
 );
 
-/// Who this kiosk answers: anyone, or only the people chosen in
-/// [voiceMatchPeople].
+/// Who this kiosk answers: anyone, or only users allowed on this kiosk under
+/// Settings > Users & Roles.
 const voiceMatchPolicy = SettingDef<String>(
   key: 'voice_match.policy',
   type: SettingType.select,
   defaultValue: 'anyone',
   title: 'Answer',
-  description: 'Chosen people ignores the TV, guests and everyone else.',
-  category: 'Voice Satellite',
-  subpage: 'Ground Control Voice Match',
-  section: 'Listening',
-  options: ['anyone', 'people'],
-  optionLabels: {'anyone': 'Anyone', 'people': 'Chosen people'},
-  dependsOn: 'voice_match.enabled',
-);
-
-/// The people this kiosk answers with [voiceMatchPolicy] on Chosen people,
-/// as a JSON list of `{id, name}`: the name keeps a pick readable while
-/// Ground Control is away. Nobody chosen answers anyone enrolled.
-const voiceMatchPeople = SettingDef<String>(
-  key: 'voice_match.people',
-  type: SettingType.string,
-  defaultValue: '[]',
-  title: 'People',
   description:
-      'Who this kiosk answers. With nobody chosen, it answers anyone '
-      'enrolled.',
-  category: 'Voice Satellite',
-  subpage: 'Ground Control Voice Match',
-  section: 'Listening',
-  dependsOn: 'voice_match.policy',
-  dependsOnValue: 'people',
-  normalizer: normalizeVoiceMatchPeople,
-);
-
-/// One person picked in [voiceMatchPeople].
-typedef VoiceMatchPick = ({String id, String name});
-
-/// [voiceMatchPeople] read back, in order, each person once. Empty for a
-/// value that does not parse.
-List<VoiceMatchPick> decodeVoiceMatchPeople(String value) {
-  try {
-    final decoded = jsonDecode(value);
-    if (decoded is! List) return const [];
-    final seen = <String>{};
-    return [
-      for (final p in decoded)
-        if (p is Map && p['id'] is String && (p['id'] as String).isNotEmpty)
-          if (seen.add(p['id'] as String))
-            (
-              id: p['id'] as String,
-              name: p['name'] is String ? p['name'] as String : '',
-            ),
-    ];
-  } catch (_) {
-    return const [];
-  }
-}
-
-String encodeVoiceMatchPeople(List<VoiceMatchPick> people) => jsonEncode([
-  for (final p in people) {'id': p.id, 'name': p.name},
-]);
-
-/// Stores [voiceMatchPeople] as a clean list, so a hand-written API value
-/// that is not one reads as nobody chosen.
-Object normalizeVoiceMatchPeople(Object value) => encodeVoiceMatchPeople(
-  decodeVoiceMatchPeople(value is String ? value : ''),
+      'Choose who can use voice commands on this kiosk. Restricting to allowed '
+      'users ignores the TV and unrecognized voices.',
+  category: 'Ground Control',
+  subpage: 'Voice Match',
+  section: 'Recognition',
+  options: ['anyone', 'allowed'],
+  optionLabels: {
+    'anyone': 'Anyone',
+    'allowed': 'Allowed users on this kiosk',
+  },
+  normalizer: normalizeAllowedUsersOption,
+  dependsOn: 'voice_match.enabled',
 );
 
 const voiceMatchRejected = SettingDef<String>(
   key: 'voice_match.rejected',
   type: SettingType.select,
   defaultValue: 'quiet',
-  title: 'Voice not chosen',
+  title: 'Voice not allowed',
   description: 'What happens when someone else says the wake word.',
-  category: 'Voice Satellite',
-  subpage: 'Ground Control Voice Match',
-  section: 'Listening',
+  category: 'Ground Control',
+  subpage: 'Voice Match',
+  section: 'Recognition',
   options: ['quiet', 'chime'],
   optionLabels: {'quiet': 'Stay quiet', 'chime': 'Play the error chime'},
   dependsOn: 'voice_match.policy',
-  dependsOnValue: 'people',
-);
-
-const voiceMatchEndOnOtherVoice = SettingDef<bool>(
-  key: 'voice_match.end_on_other_voice',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Leave other voices out',
-  description:
-      'Home Assistant and the realtime assistant hear only the person who '
-      'said the wake word, and the command ends when they stop, even with '
-      'the TV on.',
-  category: 'Voice Satellite',
-  subpage: 'Ground Control Voice Match',
-  section: 'Listening',
-  dependsOn: 'voice_match.enabled',
+  dependsOnValue: 'allowed',
 );
 
 /// A Speaker text sensor on this kiosk's ESPHome device, for automations
@@ -8277,9 +8998,9 @@ const voiceMatchSpeakerSensor = SettingDef<bool>(
   description:
       'Adds a Speaker sensor to this kiosk in Home Assistant, for automations '
       'and agent instructions.',
-  category: 'Voice Satellite',
-  subpage: 'Ground Control Voice Match',
-  section: 'Speaker',
+  category: 'Ground Control',
+  subpage: 'Voice Match',
+  section: 'Recognition',
   dependsOn: 'voice_match.enabled',
 );
 
@@ -8289,12 +9010,11 @@ const voiceMatchShowSpeaker = SettingDef<bool>(
   defaultValue: true,
   title: 'Show who is talking',
   description:
-      "The speaker's name before the command on the voice overlay, in their "
-      'color. On a device with a light ring, the listening arc takes the '
-      'color.',
-  category: 'Voice Satellite',
-  subpage: 'Ground Control Voice Match',
-  section: 'Speaker',
+      'Shows the person talking on the voice overlay, in their color. On a '
+      'device with a light ring, the listening arc takes the color.',
+  category: 'Ground Control',
+  subpage: 'Voice Match',
+  section: 'Recognition',
   dependsOn: 'voice_match.enabled',
 );
 
@@ -8307,10 +9027,64 @@ const voiceMatchAllowEnroll = SettingDef<bool>(
       "Lets the Ground Control app record a person's voice with this kiosk's "
       'microphone. The kiosk shows the text to read, or the light ring '
       'shows the progress.',
-  category: 'Voice Satellite',
-  subpage: 'Ground Control Voice Match',
-  section: 'Speaker',
+  category: 'Ground Control',
+  subpage: 'Voice Match',
+  section: 'Recognition',
   dependsOn: 'voice_match.enabled',
+);
+
+/// Trimming: in follow mode Ground Control sends back only the user's
+/// speech. The key predates the name.
+const voiceMatchEndOnOtherVoice = SettingDef<bool>(
+  key: 'voice_match.end_on_other_voice',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Enable Trimming',
+  description:
+      'Other voices, like a TV or other people, are cut out between the '
+      'words of the person who said the wake word, and the command ends '
+      'when they stop.',
+  category: 'Ground Control',
+  subpage: 'Voice Match',
+  section: 'Trimming',
+  dependsOn: 'voice_match.enabled',
+);
+
+/// The Wake Word Aligner: with Talk right after the wake word on, Ground
+/// Control leaves the end of the wake word out of the command, when the
+/// Wake Word Aligner is on in its own settings too. Sent with each Trimming
+/// session as `wake_word_aligner`.
+const voiceMatchWakeWordAligner = SettingDef<bool>(
+  key: 'voice_match.wake_word_aligner',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Enable Wake Word Aligner',
+  description:
+      'The end of the wake word, like the "xa" of "Alexa", is left out of '
+      'the command. Needs the Wake Word Aligner on in Ground Control.',
+  category: 'Ground Control',
+  subpage: 'Voice Match',
+  section: 'Wake Word Aligner',
+  dependsOn: 'voice_match.end_on_other_voice',
+  alsoDependsOn: 'voice.seamless_wake',
+);
+
+/// Isolation: Ground Control also removes other voices under the user's
+/// words, when Isolation is on in its own settings too. Sent with each
+/// Trimming session as `isolation`.
+const voiceMatchIsolation = SettingDef<bool>(
+  key: 'voice_match.isolation',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Enable Isolation',
+  description:
+      'Other voices talking over the words of the person who said the wake '
+      'word are removed too. The command waits for it once they stop. Needs '
+      'Isolation on in Ground Control.',
+  category: 'Ground Control',
+  subpage: 'Voice Match',
+  section: 'Isolation',
+  dependsOn: 'voice_match.end_on_other_voice',
 );
 
 /// The mirrored selects by the key the kiosk's device gives each one.
@@ -8477,6 +9251,7 @@ bool isPluginVoiceSkin(Object? value) =>
 
 const _voiceSkins = [
   'kiosk-satellite',
+  'aurora',
   'default',
   'google-home',
   'home-assistant',
@@ -8494,6 +9269,7 @@ const _voiceSkins = [
 
 const _voiceSkinLabels = {
   'kiosk-satellite': 'Kiosk Satellite',
+  'aurora': 'Aurora',
   'default': 'Default',
   'google-home': 'Google Home',
   'home-assistant': 'Home Assistant',
@@ -8631,6 +9407,38 @@ const voiceReactiveBar = SettingDef<bool>(
   dependsOn: 'voice.enabled',
 );
 
+/// Appearance > Ground Control Voice Match: what the overlay shows of the
+/// person talking while Show who is talking ([voiceMatchShowSpeaker]) is on.
+const voiceShowSpeakerName = SettingDef<bool>(
+  key: 'voice.show_speaker_name',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Show speaker name',
+  description: 'The name of the person talking before their command.',
+  category: 'Voice Satellite',
+  subpage: 'Appearance',
+  section: 'Ground Control Voice Match',
+  dependsOn: 'voice.enabled',
+  alsoDependsOn: 'voice_match.show_speaker',
+  groundControl: 'voice',
+);
+
+const voiceShowSpeakerPicture = SettingDef<bool>(
+  key: 'voice.show_speaker_picture',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Show speaker profile picture',
+  description:
+      'Their Home Assistant picture or their initial, with a border in their '
+      'color.',
+  category: 'Voice Satellite',
+  subpage: 'Appearance',
+  section: 'Ground Control Voice Match',
+  dependsOn: 'voice.enabled',
+  alsoDependsOn: 'voice_match.show_speaker',
+  groundControl: 'voice',
+);
+
 const voiceShowCommand = SettingDef<bool>(
   key: 'voice.show_command',
   type: SettingType.boolean,
@@ -8729,6 +9537,89 @@ const voiceAnnouncementLinger = SettingDef<num>(
   dependsOn: 'voice.enabled',
 );
 
+/// Companion screen mode: this kiosk stops being a voice satellite and
+/// shows the voice sessions of the kiosk that invited it instead. No
+/// microphone, no wake word and no Assist satellite in Home Assistant.
+///
+/// Nothing declares a dependency on it: the rows it hides are hidden by
+/// hand on both settings UIs, so flipping it never re-renders the page.
+const voiceCompanionMode = SettingDef<bool>(
+  key: 'voice.companion_mode',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Enable companion screen mode',
+  description:
+      'Display Voice Satellite sessions of another kiosk on this screen '
+      'instead of running Voice Satellite here.',
+  category: 'Voice Satellite',
+  subpage: 'Companion screens',
+  dependsOn: 'voice.enabled',
+  perDevice: true,
+);
+
+/// The Voice Satellite settings a companion screen hides: the kiosk whose
+/// session it is decides them. Everything else a companion screen hides is
+/// a whole page or a row of the Voice Satellite page, by hand on both UIs.
+const companionHiddenSettings = {
+  'voice.answer_linger',
+  'voice.results_linger',
+  'voice.announcement_linger',
+};
+
+/// Every companion screen setting. All of it belongs to the device: Fleet
+/// never syncs it and a clone of the kiosk does not take it along.
+const companionSettings = {
+  'voice.companion_mode',
+  'voice.companion_of',
+  'voice.companion_invite',
+  'voice.companion_screens',
+};
+
+/// The kiosk this companion screen shows, JSON `{id, name, address, port,
+/// tls, nonce, at}`; empty for none. The nonce of the accepted invitation
+/// is what the stream presents to it.
+const voiceCompanionOf = SettingDef<String>(
+  key: 'voice.companion_of',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Companion of',
+  description: 'Internal: the kiosk this companion screen shows.',
+  category: 'Voice Satellite',
+  hidden: true,
+  perDevice: true,
+  secret: true,
+);
+
+/// The invitation waiting on this companion screen, JSON `{nonce, from:
+/// {id, name, address, port, tls}, at, status}`: pending until answered,
+/// then accepted or declined until the inviting kiosk has read the answer.
+const voiceCompanionInvite = SettingDef<String>(
+  key: 'voice.companion_invite',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Companion screen invitation',
+  description: 'Internal: the invitation waiting for an answer.',
+  category: 'Voice Satellite',
+  hidden: true,
+  perDevice: true,
+  secret: true,
+);
+
+/// The companion screens of this kiosk, JSON list of `{id, name, address,
+/// port, tls, nonce, status, addedAt}` with status `pending`, `accepted`,
+/// `declined` or `left`.
+const voiceCompanionScreens = SettingDef<String>(
+  key: 'voice.companion_screens',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Companion screens',
+  description: 'Internal: the kiosks that show this one\'s voice sessions.',
+  category: 'Voice Satellite',
+  hidden: true,
+  perDevice: true,
+  secret: true,
+);
+
 /// The master switch for timers on this kiosk. Off, the ESPHome voice
 /// assistant stops offering timers, so Home Assistant's timer intents and
 /// its LLM timer tools leave this kiosk to your own setup (issue #1508).
@@ -8744,17 +9635,41 @@ const timersEnabled = SettingDef<bool>(
   category: 'Timers',
 );
 
-const voiceTimerPills = SettingDef<bool>(
-  key: 'voice.timer_pills',
-  type: SettingType.boolean,
-  defaultValue: false,
-  title: 'Show timers as pills',
+/// The picks of [timersDisplay].
+const timersDisplayView = 'view';
+const timersDisplayPills = 'pills';
+const timersDisplayNone = 'none';
+
+/// How timers show on this kiosk: the full screen Timers view that opens by
+/// itself, the floating pills or Audio only, which draws nothing (issue
+/// #1808). With Audio only, a timer still runs, rings and answers to the
+/// stop word, and the Timers view still opens by hand. That is for a dashboard that draws the timers
+/// itself through the JS API. It replaced the Show timers as pills switch:
+/// [SettingsManager] rewrites a stored or imported switch to the matching
+/// pick.
+const timersDisplay = SettingDef<String>(
+  key: 'timers.display',
+  type: SettingType.select,
+  defaultValue: timersDisplayView,
+  title: 'Show timers as',
   description:
-      'Timers float over the screen instead of opening the full screen view.',
+      'How timers show on screen. With Audio only, they ring and show '
+      'nothing.',
   category: 'Timers',
-  section: 'Pills',
+  options: [timersDisplayView, timersDisplayPills, timersDisplayNone],
+  optionLabels: {
+    timersDisplayView: 'Full screen view',
+    timersDisplayPills: 'Pills',
+    timersDisplayNone: 'Audio only',
+  },
   dependsOn: 'timers.enabled',
 );
+
+/// The Show timers as pills switch [timersDisplay] replaced, as the pick
+/// it stands for.
+const timersRetiredPillsKey = 'voice.timer_pills';
+String timersDisplayFromSwitch(bool pills) =>
+    pills ? timersDisplayPills : timersDisplayView;
 
 const voiceTimerNameInPill = SettingDef<bool>(
   key: 'voice.timer_name_in_pill',
@@ -8763,8 +9678,9 @@ const voiceTimerNameInPill = SettingDef<bool>(
   title: 'Show the timer name',
   description: 'The name beside the time in a pill.',
   category: 'Timers',
-  section: 'Pills',
-  dependsOn: 'voice.timer_pills',
+  subpage: 'Pills',
+  dependsOn: 'timers.display',
+  dependsOnValue: timersDisplayPills,
   alsoDependsOn: 'voice.enabled',
 );
 
@@ -8777,12 +9693,13 @@ const voiceTimerPillScale = SettingDef<num>(
   title: 'Timer pill scale',
   description: 'The size of the timer pills.',
   category: 'Timers',
-  section: 'Pills',
+  subpage: 'Pills',
   min: 50,
   max: 300,
   step: 5,
   unit: '%',
-  dependsOn: 'voice.timer_pills',
+  dependsOn: 'timers.display',
+  dependsOnValue: timersDisplayPills,
 );
 
 const voiceTimerAlertPill = SettingDef<bool>(
@@ -8792,8 +9709,9 @@ const voiceTimerAlertPill = SettingDef<bool>(
   title: 'Show finished timer pills',
   description: 'Tap the pill to stop the alert.',
   category: 'Timers',
-  section: 'Pills',
-  dependsOn: 'voice.timer_pills',
+  subpage: 'Pills',
+  dependsOn: 'timers.display',
+  dependsOnValue: timersDisplayPills,
   alsoDependsOn: 'voice.enabled',
 );
 
@@ -8804,6 +9722,7 @@ const voiceMuteTimers = SettingDef<bool>(
   title: 'Mute timer alerts',
   description: 'Show the alert without the sound.',
   category: 'Timers',
+  subpage: 'When a timer ends',
   section: 'When a timer ends',
   dependsOn: 'voice.enabled',
   alsoDependsOn: 'timers.enabled',
@@ -8811,9 +9730,20 @@ const voiceMuteTimers = SettingDef<bool>(
 
 /// The choices of Silence after and Dismiss after, in seconds. 0 never
 /// does it.
-const _timerAlertLimits = ['0', '30', '60', '120', '300', '600', '900', '1800'];
+const _timerAlertLimits = [
+  '0',
+  '15',
+  '30',
+  '60',
+  '120',
+  '300',
+  '600',
+  '900',
+  '1800',
+];
 const _timerAlertLimitLabels = {
   '0': 'Never',
+  '15': '15 seconds',
   '30': '30 seconds',
   '60': '1 minute',
   '120': '2 minutes',
@@ -8833,6 +9763,7 @@ const timersSilenceAfter = SettingDef<String>(
   title: 'Silence after',
   description: 'The finished timer stays on screen until it is dismissed.',
   category: 'Timers',
+  subpage: 'When a timer ends',
   section: 'When a timer ends',
   dependsOn: 'timers.enabled',
   options: _timerAlertLimits,
@@ -8849,6 +9780,7 @@ const timersDismissAfter = SettingDef<String>(
   title: 'Dismiss after',
   description: 'Clears a finished timer as if Dismiss was tapped.',
   category: 'Timers',
+  subpage: 'When a timer ends',
   section: 'When a timer ends',
   dependsOn: 'timers.enabled',
   options: _timerAlertLimits,
@@ -8862,7 +9794,7 @@ const voiceTimerNameOnAlert = SettingDef<bool>(
   title: 'Show the name on the alert',
   description: 'The timer name under the alert.',
   category: 'Timers',
-  section: 'Pills',
+  subpage: 'Pills',
   dependsOn: 'voice.timer_alert_pill',
 );
 
@@ -8873,6 +9805,7 @@ const voiceTimerSpeak = SettingDef<bool>(
   title: 'Speak when a timer ends',
   description: 'Say a phrase between the alert sounds.',
   category: 'Timers',
+  subpage: 'When a timer ends',
   section: 'When a timer ends',
   dependsOn: 'voice.enabled',
   alsoDependsOn: 'timers.enabled',
@@ -8885,6 +9818,7 @@ const voiceTimerPhrase = SettingDef<String>(
   title: 'Phrase',
   description: 'Spoken for a timer without a name.',
   category: 'Timers',
+  subpage: 'When a timer ends',
   section: 'When a timer ends',
   dependsOn: 'voice.timer_speak',
 );
@@ -8896,13 +9830,15 @@ const voiceTimerNamedPhrase = SettingDef<String>(
   title: 'Phrase for named timers',
   description: '{name} is replaced with the timer name.',
   category: 'Timers',
+  subpage: 'When a timer ends',
   section: 'When a timer ends',
   dependsOn: 'voice.timer_speak',
 );
 
 /// Whether a timer that starts opens the full screen timers view. Off, the
-/// view waits for the near completion mark or the finish. The pills never
-/// leave the screen, so the row goes with them on.
+/// view waits for the near completion mark or the finish. The view opens
+/// by itself only with Show timers as on Full screen view, so the row shows
+/// with that pick alone.
 const timersShowOnStart = SettingDef<bool>(
   key: 'timers.show_on_start',
   type: SettingType.boolean,
@@ -8910,14 +9846,15 @@ const timersShowOnStart = SettingDef<bool>(
   title: 'Show Timers view when a timer starts',
   description: 'Open the Timers view each time a timer is started.',
   category: 'Timers',
-  dependsOn: 'voice.timer_pills',
-  dependsOnValue: false,
+  subpage: 'Full screen view',
+  dependsOn: 'timers.display',
+  dependsOnValue: timersDisplayView,
 );
 
 /// Show Timers view when near completion: how long before a running timer
 /// ends the full screen timers view comes back, for someone who closed it
-/// or moved to another view after the timer started. The pills never leave
-/// the screen, so the row goes with them on.
+/// or moved to another view after the timer started. The row shows only
+/// with Show timers as on Full screen view.
 const timersShowBeforeEnd = SettingDef<num>(
   key: 'timers.show_before_end',
   type: SettingType.number,
@@ -8925,18 +9862,19 @@ const timersShowBeforeEnd = SettingDef<num>(
   title: 'Show Timers view when near completion',
   description: 'How long before a timer ends the Timers view opens.',
   category: 'Timers',
+  subpage: 'Full screen view',
   min: 30,
   max: 300,
   step: 30,
   unit: 's',
-  dependsOn: 'voice.timer_pills',
-  dependsOnValue: false,
+  dependsOn: 'timers.display',
+  dependsOnValue: timersDisplayView,
 );
 
 /// Keeps the screensaver from starting while the timers view is open with
 /// a running timer on it. Off, only a timer near its end or finished holds
-/// the screensaver. The pills never leave the screen, so the row goes with
-/// them on.
+/// the screensaver. The row shows only with Show timers as on Full screen
+/// view.
 const timersPauseScreensaver = SettingDef<bool>(
   key: 'timers.pause_screensaver',
   type: SettingType.boolean,
@@ -8946,8 +9884,29 @@ const timersPauseScreensaver = SettingDef<bool>(
       'Keep the screensaver from starting while the Timers view shows a '
       'running timer.',
   category: 'Timers',
-  dependsOn: 'voice.timer_pills',
-  dependsOnValue: false,
+  subpage: 'Full screen view',
+  dependsOn: 'timers.display',
+  dependsOnValue: timersDisplayView,
+);
+
+/// The size of the names, buttons and other timers in the full screen
+/// Timers view (issue #1544). The time of the first timer takes the room
+/// they leave. On a small screen the view grows them only as far as the
+/// room allows, so the time stays large and nothing overlaps. Unlike the
+/// rows above, it applies with every Show timers as pick: the view still
+/// opens from the menu, a gesture or Compass.
+const timersViewScale = SettingDef<num>(
+  key: 'timers.view_scale',
+  type: SettingType.number,
+  defaultValue: 100,
+  title: 'Timers view scale',
+  description: 'The size of the timer names and buttons in the Timers view.',
+  category: 'Timers',
+  min: 75,
+  max: 200,
+  step: 5,
+  unit: '%',
+  dependsOn: 'timers.enabled',
 );
 
 /// The kiosk menu's Timers row: a link to Drawer menu items, which decides
@@ -8956,8 +9915,8 @@ const timersMenu = SettingDef<bool>(
   key: 'timers.menu',
   type: SettingType.boolean,
   defaultValue: true,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Timers',
   dependsOn: 'timers.enabled',
   linksTo: 'ui.drawer_items',
@@ -8973,6 +9932,7 @@ const timersTtsEngine = SettingDef<String>(
   title: 'Text to speech engine',
   description: 'The Home Assistant text to speech entity that speaks timers.',
   category: 'Timers',
+  subpage: 'When a timer ends',
   section: 'Text to Speech',
   dependsOn: 'voice.timer_speak',
   placeholder: 'First available',
@@ -8986,6 +9946,7 @@ const timersTtsLanguage = SettingDef<String>(
   title: 'Language',
   description: 'The language timers are spoken in.',
   category: 'Timers',
+  subpage: 'When a timer ends',
   section: 'Text to Speech',
   dependsOn: 'timers.tts_engine',
   dependsOnValue: {'ne': ''},
@@ -9000,6 +9961,7 @@ const timersTtsVoice = SettingDef<String>(
   title: 'Voice',
   description: 'The voice that speaks timers.',
   category: 'Timers',
+  subpage: 'When a timer ends',
   section: 'Text to Speech',
   dependsOn: 'timers.tts_engine',
   dependsOnValue: {'ne': ''},
@@ -9014,6 +9976,7 @@ const voiceTimersShare = SettingDef<bool>(
   title: 'Share timers',
   description: 'Timers started on this kiosk also run on the kiosks you pick.',
   category: 'Timers',
+  subpage: 'Shared timers',
   section: 'Shared timers',
   dependsOn: 'voice.enabled',
   alsoDependsOn: 'timers.enabled',
@@ -9029,6 +9992,7 @@ const voiceTimersShareWith = SettingDef<String>(
   title: 'Share with',
   description: 'The kiosks that show and ring the timers of this one.',
   category: 'Timers',
+  subpage: 'Shared timers',
   section: 'Shared timers',
   dependsOn: 'voice.timers_share',
   perDevice: true,
@@ -9041,6 +10005,7 @@ const voiceTimersReceive = SettingDef<bool>(
   title: 'Show shared timers',
   description: 'Timers shared by other kiosks show and ring here.',
   category: 'Timers',
+  subpage: 'Shared timers',
   section: 'Shared timers',
   dependsOn: 'timers.enabled',
 );
@@ -9100,6 +10065,7 @@ const voiceChimeTimer = SettingDef<String>(
   title: 'Timer sound',
   description: 'Repeats when a timer finishes until you dismiss it.',
   category: 'Timers',
+  subpage: 'When a timer ends',
   section: 'When a timer ends',
   dependsOn: 'timers.enabled',
   perDevice: true,
@@ -9182,6 +10148,7 @@ const voiceChimeTimerVolume = SettingDef<num>(
   title: 'Timer sound volume',
   description: 'A share of the assistant volume.',
   category: 'Timers',
+  subpage: 'When a timer ends',
   section: 'When a timer ends',
   dependsOn: 'timers.enabled',
 );
@@ -9237,24 +10204,6 @@ const audioSpeakerDevice = SettingDef<String>(
   perDevice: true,
 );
 
-// Hidden: the pipeline delegation is negotiated transparently, exactly like
-// the wake-word handoff — a Voice Satellite that knows the API uses it, any
-// other keeps the page path, and every failure falls back at runtime. No
-// user decision exists, so no row exists. The setting stays as a remote
-// kill switch (/api/settings) so a field problem can isolate the native
-// path without downgrading the app.
-const vsNativePipeline = SettingDef<bool>(
-  key: 'vs.native_pipeline',
-  type: SettingType.boolean,
-  defaultValue: true,
-  title: 'Native voice pipeline',
-  description:
-      'Voice audio goes straight from the app to Home Assistant, which '
-      'keeps speech recognition steady on slow devices.',
-  category: 'Voice Satellite',
-  hidden: true,
-);
-
 // ── Home Assistant ─────────────────────────────────────────────────────
 
 const haUrl = SettingDef<String>(
@@ -9296,21 +10245,6 @@ const haAutoLogin = SettingDef<bool>(
       'Sign in to the dashboard with the access token above instead of '
       'showing the Home Assistant login page.',
   category: 'Home Assistant',
-);
-
-// Hidden: written by the setup wizard's satellite picker. Seeded into the
-// dashboard page's localStorage (vs-satellite-entity) at document start so
-// Voice Satellite selects its assist_satellite, hydrates its server-side
-// profile and starts without any in-page setup.
-const haSatelliteEntity = SettingDef<String>(
-  key: 'ha.satellite_entity',
-  type: SettingType.string,
-  defaultValue: '',
-  title: 'Voice Satellite entity',
-  description: 'The assist_satellite this kiosk announces itself as.',
-  category: 'Home Assistant',
-  hidden: true,
-  perDevice: true,
 );
 
 // Hidden: the Custom Pages page in both settings surfaces owns this value,
@@ -9390,8 +10324,8 @@ const haKioskMenu = SettingDef<bool>(
   key: 'ha.kiosk_menu',
   type: SettingType.boolean,
   defaultValue: true,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Home Assistant',
   section: 'User Interface',
   subpage: 'User Interface',
@@ -9399,10 +10333,10 @@ const haKioskMenu = SettingDef<bool>(
 );
 
 /// Swipe navigation between the current dashboard's views (in-page script,
-/// see carousel_script.dart). The natural companion to hiding the header:
-/// on a small screen the view tabs are the last navigation left, and this
-/// gives their job to the whole screen instead. Strategy dashboards without
-/// listable views and single-view dashboards leave the script inert.
+/// see carousel_script.dart), the twin of [nativeDashboardsCarousel]. The
+/// natural companion to hiding the header: on a small screen the view tabs
+/// are the last navigation left, and this gives their job to the whole
+/// screen instead. Past the first or last view the swipe is Compass's.
 const haDashboardCarousel = SettingDef<bool>(
   key: 'ha.dashboard_carousel',
   type: SettingType.boolean,
@@ -9414,9 +10348,6 @@ const haDashboardCarousel = SettingDef<bool>(
   category: 'Home Assistant',
   section: 'User Interface',
   subpage: 'User Interface',
-  offWhen: 'nav.style',
-  offWhenValue: 'compass',
-  offNote: 'settingOffUnderCompass',
 );
 
 /// Carousel priority over gesture-handling cards (#238). By default a
@@ -9442,9 +10373,6 @@ const haCarouselOverCards = SettingDef<bool>(
   section: 'User Interface',
   subpage: 'User Interface',
   dependsOn: 'ha.dashboard_carousel',
-  offWhen: 'nav.style',
-  offWhenValue: 'compass',
-  offNote: 'settingOffUnderCompass',
 );
 
 /// Haptic feedback for the dashboard (in-page script, see
@@ -9743,11 +10671,11 @@ String? _validateRotationFadeSeconds(Object? value) {
 
 /// Return to the configured dashboard after inactivity (issue #83): the
 /// Fully Kiosk "Return to Start URL" for people who wander to a lights
-/// page and walk away. Runs its own idle clock, independent of the
-/// screensaver's; when the screensaver fires first, the return happens
-/// quietly behind it at start. Stands down entirely — and is forced off —
-/// while dashboard view rotation is on: rotation owns navigation on an
-/// idle kiosk.
+/// page and walk away. Runs its own idle clock independent of the
+/// screensaver's and keeps counting while the screensaver is up so the
+/// return happens quietly behind it once the timeout expires. Stands down
+/// and is forced off while dashboard view rotation is on, since rotation
+/// owns navigation on an idle kiosk.
 const haReturnHomeEnabled = SettingDef<bool>(
   key: 'ha.return_home_enabled',
   type: SettingType.boolean,
@@ -9821,8 +10749,8 @@ const haHoldMenu = SettingDef<bool>(
   key: 'ha.hold_menu',
   type: SettingType.boolean,
   defaultValue: false,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Home Assistant',
   section: 'Hold mode',
   subpage: 'Hold mode',
@@ -9845,33 +10773,35 @@ const cameraAllowH265 = SettingDef<bool>(
   category: 'Cameras',
 );
 
-// Off by default: WebRTC is near-realtime and stays the first choice, with
-// MSE as the automatic fallback when a stream connects and decodes nothing
-// (issue #160). On, the order flips — for devices whose browser cannot do
-// WebRTC at all (Fire tablets), and for forcing MSE to test it.
-const cameraPreferMse = SettingDef<bool>(
-  key: 'camera.prefer_mse',
-  type: SettingType.boolean,
-  defaultValue: false,
-  title: 'Prefer MSE over WebRTC',
-  description:
-      'Stream Go2RTC cameras over MSE first. For devices that cannot play '
-      'WebRTC; adds a second or two of delay.',
-  category: 'Cameras',
-);
-
-// The HLS twin of the toggle above, for Home Assistant cameras that offer
-// both transports: WebRTC leads for latency, HLS is the automatic fallback.
-// On, the order flips — for devices whose WebRTC cannot play these streams,
-// and for forcing HLS to test it.
+// Off by default: WebRTC is near realtime and stays the first choice, with
+// HLS as the automatic fallback when a stream connects and decodes nothing
+// (issue #160). On, the order flips for Go2RTC cameras (Go2RTC's own HLS
+// stream) and Home Assistant cameras that offer both, for devices whose
+// WebRTC cannot play these streams and for forcing HLS to test it. It took
+// over Prefer MSE over WebRTC (camera.prefer_mse), which the settings
+// migration carries into it.
 const cameraPreferHls = SettingDef<bool>(
   key: 'camera.prefer_hls',
   type: SettingType.boolean,
   defaultValue: false,
   title: 'Prefer HLS over WebRTC',
   description:
-      'Stream Home Assistant cameras over HLS first. For devices that '
-      'cannot play WebRTC; adds a few seconds of delay.',
+      'Stream Go2RTC and Home Assistant cameras over HLS first, for devices '
+      'that cannot play WebRTC. Adds a few seconds of delay.',
+  category: 'Cameras',
+);
+
+// A live stream can take seconds to show its first frame, longer over
+// Wi-Fi (issue #1663). A still picture from each camera's snapshot source
+// fills the tile until then, and again while a dropped stream reconnects.
+// On by default: the tile is otherwise black, and each camera can turn its
+// own snapshot off.
+const cameraSnapshotWhileConnecting = SettingDef<bool>(
+  key: 'camera.snapshot_while_connecting',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Show a snapshot while connecting',
+  description: 'Show a still picture until the live stream starts.',
   category: 'Cameras',
 );
 
@@ -10002,6 +10932,81 @@ const sendspinPlayer = SettingDef<String>(
   description: 'The player of that source to show and control.',
   category: 'Sendspin',
   perDevice: true,
+);
+
+/// A TV or line-in input on a followed speaker is not music the surfaces
+/// can say anything about: no title, no art, nothing to skip. Off, the
+/// speaker reads as idle while one plays and the screensaver keeps its
+/// place. On, the card and the view name the input, for the volume. One
+/// switch for every source that follows a speaker elsewhere: a Sonos by
+/// its resource URI, read from the speaker or from Home Assistant's
+/// media_content_id, and a Music Assistant player by its active source,
+/// such as `tv`, `hdmi` or `line_in`.
+const sendspinShowInputs = SettingDef<bool>(
+  key: 'sendspin.show_inputs',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Show TV and line-in',
+  description:
+      'Show activity in the media player when eARC or line-in inputs are '
+      'active.',
+  category: 'Sendspin',
+  dependsOn: 'sendspin.player_source',
+  dependsOnValue: ['ha', 'ma', 'sonos'],
+);
+
+/// The switches [sendspinShowInputs] replaced, by the source each one
+/// was for: the Sonos page and the Music Assistant page had one apiece.
+const sendspinRetiredInputs = {
+  'sonos': 'sendspin.sonos_inputs',
+  'ma': 'sendspin.ma_inputs',
+};
+
+/// What the two retired switches say [sendspinShowInputs] is on a device
+/// following [source]: that source's own switch, or with a source that
+/// had none, on when either was. Null when they say nothing, which
+/// leaves the setting as it is.
+bool? sendspinInputsFromRetired(String source, Map<String, Object?> retired) {
+  final own = sendspinRetiredInputs[source];
+  if (own != null) return retired[own] is bool ? retired[own] as bool : null;
+  return retired.values.contains(true) ? true : null;
+}
+
+/// Whether the Now Playing volume slider, the mute button and the volume
+/// buttons act on the whole group a followed Music Assistant player plays
+/// in, the way this device's own player and a followed Sonos room do. A
+/// speaker other speakers were joined to stays a plain player in Music
+/// Assistant, so its own volume and mute reach that speaker alone.
+const sendspinMaGroupVolume = SettingDef<bool>(
+  key: 'sendspin.ma_group_volume',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Adjust the group volume',
+  description:
+      'While the followed player plays in a group, the volume slider sets '
+      "the whole group's volume. Off, only that player's.",
+  category: 'Sendspin',
+  dependsOn: 'sendspin.player_source',
+  dependsOnValue: ['ma'],
+);
+
+/// The Bluetooth input of a followed speaker (issue #1807). A phone
+/// playing music over it is worth a card, so it shows by default. A
+/// kiosk paired with the speaker it follows turns it off: every sound
+/// the kiosk makes would otherwise start the speaker's Bluetooth input
+/// and bring the player up. Off, the speaker reads as idle while its
+/// Bluetooth input plays.
+const sendspinShowBluetooth = SettingDef<bool>(
+  key: 'sendspin.show_bluetooth',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Show Bluetooth',
+  description:
+      'Show activity in the media player when the Bluetooth input is '
+      'active.',
+  category: 'Sendspin',
+  dependsOn: 'sendspin.player_source',
+  dependsOnValue: ['ha', 'ma', 'sonos'],
 );
 
 /// Music under a voice interaction. Past 10% the software echo canceller
@@ -10140,23 +11145,6 @@ const sendspinSonosGroupVolume = SettingDef<bool>(
   description:
       'While the followed room plays in a group, the volume slider sets '
       "the whole group's volume. Off, only that room's.",
-  category: 'Sendspin',
-  subpage: 'Sonos',
-  section: 'Sonos',
-);
-
-/// A TV or line-in input on a Sonos is not music the surfaces can say
-/// anything about: no title, no art, nothing to skip. Off, the followed
-/// room reads as idle while one plays and the screensaver keeps its
-/// place; on, the card and the view name the input, for the volume.
-const sendspinSonosInputs = SettingDef<bool>(
-  key: 'sendspin.sonos_inputs',
-  type: SettingType.boolean,
-  defaultValue: false,
-  title: 'Show TV and line-in',
-  description:
-      'Show activity in the media player when eARC or line-in inputs are '
-      'active.',
   category: 'Sendspin',
   subpage: 'Sonos',
   section: 'Sonos',
@@ -10395,6 +11383,26 @@ const sendspinMasterVolume = SettingDef<bool>(
   dependsOn: 'sendspin.enabled',
 );
 
+/// Whether unpaired Sendspin servers are refused playback on this device.
+/// Off by default so Music Assistant can play to the speaker without a
+/// pairing step. When turned on, only servers paired with this player's
+/// SP: token are admitted. Kept per device because pairing records belong
+/// to each device's own identity.
+const sendspinRequirePairing = SettingDef<bool>(
+  key: 'sendspin.require_pairing',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Require pairing',
+  description:
+      'Only paired Sendspin servers can play on this device. Pair the '
+      'player in Music Assistant before turning this on.',
+  category: 'Sendspin',
+  subpage: 'Sendspin Player',
+  section: 'Sendspin Player',
+  dependsOn: 'sendspin.enabled',
+  perDevice: true,
+);
+
 // ── Music Assistant (Sendspin section) ─────────────────────────────────
 // The Sendspin player speaks Music Assistant's player protocol, which
 // carries the track but nothing about it beyond title, artist and album.
@@ -10423,7 +11431,7 @@ const sendspinMaToken = SettingDef<String>(
   title: 'Auth token',
   description:
       'A long-lived token from Music Assistant (Settings, then Users). '
-      'Read access is enough for lyrics; the kiosk menu shortcut opens '
+      'Read access is enough for lyrics. The Quick Controls shortcut opens '
       'the web interface as whoever the token belongs to.',
   category: 'Sendspin',
   subpage: 'Music Assistant',
@@ -10432,23 +11440,6 @@ const sendspinMaToken = SettingDef<String>(
   // screen and keeps the token out of a configuration export unless the
   // export was explicitly asked to carry secrets.
   secret: true,
-);
-
-/// The Music Assistant follower's side of [sendspinSonosInputs]: Music
-/// Assistant names a Sonos or WiiM input as the player's active source,
-/// such as `tv`, `hdmi` or `line_in`, with the input's name for a title. Off, the followed room
-/// reads as idle while one plays, as it does on the Sonos source.
-const sendspinMaInputs = SettingDef<bool>(
-  key: 'sendspin.ma_inputs',
-  type: SettingType.boolean,
-  defaultValue: false,
-  title: 'Show TV and line-in',
-  description:
-      'Show activity in the media player when eARC or line-in inputs are '
-      'active.',
-  category: 'Sendspin',
-  subpage: 'Music Assistant',
-  section: 'Music Assistant',
 );
 
 /// The name the local player last registered with in Music Assistant —
@@ -10503,8 +11494,8 @@ const sendspinMaShortcut = SettingDef<bool>(
   key: 'sendspin.ma_shortcut',
   type: SettingType.boolean,
   defaultValue: true,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Sendspin',
   subpage: 'Music Assistant',
   section: 'Music Assistant',
@@ -10517,11 +11508,11 @@ const sendspinMaOpenFullscreen = SettingDef<bool>(
   defaultValue: false,
   title: 'Open directly to Now Playing',
   description:
-      "Open Music Assistant's full-screen player from the kiosk menu or "
+      "Open Music Assistant's full-screen player from Quick Controls or "
       'the Open Music Assistant gesture.',
   category: 'Sendspin',
   subpage: 'Music Assistant',
-  section: 'Kiosk menu',
+  section: 'Quick Controls',
 );
 
 /// A wall tablet's way back to the dashboard when whoever queued a song
@@ -10538,7 +11529,7 @@ const sendspinMaAutoClose = SettingDef<num>(
       'page for this long. Zero leaves it open until it is closed.',
   category: 'Sendspin',
   subpage: 'Music Assistant',
-  section: 'Kiosk menu',
+  section: 'Quick Controls',
   min: 0,
   max: 60,
   step: 5,
@@ -10558,10 +11549,10 @@ const sendspinMaHideClose = SettingDef<bool>(
   description:
       'The floating close button can sit on top of Music Assistant\'s own '
       'controls, like the Now Playing menu. Without it, dismiss with the '
-      "back button or by using the kiosk's drawer menu.",
+      'back button or a swipe.',
   category: 'Sendspin',
   subpage: 'Music Assistant',
-  section: 'Kiosk menu',
+  section: 'Quick Controls',
 );
 
 /// Music Assistant's own zoom level (issue #907): its layout reads
@@ -10656,8 +11647,8 @@ const sendspinPlayerShortcut = SettingDef<bool>(
   key: 'sendspin.player_shortcut',
   type: SettingType.boolean,
   defaultValue: false,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Sendspin',
   subpage: 'Floating Player',
   section: 'Floating Player',
@@ -10666,19 +11657,20 @@ const sendspinPlayerShortcut = SettingDef<bool>(
 );
 
 // ── Now Playing (Sendspin section) ─────────────────────────────────────
-// The full-screen music display that stands in for the screensaver. Its
-// own page: the rows decide what the screen does while music plays, not
-// how the player plays it.
+// The full-screen music display. It opens from Compass, the drawer, the
+// floating player and the commands with the Sendspin player on, and
+// sendspin.fullscreen also lets it stand in for the screensaver. Its own
+// page: the rows decide what the screen does while music plays, not how
+// the player plays it.
 
 const sendspinFullscreen = SettingDef<bool>(
   key: 'sendspin.fullscreen',
   type: SettingType.boolean,
   defaultValue: false,
-  title: '"Now Playing" instead of the screensaver',
+  title: 'Show Now Playing on the screensaver',
   description:
-      'While music plays, the screensaver becomes a full-screen Now '
-      'Playing view with album art. With nothing playing, the regular '
-      'screensaver runs.',
+      'Show Now Playing on the screensaver while media plays. Shown full '
+      'screen unless Show alongside screensaver is on.',
   category: 'Sendspin',
   subpage: 'Now Playing',
   section: 'Screensaver',
@@ -10697,7 +11689,7 @@ const sendspinFullscreenSplit = SettingDef<bool>(
   category: 'Sendspin',
   subpage: 'Now Playing',
   section: 'Screensaver',
-  dependsOn: 'sendspin.fullscreen',
+  dependsOn: 'sendspin.player_active',
 );
 
 const sendspinFullscreenPhotoFill = SettingDef<String>(
@@ -10732,6 +11724,40 @@ const sendspinFullscreenOverrideBrightness = SettingDef<bool>(
   dependsOn: 'sendspin.fullscreen_split',
 );
 
+/// The cover out of the shared player (issue #1662): a narrow pane beside
+/// the screensaver has more use for the track details than a small cover.
+/// The blurred backdrop stays.
+const sendspinFullscreenSplitHideArt = SettingDef<bool>(
+  key: 'sendspin.fullscreen_split_hide_art',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Hide album art',
+  description:
+      'Show only the track details and controls while Now Playing is '
+      'shown alongside a screensaver.',
+  category: 'Sendspin',
+  subpage: 'Now Playing',
+  section: 'Screensaver',
+  dependsOn: 'sendspin.fullscreen_split',
+);
+
+/// The lyrics out of the shared player (issue #1662): the pane is too
+/// narrow to sing along with, so its button and the lyrics go. The full
+/// screen player keeps both.
+const sendspinFullscreenSplitHideLyrics = SettingDef<bool>(
+  key: 'sendspin.fullscreen_split_hide_lyrics',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Hide lyrics',
+  description:
+      'Remove the lyrics button and lyrics while Now Playing is shown '
+      'alongside a screensaver.',
+  category: 'Sendspin',
+  subpage: 'Now Playing',
+  section: 'Screensaver',
+  dependsOn: 'sendspin.fullscreen_split',
+);
+
 /// The transport on the full-screen view: the same previous, play/pause
 /// and next buttons the large floating card carries, plus a progress bar
 /// that seeks where the server allows it. With controls on screen a tap
@@ -10750,7 +11776,7 @@ const sendspinFullscreenControls = SettingDef<bool>(
   category: 'Sendspin',
   subpage: 'Now Playing',
   section: 'User Interface',
-  dependsOn: 'sendspin.fullscreen',
+  dependsOn: 'sendspin.player_active',
 );
 
 const sendspinFullscreenTextScale = SettingDef<num>(
@@ -10769,7 +11795,7 @@ const sendspinFullscreenTextScale = SettingDef<num>(
   max: 200,
   step: 5,
   unit: '%',
-  dependsOn: 'sendspin.fullscreen',
+  dependsOn: 'sendspin.player_active',
 );
 
 const sendspinFullscreenButtonScale = SettingDef<num>(
@@ -10819,7 +11845,7 @@ const sendspinFullscreenLayout = SettingDef<String>(
     'horizontal': 'Horizontal',
     'art_only': 'Album art only',
   },
-  dependsOn: 'sendspin.fullscreen',
+  dependsOn: 'sendspin.player_active',
 );
 
 /// The Horizontal mode switch [sendspinFullscreenLayout] replaced, as
@@ -10893,7 +11919,7 @@ const sendspinFullscreenMotion = SettingDef<bool>(
   category: 'Sendspin',
   subpage: 'Now Playing',
   section: 'User Interface',
-  dependsOn: 'sendspin.fullscreen',
+  dependsOn: 'sendspin.player_active',
 );
 
 /// Where the dashboard lands once Now Playing goes away (issue #899).
@@ -10917,7 +11943,7 @@ const sendspinFullscreenReturn = SettingDef<String>(
     'last': 'Last view',
     'custom': 'Chosen view',
   },
-  dependsOn: 'sendspin.fullscreen',
+  dependsOn: 'sendspin.player_active',
 );
 
 /// The view Chosen view goes to, picked from the instance's dashboards in
@@ -10941,12 +11967,12 @@ const sendspinFullscreenShortcut = SettingDef<bool>(
   key: 'sendspin.fullscreen_shortcut',
   type: SettingType.boolean,
   defaultValue: false,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Sendspin',
   subpage: 'Now Playing',
   section: 'User Interface',
-  dependsOn: 'sendspin.fullscreen',
+  dependsOn: 'sendspin.player_active',
   linksTo: 'ui.drawer_items',
 );
 
@@ -10962,7 +11988,7 @@ const sendspinSpeakerPill = SettingDef<bool>(
   category: 'Sendspin',
   subpage: 'Now Playing',
   section: 'User Interface',
-  dependsOn: 'sendspin.fullscreen',
+  dependsOn: 'sendspin.player_active',
 );
 
 /// The speakers the pill's group menu offers (issue #974), a JSON list of
@@ -11006,7 +12032,7 @@ const sendspinAudioQuality = SettingDef<bool>(
   category: 'Sendspin',
   subpage: 'Now Playing',
   section: 'User Interface',
-  dependsOn: 'sendspin.fullscreen',
+  dependsOn: 'sendspin.player_active',
 );
 
 /// Stores [sendspinSpeakerPillPlayers] as a clean list: strings only, each
@@ -11042,7 +12068,7 @@ const sendspinQueueArt = SettingDef<bool>(
   category: 'Sendspin',
   subpage: 'Now Playing',
   section: 'User Interface',
-  dependsOn: 'sendspin.fullscreen',
+  dependsOn: 'sendspin.player_active',
 );
 
 const sendspinLyrics = SettingDef<bool>(
@@ -11162,8 +12188,8 @@ const libraryMenu = SettingDef<bool>(
   key: 'library.menu',
   type: SettingType.boolean,
   defaultValue: true,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Sendspin',
   subpage: 'Music Library',
   section: 'Music Library',
@@ -11214,6 +12240,24 @@ const librarySource = SettingDef<String>(
   },
 );
 
+/// The order a Music Assistant playlist lists and plays its tracks in
+/// (issue #1887): playlist keeps the playlist's own order, newest puts
+/// the last added track first. A tap on a track plays on in that order.
+const libraryPlaylistOrder = SettingDef<String>(
+  key: 'library.playlist_order',
+  type: SettingType.select,
+  defaultValue: 'playlist',
+  title: 'Playlist track order',
+  description:
+      'Order of the tracks in Music Assistant playlists, in the list and '
+      'when played.',
+  category: 'Sendspin',
+  subpage: 'Music Library',
+  section: 'Music Library',
+  options: ['playlist', 'newest'],
+  optionLabels: {'playlist': 'Playlist order', 'newest': 'Newest first'},
+);
+
 /// The library button beside the close button on the Now Playing view.
 const libraryNowPlayingButton = SettingDef<bool>(
   key: 'library.now_playing_button',
@@ -11233,6 +12277,23 @@ const librarySquareArtwork = SettingDef<bool>(
   defaultValue: false,
   title: 'Square artwork',
   description: 'Show artists in square tiles, like albums and playlists.',
+  category: 'Sendspin',
+  subpage: 'Music Library',
+  section: 'User Interface',
+);
+
+/// The logo of each provider on what Music Assistant lists (discussion
+/// #1935): on the cover of a tile and at the end of a row, so the same
+/// album found in a music folder and on a streaming service can be told
+/// apart. Other sources name no providers.
+const libraryProviderIcons = SettingDef<bool>(
+  key: 'library.provider_icons',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Provider icons',
+  description:
+      'Show which provider each Music Assistant album, artist, track and '
+      'playlist comes from.',
   category: 'Sendspin',
   subpage: 'Music Library',
   section: 'User Interface',
@@ -11273,6 +12334,40 @@ const libraryGridDensity = SettingDef<String>(
   },
 );
 
+/// The library's lists as rows instead of a grid of tiles (discussion
+/// #1935): Artists, Albums and the rest under Library and the search
+/// results of one kind. Discover's shelves and the albums on an artist's
+/// page keep their tiles.
+const libraryListView = SettingDef<bool>(
+  key: 'library.list_view',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'List view',
+  description:
+      'Show the library lists and search results as rows instead of tiles.',
+  category: 'Sendspin',
+  subpage: 'Music Library',
+  section: 'User Interface',
+);
+
+/// How a tablet lists the library's places (issue #1710): the sidebar,
+/// or the rail a short screen uses, which leaves the tiles more room.
+/// Automatic takes the rail in portrait. A short screen always has the
+/// rail and a phone the tabs along the bottom.
+const libraryNavigation = SettingDef<String>(
+  key: 'library.navigation',
+  type: SettingType.select,
+  defaultValue: 'auto',
+  title: 'Navigation',
+  description:
+      'Sidebar or rail on a tablet. Automatic uses the rail in portrait.',
+  category: 'Sendspin',
+  subpage: 'Music Library',
+  section: 'User Interface',
+  options: ['auto', 'sidebar', 'rail'],
+  optionLabels: {'auto': 'Automatic', 'sidebar': 'Sidebar', 'rail': 'Rail'},
+);
+
 /// The source picker in the library (issue #1201). Off keeps the library
 /// on [librarySource], which only Settings and the remote admin change.
 const librarySourcePicker = SettingDef<bool>(
@@ -11301,6 +12396,22 @@ const librarySpeakerPill = SettingDef<bool>(
   category: 'Sendspin',
   subpage: 'Music Library',
   section: 'User Interface',
+);
+
+/// The lists and Browse folders the library leaves out, per source, as
+/// JSON (library_hidden.dart). Edited in a checkbox dialog of what each
+/// source lists, on the device and in the remote admin.
+const libraryHidden = SettingDef<String>(
+  key: 'library.hidden',
+  type: SettingType.string,
+  defaultValue: '{}',
+  title: 'Show lists and folders',
+  description: 'Choose what the library shows under Library and Browse.',
+  category: 'Sendspin',
+  subpage: 'Music Library',
+  section: 'User Interface',
+  validator: validateLibraryHidden,
+  normalizer: normalizeLibraryHidden,
 );
 
 /// The order each library list was left in, as JSON: the list's key to
@@ -11364,6 +12475,22 @@ const sendspinClientId = SettingDef<String>(
   description: 'Internal identity for the Sendspin player.',
   category: 'Sendspin',
   hidden: true,
+  perDevice: true,
+);
+
+/// Mirrored Sendspin cryptographic identity (`keypair`, `pairing_psk` and
+/// paired server records) so configuration backups restore the same player
+/// identity and Music Assistant pairing when `adoptIdentity` is enabled.
+const sendspinIdentityState = SettingDef<String>(
+  key: 'sendspin.identity_state',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Sendspin identity state',
+  description:
+      'Cryptographic identity and pairing records for the Sendspin player.',
+  category: 'Sendspin',
+  hidden: true,
+  secret: true,
   perDevice: true,
 );
 
@@ -11829,6 +12956,26 @@ const notificationsVolume = SettingDef<num>(
   dependsOn: 'esphome.enabled',
 );
 
+/// The notification sound on Android's alarm stream (issue #1929): a
+/// bedside kiosk kept quiet for music at night still has to be heard when
+/// the doorbell rings. The master volume is the media stream's, so on the
+/// alarm stream it neither lowers the sound nor mutes it, and Notification
+/// volume or the action's `volume` is the whole of its loudness. Off by
+/// default: a kiosk turned down keeps its notifications turned down.
+const notificationsAlarmStream = SettingDef<bool>(
+  key: 'notifications.alarm_stream',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Ignore master volume',
+  description:
+      'Play the notification sound on the alarm stream. The master volume '
+      'then has no effect on it.',
+  category: 'ESPHome',
+  section: 'Sound',
+  subpage: 'Notifications',
+  dependsOn: 'esphome.enabled',
+);
+
 // ── Location ───────────────────────────────────────────────────────────
 // The device's GPS position as ESPHome sensors (issue #363: a tablet in an
 // RV is the one receiver that is always on and always in the vehicle).
@@ -12186,6 +13333,207 @@ const remoteAdminUrl = SettingDef<String>(
   perDevice: true,
 );
 
+// ── Battery Saver Mode (issue #1941) ───────────────────────────────────
+// Optional power-saving controls for battery-powered kiosks and remotes. All
+// settings stay perDevice so Fleet sync never applies battery trade-offs to
+// wall-mounted kiosks or clears them from a handheld.
+
+const batterySaverEnabled = SettingDef<bool>(
+  key: 'battery_saver.enabled',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Enable Battery Saver Mode',
+  description: 'Apply the battery saving options selected below.',
+  category: 'Device',
+  section: 'Battery Saver Mode',
+  subpage: 'Battery Saver Mode',
+  perDevice: true,
+);
+
+const batterySaverMenu = SettingDef<bool>(
+  key: 'battery_saver.menu',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
+  category: 'Device',
+  section: 'Battery Saver Mode',
+  subpage: 'Battery Saver Mode',
+  linksTo: 'ui.drawer_items',
+);
+
+const batterySaverDisableWhenPlugged = SettingDef<bool>(
+  key: 'battery_saver.disable_when_plugged',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Disable when plugged in',
+  description:
+      'Turn off Battery Saver Mode while connected to external power at or '
+      'above the battery level below.',
+  category: 'Device',
+  section: 'Battery Saver Mode',
+  subpage: 'Battery Saver Mode',
+  dependsOn: 'battery_saver.enabled',
+  perDevice: true,
+);
+
+const batterySaverPluggedMinLevel = SettingDef<num>(
+  key: 'battery_saver.plugged_min_level',
+  type: SettingType.number,
+  defaultValue: 80,
+  min: 0,
+  max: 100,
+  step: 5,
+  unit: '%',
+  title: 'Minimum battery level',
+  description:
+      'Battery percentage required while plugged in before Battery Saver Mode '
+      'turns off.',
+  category: 'Device',
+  section: 'Battery Saver Mode',
+  subpage: 'Battery Saver Mode',
+  dependsOn: 'battery_saver.disable_when_plugged',
+  perDevice: true,
+);
+
+const batterySaverMulticastLock = SettingDef<bool>(
+  key: 'battery_saver.multicast_lock',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Multicast lock',
+  description:
+      'Release Wi-Fi multicast locks and pause mDNS broadcasts while the '
+      'screen is off. Stops fleet advertising, .local address resolution and '
+      'automatic discovery for ESPHome, AirPlay, Sendspin and ONVIF on most '
+      'Android devices.',
+  category: 'Device',
+  section: 'Settings',
+  subpage: 'Battery Saver Mode',
+  perDevice: true,
+);
+
+const batterySaverWifiLock = SettingDef<bool>(
+  key: 'battery_saver.wifi_lock',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Wi-Fi lock',
+  description:
+      'Release the high-performance Wi-Fi lock. Depending on the '
+      'manufacturer, Wi-Fi may enter power saving or lose connection while '
+      'the screen is off, interrupting Home Assistant, ESPHome and Remote '
+      'Administration.',
+  category: 'Device',
+  section: 'Settings',
+  subpage: 'Battery Saver Mode',
+  perDevice: true,
+);
+
+const batterySaverCpuLock = SettingDef<bool>(
+  key: 'battery_saver.cpu_lock',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'CPU wake lock',
+  description:
+      'Release the partial CPU wake lock while the screen is off so the '
+      'processor can enter deep sleep. Keepalive timers pause during sleep '
+      'on many devices, which can drop the ESPHome or Home Assistant '
+      'connection until wake.',
+  category: 'Device',
+  section: 'Settings',
+  subpage: 'Battery Saver Mode',
+  perDevice: true,
+);
+
+const batterySaverAudioLock = SettingDef<bool>(
+  key: 'battery_saver.audio_lock',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Audio lock',
+  description:
+      'Close the microphone while the screen is off or another app is in '
+      'front, releasing the Android AudioIn wake lock. Stops background '
+      'microphone listening for Voice Satellite, clap gestures and adaptive '
+      'volume.',
+  category: 'Device',
+  section: 'Settings',
+  subpage: 'Battery Saver Mode',
+  perDevice: true,
+);
+
+const batterySaverBluetoothScan = SettingDef<bool>(
+  key: 'battery_saver.bluetooth_scan',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Bluetooth scanning',
+  description:
+      'Pause Bluetooth proxy scanning while the screen is off. Nearby '
+      'Bluetooth devices stop updating through this kiosk until the screen '
+      'turns on.',
+  category: 'Device',
+  section: 'Settings',
+  subpage: 'Battery Saver Mode',
+  perDevice: true,
+);
+
+const batterySaverLocation = SettingDef<bool>(
+  key: 'battery_saver.location',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'GPS location',
+  description:
+      'Pause GPS location updates while the screen is off. Home Assistant '
+      'keeps the last reported coordinates until the screen wakes.',
+  category: 'Device',
+  section: 'Settings',
+  subpage: 'Battery Saver Mode',
+  perDevice: true,
+);
+
+const batterySaverWebview = SettingDef<bool>(
+  key: 'battery_saver.webview',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Dashboard WebView',
+  description:
+      'Pause dashboard rendering and JavaScript timers while the screen is '
+      'off. Web dashboards and the Voice Satellite integration pause until '
+      'the screen wakes.',
+  category: 'Device',
+  section: 'Settings',
+  subpage: 'Battery Saver Mode',
+  perDevice: true,
+);
+
+const batterySaverCamera = SettingDef<bool>(
+  key: 'battery_saver.camera',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Camera detection',
+  description:
+      'Pause camera capture while the screen is off. Motion detection, face '
+      'detection and hand gestures stop in the dark and cannot wake the '
+      'screen.',
+  category: 'Device',
+  section: 'Settings',
+  subpage: 'Battery Saver Mode',
+  perDevice: true,
+);
+
+const batterySaverEsphome = SettingDef<bool>(
+  key: 'battery_saver.esphome',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'ESPHome connection',
+  description:
+      'Stop the ESPHome server while the screen is off so Home Assistant '
+      'pings cannot wake the radio. There is no ESPHome connection to Home '
+      'Assistant until the screen wakes.',
+  category: 'Device',
+  section: 'Settings',
+  subpage: 'Battery Saver Mode',
+  perDevice: true,
+);
+
 // ── Updates ────────────────────────────────────────────────────────────
 // Where releases come from. GitHub is the default and the only source
 // until now; a custom repository is a folder on the user's own web server
@@ -12222,6 +13570,54 @@ const updateSourceUrl = SettingDef<String>(
   dependsOnValue: 'custom',
   validator: validateUpdateSourceUrl,
   normalizer: normalizeUpdateSourceUrlSetting,
+);
+
+// How often the app asks the source for a newer release (issue #1967).
+// The values are hours, see updateCheckIntervalOf. 12 is what the app did
+// before the setting existed. Not perDevice: a fleet checks on one
+// schedule.
+
+const updateCheckInterval = SettingDef<String>(
+  key: 'update.check_interval',
+  type: SettingType.select,
+  defaultValue: '12',
+  options: ['12', '24', '72', '168'],
+  optionLabels: {
+    '12': 'Every 12 hours',
+    '24': 'Every 24 hours',
+    '72': 'Every 3 days',
+    '168': 'Once a week',
+  },
+  title: 'Check for updates',
+  description: 'How often the app looks for a new release.',
+  category: 'Device',
+  section: 'Kiosk Satellite Updates',
+  subpage: 'Updates',
+);
+
+/// The wait between two release checks for a stored [updateCheckInterval]
+/// value. An unknown value checks every 12 hours.
+Duration updateCheckIntervalOf(String value) {
+  final hours = int.tryParse(value);
+  return Duration(
+    hours: hours != null && updateCheckInterval.options!.contains(value)
+        ? hours
+        : 12,
+  );
+}
+
+// On by default, as before the setting existed. With it off the app only
+// checks on the schedule above, which carries on across restarts.
+
+const updateCheckOnStart = SettingDef<bool>(
+  key: 'update.check_on_start',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Check on app start',
+  description: 'Look for a new release each time the app starts.',
+  category: 'Device',
+  section: 'Kiosk Satellite Updates',
+  subpage: 'Updates',
 );
 
 // ── Android System Updates (issue #1292) ───────────────────────────────
@@ -12385,8 +13781,8 @@ const intercomMenu = SettingDef<bool>(
   key: 'intercom.menu',
   type: SettingType.boolean,
   defaultValue: true,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Intercom',
   dependsOn: 'intercom.enabled',
   linksTo: 'ui.drawer_items',
@@ -12599,6 +13995,30 @@ const intercomHangupKeyRinging = SettingDef<String>(
   perDevice: true,
 );
 
+/// A word that ends the call (issue #1976): the stop word, the wake word
+/// or either. Off by default, since the call pauses detection for a
+/// reason: the talk of a call sets both words off. Each room decides for
+/// itself, so it starts out of a fleet profile ([fleetDefaultExcluded]).
+const intercomHangupVoice = SettingDef<String>(
+  key: 'intercom.hangup_voice',
+  type: SettingType.select,
+  defaultValue: 'off',
+  title: 'Hang up call by saying',
+  description:
+      'The stop word and the wake word will most likely trigger during a '
+      'regular conversation and end the call. Only enable if truly needed.',
+  category: 'Intercom',
+  section: 'Talk',
+  options: ['off', 'stop_word', 'wake_word', 'both'],
+  optionLabels: {
+    'off': 'Disabled',
+    'stop_word': 'Stop word',
+    'wake_word': 'Wake word',
+    'both': 'Stop word or wake word',
+  },
+  dependsOn: 'intercom.enabled',
+);
+
 /// Buttons this kiosk puts on the screen of the kiosk it calls (issue
 /// #1504), such as Open gate on a kiosk by the gate. A JSON list of
 /// `{label, icon, action}`, the action a gesture action object. A tap on
@@ -12691,8 +14111,8 @@ const alarmsMenu = SettingDef<bool>(
   key: 'alarms.menu',
   type: SettingType.boolean,
   defaultValue: true,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Alarms',
   linksTo: 'ui.drawer_items',
 );
@@ -12780,6 +14200,21 @@ const alarmsMusic = SettingDef<String>(
   validator: _validateMusicPick,
 );
 
+/// Alarms that ring with music leave it playing on its speaker when
+/// stopped instead of stopping it. Each alarm follows this unless it was
+/// switched on or off by itself (issue #2016).
+const alarmsKeepMusic = SettingDef<bool>(
+  key: 'alarms.keep_music',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Keep music playing after Stop',
+  description:
+      "Leave the alarm's music playing when you stop it. Snooze and "
+      'Silence after still stop it.',
+  category: 'Alarms',
+  section: 'Defaults',
+);
+
 String? _validateMusicPick(Object? value) {
   final raw = '${value ?? ''}'.trim();
   if (raw.isEmpty) return null;
@@ -12792,22 +14227,45 @@ String? _validateMusicPick(Object? value) {
   }
 }
 
-const alarmsSnoozeMinutes = SettingDef<String>(
+const alarmsSnoozeMinutes = SettingDef<num>(
   key: 'alarms.snooze_minutes',
-  type: SettingType.select,
-  defaultValue: '10',
+  type: SettingType.number,
+  defaultValue: 10,
   title: 'Snooze length',
   description: 'How long Snooze holds an alarm off.',
   category: 'Alarms',
   section: 'Defaults',
-  options: ['5', '10', '15', '20', '25', '30'],
+  min: 1,
+  max: 60,
+  step: 1,
+  unit: 'min',
+);
+
+/// The minutes in a snooze length stored before the slider, when it was
+/// a pick like '10' (issue #1585). Null for anything that is not 1 to 60.
+int? snoozeMinutesFrom(String pick) {
+  final minutes = int.tryParse(pick.trim());
+  return minutes != null && minutes >= 1 && minutes <= 60 ? minutes : null;
+}
+
+/// What the stop word does to a ringing alarm (issue #2084). Not gated on
+/// Stop word interruption: in companion mode the stop word comes from the
+/// integration and that switch says nothing about it.
+const alarmsStopWord = SettingDef<String>(
+  key: 'alarms.stop_word',
+  type: SettingType.select,
+  defaultValue: 'stop',
+  title: 'Stop word action',
+  description:
+      'What saying "stop" does to a ringing alarm. Needs Stop word '
+      'interruption on.',
+  category: 'Alarms',
+  section: 'Defaults',
+  options: ['stop', 'snooze', 'ignore'],
   optionLabels: {
-    '5': '5 minutes',
-    '10': '10 minutes',
-    '15': '15 minutes',
-    '20': '20 minutes',
-    '25': '25 minutes',
-    '30': '30 minutes',
+    'stop': 'Stop the alarm',
+    'snooze': 'Snooze the alarm',
+    'ignore': 'Ignore',
   },
 );
 
@@ -12829,6 +14287,21 @@ const alarmsSilenceAfterMinutes = SettingDef<String>(
   },
 );
 
+/// New alarms start with Sunrise on: the Set button on the device, the
+/// remote admin's Set an alarm and alarms set by voice (issue #1902). An
+/// alarm keeps its own Sunrise switch after that, so turning this off never
+/// changes the alarms already set.
+const alarmsSunriseOnNew = SettingDef<bool>(
+  key: 'alarms.sunrise_on_new',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Sunrise on new alarms',
+  description:
+      'Turns on Sunrise for every new alarm, including alarms set by voice.',
+  category: 'Alarms',
+  section: 'Defaults',
+);
+
 const alarmsSunriseMinutes = SettingDef<String>(
   key: 'alarms.sunrise_minutes',
   type: SettingType.select,
@@ -12837,8 +14310,10 @@ const alarmsSunriseMinutes = SettingDef<String>(
   description: 'How long the screen takes to brighten before a sunrise alarm.',
   category: 'Alarms',
   section: 'Defaults',
-  options: ['10', '15', '20', '25', '30'],
+  options: ['1', '5', '10', '15', '20', '25', '30'],
   optionLabels: {
+    '1': '1 minute',
+    '5': '5 minutes',
     '10': '10 minutes',
     '15': '15 minutes',
     '20': '20 minutes',
@@ -13042,6 +14517,48 @@ const calendarWeatherEntity = SettingDef<String>(
   section: 'Display',
 );
 
+/// Home Assistant's to-do lists in the Calendar view: a panel beside the
+/// calendar on a wide screen, behind a To-do button on a short or a narrow
+/// one. Off leaves the calendar as it was.
+const calendarShowTodo = SettingDef<bool>(
+  key: 'calendar.show_todo',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Show to-do lists',
+  description: 'Adds the to-do lists to the calendar.',
+  category: 'Calendar',
+  section: 'To-do',
+);
+
+/// The to-do lists the Calendar view keeps to, a JSON array of entity ids.
+/// Empty is every list this kiosk shows. Picked from the lists on both
+/// surfaces, never typed.
+const calendarTodoLists = SettingDef<String>(
+  key: 'calendar.todo_lists',
+  type: SettingType.string,
+  defaultValue: '[]',
+  title: 'Lists',
+  description: 'The to-do lists the calendar shows.',
+  category: 'Calendar',
+  section: 'To-do',
+  dependsOn: 'calendar.show_todo',
+  validator: validateCalendarTodoLists,
+);
+
+/// The lists beside a wide calendar are open, as the To-do button in its
+/// header left them on this kiosk. A small calendar opens them over itself
+/// and never keeps them open.
+const calendarTodoOpen = SettingDef<bool>(
+  key: 'calendar.todo_open',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'To-do lists open',
+  description: 'The to-do lists are open beside the calendar on this kiosk.',
+  category: 'Calendar',
+  hidden: true,
+  perDevice: true,
+);
+
 /// New event, the empty-hour slot in Day and Edit on an event. Off keeps
 /// the calendar read only on the touch screen.
 const calendarAllowEdit = SettingDef<bool>(
@@ -13066,14 +14583,34 @@ const calendarAllowDelete = SettingDef<bool>(
   section: 'Editing',
 );
 
+/// Calendar > Ground Control Vision Match: the calendars of the people
+/// Face Recognition names at the kiosk stand out. Their chips get a ring,
+/// their lanes come first in Day, Up next is the person at the kiosk's and
+/// New event starts on their calendar. Nothing is hidden or saved.
+const calendarFaceFocus = SettingDef<bool>(
+  key: 'calendar.face_focus',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Focus on who is at the kiosk',
+  description:
+      'Rings the chip of the person at the kiosk, puts their lane first in '
+      'Day and picks their calendar for new events.',
+  category: 'Calendar',
+  section: 'Ground Control Vision Match',
+  // The gate lives on Ground Control's Vision Match page, so it is the
+  // second gate, as for Finger gestures for.
+  alsoDependsOn: 'vision_match.face_recognition',
+  groundControl: 'vision',
+);
+
 /// Where the kiosk menu's Calendar row had its own switch. A link to
 /// Drawer menu items now (issue #1194), which decides every row.
 const calendarMenu = SettingDef<bool>(
   key: 'calendar.menu',
   type: SettingType.boolean,
   defaultValue: true,
-  title: 'Show in the kiosk menu',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Calendar',
   section: 'Kiosk',
   linksTo: 'ui.drawer_items',
@@ -13099,6 +14636,193 @@ const calendarIdleCloseMinutes = SettingDef<String>(
   },
 );
 
+// ── To-do ───────────────────────────────────────────────────────────────
+// Home Assistant's to-do lists as a full screen view and a dashboard card.
+// The lists are hand-edited on both surfaces (the Lists card in Settings >
+// To-do, the To-do page on the remote); the rest renders from these
+// definitions.
+
+/// What Settings changed about the to-do lists, a JSON array of
+/// `{entity, name, color: "r,g,b", icon, person, on}` in the order the
+/// rail and the chips take. Every to-do list in Home Assistant shows
+/// without being added, so a list missing here comes after these, on. A
+/// household shares its lists, so they travel with the To-do fleet
+/// category.
+const todoLists = SettingDef<String>(
+  key: 'todo.lists',
+  type: SettingType.string,
+  defaultValue: '[]',
+  title: 'Lists',
+  description: 'The Home Assistant to-do lists as this kiosk shows them.',
+  category: 'To-do',
+  hidden: true,
+  validator: validateTodoSources,
+);
+
+/// The lists hidden on this kiosk, a JSON array of entity ids. The kitchen
+/// can hide a list the hall shows.
+const todoHidden = SettingDef<String>(
+  key: 'todo.hidden',
+  type: SettingType.string,
+  defaultValue: '[]',
+  title: 'Hidden lists',
+  description: 'The to-do lists hidden on this kiosk.',
+  category: 'To-do',
+  hidden: true,
+  perDevice: true,
+);
+
+const todoSort = SettingDef<String>(
+  key: 'todo.sort',
+  type: SettingType.select,
+  defaultValue: 'manual',
+  title: 'Sort by',
+  description: 'The order of the open items.',
+  category: 'To-do',
+  hidden: true,
+  perDevice: true,
+  options: ['manual', 'due', 'name'],
+  optionLabels: {'manual': 'My order', 'due': 'Due date', 'name': 'Name'},
+);
+
+/// The Completed section under a list's open items, set from the view's
+/// menu.
+const todoShowCompleted = SettingDef<bool>(
+  key: 'todo.show_completed',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Show completed',
+  description: 'Shows the completed items under the open ones.',
+  category: 'To-do',
+  hidden: true,
+  perDevice: true,
+);
+
+/// The list the view had open last, for [todoOpenOn] `last`.
+const todoLastList = SettingDef<String>(
+  key: 'todo.last_list',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Last list',
+  description: 'The list the To-do view had open last.',
+  category: 'To-do',
+  hidden: true,
+  perDevice: true,
+);
+
+const todoOpenOn = SettingDef<String>(
+  key: 'todo.open_on',
+  type: SettingType.select,
+  defaultValue: 'today',
+  title: 'Open on',
+  description: 'The list the view starts with.',
+  category: 'To-do',
+  section: 'Display',
+  options: ['today', 'first', 'last'],
+  optionLabels: {
+    'today': 'Today',
+    'first': 'The first list',
+    'last': 'The list open last',
+  },
+);
+
+/// The Add again row: the items completed before, offered while adding.
+const todoAddAgain = SettingDef<bool>(
+  key: 'todo.add_again',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Add again',
+  description: 'Offers items completed before while adding.',
+  category: 'To-do',
+  section: 'Display',
+);
+
+/// The add field and the item editor. Off leaves checking items off.
+const todoAllowEdit = SettingDef<bool>(
+  key: 'todo.allow_edit',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Allow adding and editing items',
+  description: 'Adds the add field and the item editor.',
+  category: 'To-do',
+  section: 'Editing',
+);
+
+/// Delete on an item and Clear completed, apart from [todoAllowEdit] so a
+/// shared kiosk can take new items without losing any.
+const todoAllowDelete = SettingDef<bool>(
+  key: 'todo.allow_delete',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Allow deleting items',
+  description: 'Adds Delete and Clear completed.',
+  category: 'To-do',
+  section: 'Editing',
+);
+
+/// To-do > Ground Control Vision Match: the view opens on the list of the
+/// person Face Recognition names at the kiosk.
+const todoFaceFocus = SettingDef<bool>(
+  key: 'todo.face_focus',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Focus on who is at the kiosk',
+  description: 'Opens on the list of the person recognized at the kiosk.',
+  category: 'To-do',
+  section: 'Ground Control Vision Match',
+  alsoDependsOn: 'vision_match.face_recognition',
+  groundControl: 'vision',
+);
+
+/// A link to Drawer menu items, which decides every row of the kiosk menu.
+const todoMenu = SettingDef<bool>(
+  key: 'todo.menu',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Show in Quick Controls',
+  description: 'Choose the items shown in Quick Controls and their order.',
+  category: 'To-do',
+  section: 'Kiosk',
+  linksTo: 'ui.drawer_items',
+);
+
+const todoIdleCloseMinutes = SettingDef<String>(
+  key: 'todo.idle_close_minutes',
+  type: SettingType.select,
+  defaultValue: '2',
+  title: 'Close when idle',
+  description:
+      'Returns to the dashboard after no touch for this long. In the '
+      'Compass layout, Return to center applies instead.',
+  category: 'To-do',
+  section: 'Kiosk',
+  options: ['0', '1', '2', '5', '10'],
+  optionLabels: {
+    '0': 'Never',
+    '1': '1 minute',
+    '2': '2 minutes',
+    '5': '5 minutes',
+    '10': '10 minutes',
+  },
+);
+
+/// The to-do lists of the Calendar view must be a JSON array of to-do
+/// entity ids.
+String? validateCalendarTodoLists(Object? value) {
+  const message = 'Lists must be a JSON array of to-do entities.';
+  if (value is! String) return message;
+  try {
+    final raw = jsonDecode(value);
+    if (raw is! List) return message;
+    for (final item in raw) {
+      if (item is! String || !item.startsWith('todo.')) return message;
+    }
+    return null;
+  } catch (_) {
+    return message;
+  }
+}
+
 /// The calendars must decode, or the list is refused rather than stored:
 /// a bad write over the API would otherwise drop every calendar.
 String? validateCalendarList(Object? value) {
@@ -13118,17 +14842,224 @@ String? validateCalendarList(Object? value) {
   }
 }
 
+// ── Users & Roles ──────────────────────────────────────────────────────
+
+const usersDirectory = SettingDef<String>(
+  key: 'users.directory',
+  type: SettingType.string,
+  defaultValue: '[]',
+  title: 'Users directory',
+  description: 'Configured household users in display order.',
+  category: 'Users & Roles',
+  hidden: true,
+  validator: validateUsersJson,
+);
+
+const usersGuest = SettingDef<String>(
+  key: 'users.guest',
+  type: SettingType.string,
+  defaultValue: '{}',
+  title: 'Guest profile',
+  description: 'Optional dashboard and Music Assistant account for Guest.',
+  category: 'Users & Roles',
+  hidden: true,
+  validator: validateGuestUserJson,
+);
+
+const usersRoles = SettingDef<String>(
+  key: 'users.roles',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Roles',
+  description: 'Configured roles and their permissions.',
+  category: 'Users & Roles',
+  hidden: true,
+  validator: validateRolesJson,
+);
+
+const usersPins = SettingDef<String>(
+  key: 'users.pins',
+  type: SettingType.password,
+  defaultValue: '{}',
+  title: 'User PINs',
+  description: 'Personal PINs keyed by user ID.',
+  category: 'Users & Roles',
+  secret: true,
+  hidden: true,
+  validator: validateUserSecretsJson,
+);
+
+const usersHaTokens = SettingDef<String>(
+  key: 'users.ha_tokens',
+  type: SettingType.password,
+  defaultValue: '{}',
+  title: 'User Home Assistant tokens',
+  description: 'Personal Home Assistant access tokens keyed by user ID.',
+  category: 'Users & Roles',
+  secret: true,
+  hidden: true,
+  validator: validateUserSecretsJson,
+);
+
+const usersMaTokens = SettingDef<String>(
+  key: 'users.ma_tokens',
+  type: SettingType.password,
+  defaultValue: '{}',
+  title: 'User Music Assistant tokens',
+  description: 'Personal Music Assistant access tokens keyed by user ID.',
+  category: 'Users & Roles',
+  secret: true,
+  hidden: true,
+  validator: validateUserSecretsJson,
+);
+
+const usersDefaultProfile = SettingDef<String>(
+  key: 'users.default_profile',
+  type: SettingType.string,
+  defaultValue: 'guest',
+  title: 'Default user on this kiosk',
+  description: 'The user active at startup and after an idle timeout.',
+  category: 'Users & Roles',
+  perDevice: true,
+  hidden: true,
+);
+
+const usersAllowedProfiles = SettingDef<String>(
+  key: 'users.allowed_profiles',
+  type: SettingType.string,
+  defaultValue: '[]',
+  title: 'Allowed users on this kiosk',
+  description: 'Users shown in the profile switcher on this kiosk.',
+  category: 'Users & Roles',
+  perDevice: true,
+  hidden: true,
+  validator: validateAllowedProfilesJson,
+);
+
+const usersShowInDrawer = SettingDef<bool>(
+  key: 'users.show_in_drawer',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Allow manual profile switching',
+  description:
+      'Show the profile switcher in Quick Controls and view headers on '
+      'this kiosk for roles with Switch profiles enabled.',
+  category: 'Users & Roles',
+  section: 'Profile Switching on This Kiosk',
+);
+
+const usersIdleRevertMinutes = SettingDef<String>(
+  key: 'users.idle_revert_minutes',
+  type: SettingType.select,
+  defaultValue: '2',
+  title: 'Switch back to default user',
+  description:
+      'Switch back to this kiosk\'s default user after the screen goes '
+      'untouched for the selected time.',
+  category: 'Users & Roles',
+  section: 'Profile Switching on This Kiosk',
+  options: ['0', '1', '2', '5', '10', '30'],
+  optionLabels: {
+    '0': 'Never',
+    '1': '1 minute',
+    '2': '2 minutes',
+    '5': '5 minutes',
+    '10': '10 minutes',
+    '30': '30 minutes',
+  },
+);
+
+const usersVisionSwitch = SettingDef<String>(
+  key: 'users.vision_switch',
+  type: SettingType.select,
+  defaultValue: 'off',
+  title: 'Switch profile with Vision Match',
+  description:
+      'Switch to a user\'s profile when their face is recognized at this '
+      'kiosk.',
+  category: 'Users & Roles',
+  section: 'Profile Switching on This Kiosk',
+  options: ['off', 'auto', 'ask'],
+  optionLabels: {
+    'off': 'Disabled',
+    'auto': 'Switch automatically',
+    'ask': 'Ask on recognition card',
+  },
+  alsoDependsOn: 'vision_match.face_recognition',
+  groundControl: 'vision',
+);
+
+const usersVisionSwitchPin = SettingDef<bool>(
+  key: 'users.vision_switch_pin',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Switch to PIN-protected profiles',
+  description:
+      'Allow face recognition to activate profiles that require a PIN when '
+      'switching by touch.',
+  category: 'Users & Roles',
+  section: 'Profile Switching on This Kiosk',
+  dependsOn: 'users.vision_switch',
+  dependsOnValue: 'auto',
+  alsoDependsOn: 'vision_match.face_recognition',
+  groundControl: 'vision',
+);
+
+const usersVoiceSwitch = SettingDef<String>(
+  key: 'users.voice_switch',
+  type: SettingType.select,
+  defaultValue: 'off',
+  title: 'Switch profile with Voice Match',
+  description:
+      'Switch to a user\'s profile when their voice is recognized on this '
+      'kiosk.',
+  category: 'Users & Roles',
+  section: 'Profile Switching on This Kiosk',
+  options: ['off', 'auto'],
+  optionLabels: {
+    'off': 'Disabled',
+    'auto': 'Switch automatically',
+  },
+  alsoDependsOn: 'voice_match.enabled',
+  groundControl: 'voice',
+);
+
+const usersVoiceSwitchPin = SettingDef<bool>(
+  key: 'users.voice_switch_pin',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Unlock PIN profiles by voice',
+  description:
+      'Allow voice recognition to activate profiles that require a PIN when '
+      'switching by touch.',
+  category: 'Users & Roles',
+  section: 'Profile Switching on This Kiosk',
+  dependsOn: 'users.voice_switch',
+  dependsOnValue: 'auto',
+  alsoDependsOn: 'voice_match.enabled',
+  groundControl: 'voice',
+);
+
 /// The categories a fleet leader can push, in the sidebar's order: the
 /// definitions category, the name both UIs show for it and what stays per
 /// kiosk inside it (the [SettingDef.perDevice] keys it holds, in words).
 /// The Web Content grants ride with Web Browsing, the one category without
 /// a page of its own.
 const fleetSyncCategories = <(String, String, String)>[
+  // The theme, background and touch feedback. The dashboards themselves
+  // travel with the profile's Include native dashboards switch.
+  ('Native Dashboards', 'Native Dashboards', ''),
   ('Navigation', 'Navigation', ''),
-  // ha.satellite_entity stays per kiosk; its row (Assigned satellite) is
-  // on the Voice Satellite page, so the note goes there.
+  // Enable Ground Control, its address and its feature pages, Voice Match
+  // and Vision Match.
+  ('Ground Control', 'Ground Control', ''),
+  (
+    'Users & Roles',
+    'Users & Roles',
+    'the default user and allowed users on a kiosk',
+  ),
   ('Home Assistant', 'Home Assistant', ''),
-  ('Voice Satellite', 'Voice Satellite', 'the assigned satellite'),
+  ('Voice Satellite', 'Voice Satellite', ''),
   (
     'Screen & Audio',
     'Screen & Audio',
@@ -13151,6 +15082,7 @@ const fleetSyncCategories = <(String, String, String)>[
   ('Intercom', 'Intercom', 'the key, unless synced as a credential'),
   ('Alarms', 'Alarms', 'the alarms themselves'),
   ('Calendar', 'Calendar', 'the calendars hidden with their chips'),
+  ('To-do', 'To-do', 'the lists hidden on a kiosk'),
   ('Timers', 'Timers', 'the kiosks picked in Share with, the timer sound'),
   (
     'Device',
@@ -13173,11 +15105,14 @@ String fleetCategoryOf(SettingDef<Object> def) =>
 const fleetCredentials = <(String, String)>[
   ('ha.token', 'Home Assistant token'),
   ('sendspin.ma_token', 'Music Assistant token'),
+  ('users.ha_tokens', 'User Home Assistant tokens'),
+  ('users.ma_tokens', 'User Music Assistant tokens'),
   ('screensaver.immich_api_key', 'Immich API key'),
   ('intercom.key', 'Intercom key'),
   ('voice.realtime_openai_api_key', 'OpenAI API key'),
   ('voice.realtime_xai_api_key', 'xAI API key'),
   ('voice.realtime_gemini_api_key', 'Gemini API key'),
+  ('voice.realtime_vercel_api_key', 'Vercel AI Gateway API key'),
   ('voice.realtime_mcp_token', 'MCP server token'),
   (fleetPluginSecrets, 'Plugin secrets'),
 ];
@@ -13189,11 +15124,14 @@ const fleetPluginSecrets = 'plugins.secrets';
 const fleetCredentialKeys = {
   'ha.token',
   'sendspin.ma_token',
+  'users.ha_tokens',
+  'users.ma_tokens',
   'screensaver.immich_api_key',
   'intercom.key',
   'voice.realtime_openai_api_key',
   'voice.realtime_xai_api_key',
   'voice.realtime_gemini_api_key',
+  'voice.realtime_vercel_api_key',
   'voice.realtime_mcp_token',
   fleetPluginSecrets,
 };
@@ -13279,6 +15217,7 @@ const fleetDefaultExcluded = {
   'screensaver.clock_background',
   'notifications.chime_file',
   'launcher.apps',
+  'launcher.display',
   // Camera and sensor tuning, for the camera and the room it faces.
   'motion.sensitivity',
   'motion.fps',
@@ -13296,10 +15235,19 @@ const fleetDefaultExcluded = {
   'intercom.ring_volume',
   // The answer mode carries Do not disturb, which each room sets for itself.
   'intercom.answer_mode',
+  // A word that ends the call is for the room that needs it.
+  'intercom.hangup_voice',
   // Voice Satellite's mute is the room's, and every room plays its sounds
   // on its own speaker.
   'voice.mute',
   'voice.tts_output',
+  // The speaker's announcement volume, like the speaker it is for.
+  'voice.tts_output_volume',
+  // The native dashboards' sizing is this screen's, as Scale UI is.
+  'dashboards.ui_scale',
+  'dashboards.text_scale',
+  // The render scale answers this panel's resolution and its GPU.
+  'browser.render_scale',
 };
 
 /// What [fleetDefaultExcluded] used to be, oldest first: a profile still on
@@ -13681,6 +15629,275 @@ const fleetFormerDefaultExcluded = <Set<String>>[
     'voice.mute',
     'voice.tts_output',
   },
+  // Before the native dashboards' sizing joined.
+  {
+    'browser.zoom',
+    'screensaver.website_zoom',
+    'screensaver.clock_scale',
+    'screensaver.widget_scale',
+    'screensaver.immich_metadata_scale',
+    'screensaver.glance_scale',
+    'face.preview_scale',
+    'sendspin.player_size',
+    'screen.default_brightness',
+    'screen.adaptive_min_brightness',
+    'screen.adaptive_max_brightness',
+    'screen.adaptive_dark_lux',
+    'screen.adaptive_bright_lux',
+    'screen.adaptive_use_entity',
+    'screen.adaptive_light_entity',
+    'screensaver.brightness_level',
+    'screensaver.dim_level',
+    'audio.media_volume',
+    'audio.assistant_volume',
+    'notifications.volume',
+    'ha.tap_sound_volume',
+    'voice_chimes.wake_volume',
+    'voice_chimes.done_volume',
+    'voice_chimes.error_volume',
+    'voice_chimes.alert_volume',
+    'voice_chimes.announce_volume',
+    'audio.adaptive_volume_assistant',
+    'audio.adaptive_volume_media',
+    'audio.adaptive_volume_intercom',
+    'audio.adaptive_volume_curve',
+    'screensaver.gallery_items',
+    'screensaver.local_folder',
+    'screensaver.clock_background',
+    'notifications.chime_file',
+    'launcher.apps',
+    'motion.sensitivity',
+    'motion.fps',
+    'face.sensitivity',
+    'camera.snapshot_resolution',
+    'motion.use_entity',
+    'motion.entity',
+    'browser.cutout_mode',
+    'screen.orientation',
+    'intercom.volume',
+    'intercom.ring_volume',
+    'intercom.answer_mode',
+    'voice.mute',
+    'voice.tts_output',
+  },
+  // Before the render scale joined (issue #1846).
+  {
+    'browser.zoom',
+    'screensaver.website_zoom',
+    'screensaver.clock_scale',
+    'screensaver.widget_scale',
+    'screensaver.immich_metadata_scale',
+    'screensaver.glance_scale',
+    'face.preview_scale',
+    'sendspin.player_size',
+    'screen.default_brightness',
+    'screen.adaptive_min_brightness',
+    'screen.adaptive_max_brightness',
+    'screen.adaptive_dark_lux',
+    'screen.adaptive_bright_lux',
+    'screen.adaptive_use_entity',
+    'screen.adaptive_light_entity',
+    'screensaver.brightness_level',
+    'screensaver.dim_level',
+    'audio.media_volume',
+    'audio.assistant_volume',
+    'notifications.volume',
+    'ha.tap_sound_volume',
+    'voice_chimes.wake_volume',
+    'voice_chimes.done_volume',
+    'voice_chimes.error_volume',
+    'voice_chimes.alert_volume',
+    'voice_chimes.announce_volume',
+    'audio.adaptive_volume_assistant',
+    'audio.adaptive_volume_media',
+    'audio.adaptive_volume_intercom',
+    'audio.adaptive_volume_curve',
+    'screensaver.gallery_items',
+    'screensaver.local_folder',
+    'screensaver.clock_background',
+    'notifications.chime_file',
+    'launcher.apps',
+    'motion.sensitivity',
+    'motion.fps',
+    'face.sensitivity',
+    'camera.snapshot_resolution',
+    'motion.use_entity',
+    'motion.entity',
+    'browser.cutout_mode',
+    'screen.orientation',
+    'intercom.volume',
+    'intercom.ring_volume',
+    'intercom.answer_mode',
+    'voice.mute',
+    'voice.tts_output',
+    'dashboards.ui_scale',
+    'dashboards.text_scale',
+  },
+  // Before the announcement volume joined (issue #1882).
+  {
+    'browser.zoom',
+    'screensaver.website_zoom',
+    'screensaver.clock_scale',
+    'screensaver.widget_scale',
+    'screensaver.immich_metadata_scale',
+    'screensaver.glance_scale',
+    'face.preview_scale',
+    'sendspin.player_size',
+    'screen.default_brightness',
+    'screen.adaptive_min_brightness',
+    'screen.adaptive_max_brightness',
+    'screen.adaptive_dark_lux',
+    'screen.adaptive_bright_lux',
+    'screen.adaptive_use_entity',
+    'screen.adaptive_light_entity',
+    'screensaver.brightness_level',
+    'screensaver.dim_level',
+    'audio.media_volume',
+    'audio.assistant_volume',
+    'notifications.volume',
+    'ha.tap_sound_volume',
+    'voice_chimes.wake_volume',
+    'voice_chimes.done_volume',
+    'voice_chimes.error_volume',
+    'voice_chimes.alert_volume',
+    'voice_chimes.announce_volume',
+    'audio.adaptive_volume_assistant',
+    'audio.adaptive_volume_media',
+    'audio.adaptive_volume_intercom',
+    'audio.adaptive_volume_curve',
+    'screensaver.gallery_items',
+    'screensaver.local_folder',
+    'screensaver.clock_background',
+    'notifications.chime_file',
+    'launcher.apps',
+    'motion.sensitivity',
+    'motion.fps',
+    'face.sensitivity',
+    'camera.snapshot_resolution',
+    'motion.use_entity',
+    'motion.entity',
+    'browser.cutout_mode',
+    'screen.orientation',
+    'intercom.volume',
+    'intercom.ring_volume',
+    'intercom.answer_mode',
+    'voice.mute',
+    'voice.tts_output',
+    'dashboards.ui_scale',
+    'dashboards.text_scale',
+    'browser.render_scale',
+  },
+  // Before the App Launcher's display joined (issue #1942).
+  {
+    'browser.zoom',
+    'screensaver.website_zoom',
+    'screensaver.clock_scale',
+    'screensaver.widget_scale',
+    'screensaver.immich_metadata_scale',
+    'screensaver.glance_scale',
+    'face.preview_scale',
+    'sendspin.player_size',
+    'screen.default_brightness',
+    'screen.adaptive_min_brightness',
+    'screen.adaptive_max_brightness',
+    'screen.adaptive_dark_lux',
+    'screen.adaptive_bright_lux',
+    'screen.adaptive_use_entity',
+    'screen.adaptive_light_entity',
+    'screensaver.brightness_level',
+    'screensaver.dim_level',
+    'audio.media_volume',
+    'audio.assistant_volume',
+    'notifications.volume',
+    'ha.tap_sound_volume',
+    'voice_chimes.wake_volume',
+    'voice_chimes.done_volume',
+    'voice_chimes.error_volume',
+    'voice_chimes.alert_volume',
+    'voice_chimes.announce_volume',
+    'audio.adaptive_volume_assistant',
+    'audio.adaptive_volume_media',
+    'audio.adaptive_volume_intercom',
+    'audio.adaptive_volume_curve',
+    'screensaver.gallery_items',
+    'screensaver.local_folder',
+    'screensaver.clock_background',
+    'notifications.chime_file',
+    'launcher.apps',
+    'motion.sensitivity',
+    'motion.fps',
+    'face.sensitivity',
+    'camera.snapshot_resolution',
+    'motion.use_entity',
+    'motion.entity',
+    'browser.cutout_mode',
+    'screen.orientation',
+    'intercom.volume',
+    'intercom.ring_volume',
+    'intercom.answer_mode',
+    'voice.mute',
+    'voice.tts_output',
+    'voice.tts_output_volume',
+    'dashboards.ui_scale',
+    'dashboards.text_scale',
+    'browser.render_scale',
+  },
+  // Before the word that hangs up an intercom call joined (issue #1976).
+  {
+    'browser.zoom',
+    'screensaver.website_zoom',
+    'screensaver.clock_scale',
+    'screensaver.widget_scale',
+    'screensaver.immich_metadata_scale',
+    'screensaver.glance_scale',
+    'face.preview_scale',
+    'sendspin.player_size',
+    'screen.default_brightness',
+    'screen.adaptive_min_brightness',
+    'screen.adaptive_max_brightness',
+    'screen.adaptive_dark_lux',
+    'screen.adaptive_bright_lux',
+    'screen.adaptive_use_entity',
+    'screen.adaptive_light_entity',
+    'screensaver.brightness_level',
+    'screensaver.dim_level',
+    'audio.media_volume',
+    'audio.assistant_volume',
+    'notifications.volume',
+    'ha.tap_sound_volume',
+    'voice_chimes.wake_volume',
+    'voice_chimes.done_volume',
+    'voice_chimes.error_volume',
+    'voice_chimes.alert_volume',
+    'voice_chimes.announce_volume',
+    'audio.adaptive_volume_assistant',
+    'audio.adaptive_volume_media',
+    'audio.adaptive_volume_intercom',
+    'audio.adaptive_volume_curve',
+    'screensaver.gallery_items',
+    'screensaver.local_folder',
+    'screensaver.clock_background',
+    'notifications.chime_file',
+    'launcher.apps',
+    'launcher.display',
+    'motion.sensitivity',
+    'motion.fps',
+    'face.sensitivity',
+    'camera.snapshot_resolution',
+    'motion.use_entity',
+    'motion.entity',
+    'browser.cutout_mode',
+    'screen.orientation',
+    'intercom.volume',
+    'intercom.ring_volume',
+    'intercom.answer_mode',
+    'voice.mute',
+    'voice.tts_output',
+    'voice.tts_output_volume',
+    'dashboards.ui_scale',
+    'dashboards.text_scale',
+    'browser.render_scale',
+  },
 ];
 
 /// Hidden settings that travel in a fleet exactly when another one does:
@@ -13694,13 +15911,14 @@ const fleetFollowsKey = {
   'screen.adaptive_point3_position': 'screen.adaptive_min_brightness',
   'screen.adaptive_point3_level': 'screen.adaptive_min_brightness',
   'screen.adaptive_inverted': 'screen.adaptive_min_brightness',
-  // The kiosk's apps are picked out of the launcher's, which name this
-  // device's own packages.
-  'kiosk.allowed_apps': 'launcher.apps',
+  // Each app's display goes where the display of them all goes.
+  'launcher.app_displays': 'launcher.display',
 };
 
 /// What a new follower gets unless the leader says otherwise.
 const fleetDefaultCategories = {
+  'Native Dashboards',
+  'Ground Control',
   'Home Assistant',
   'Voice Satellite',
   'Browser',
@@ -13955,6 +16173,19 @@ String effectiveHostname(String typed, String deviceName) {
   return esphomeNodeFromDeviceName(deviceName);
 }
 
+/// The name this kiosk goes by in Ground Control: the hostname above,
+/// else `kiosk-satellite-` and the end of the fleet id (the Android ID),
+/// the name the Bluetooth proxy takes without one. So a kiosk with no
+/// device name and no mDNS name still connects (Ground Control #15).
+/// Empty only while the fleet id is not written yet.
+String groundControlDeviceId(String typed, String deviceName, String fleetId) {
+  final named = effectiveHostname(typed, deviceName);
+  if (named.isNotEmpty) return named;
+  final id = esphomeNodeSlug(fleetId).replaceAll('-', '');
+  if (id.isEmpty) return '';
+  return 'kiosk-satellite-${id.length > 6 ? id.substring(id.length - 6) : id}';
+}
+
 const uiLanguage = SettingDef<String>(
   key: 'ui.language',
   type: SettingType.select,
@@ -14100,32 +16331,15 @@ const uiDrawerItems = SettingDef<String>(
   key: 'ui.drawer_items',
   type: SettingType.string,
   defaultValue: '',
-  title: 'Drawer menu items',
-  description: 'Choose the items the drawer menu shows and their order.',
+  title: 'Quick Controls items',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Device',
   section: 'User Interface',
 );
 
-// Settings > Navigation: how the kiosk is moved around. Classic is the
-// drawer menu and the gestures it came with, Compass lays views out in a
-// cross and swipes between them, with a Menu view in place of the drawer.
-const navStyle = SettingDef<String>(
-  key: 'nav.style',
-  type: SettingType.select,
-  defaultValue: 'classic',
-  options: ['classic', 'compass'],
-  optionLabels: {'classic': 'Classic', 'compass': 'Compass'},
-  title: 'Navigation style',
-  description:
-      'Classic keeps the drawer menu, pull to refresh and the dashboard '
-      'carousel. Compass swipes between views laid out in a cross.',
-  category: 'Navigation',
-  section: 'Navigation style',
-);
-
 /// The views around the center (see managers/navigation/compass_layout.dart
 /// for the stored shape). Edited in the layout editor on both surfaces,
-/// never typed. Empty is Home Assistant with the Menu on its left.
+/// never typed. Empty is Home Assistant with Quick Controls on its left.
 const navCompassLayout = SettingDef<String>(
   key: 'nav.compass_layout',
   type: SettingType.string,
@@ -14136,10 +16350,57 @@ const navCompassLayout = SettingDef<String>(
       'views and one of each other kind.',
   category: 'Navigation',
   section: 'Compass layout',
-  dependsOn: 'nav.style',
-  dependsOnValue: 'compass',
   validator: validateCompassLayout,
   normalizer: normalizeCompassLayout,
+);
+
+const navCompassTrigger = SettingDef<String>(
+  key: 'nav.compass_trigger',
+  type: SettingType.select,
+  defaultValue: 'edges',
+  options: ['edges', 'anywhere', 'two_finger'],
+  optionLabels: {
+    'edges': 'Screen edges',
+    'anywhere': 'Anywhere on screen',
+    'two_finger': 'Two-finger swipe only',
+  },
+  title: 'Swipe trigger',
+  description:
+      'Start one-finger swipes at the screen edges, allow one-finger swipes '
+      'anywhere on screen or require a two-finger swipe.',
+  category: 'Navigation',
+  section: 'Compass options',
+);
+
+const navCompassEdgeWidth = SettingDef<num>(
+  key: 'nav.compass_edge_width',
+  type: SettingType.number,
+  defaultValue: 96,
+  min: 16,
+  max: 176,
+  step: 4,
+  unit: 'px',
+  title: 'Edge swipe width',
+  description:
+      'How far from each screen edge a one-finger swipe can start. Increase '
+      'this if a recessed wall frame covers the edges.',
+  category: 'Navigation',
+  section: 'Compass options',
+  dependsOn: 'nav.compass_trigger',
+  dependsOnValue: 'edges',
+);
+
+const navCompassTwoFinger = SettingDef<bool>(
+  key: 'nav.compass_two_finger',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Enable two-finger swipe',
+  description:
+      'Swipe with two fingers anywhere on screen to move between views.',
+  category: 'Navigation',
+  section: 'Compass options',
+  dependsOn: 'nav.compass_trigger',
+  dependsOnValue: ['edges', 'anywhere'],
 );
 
 const navCompassAnimation = SettingDef<String>(
@@ -14152,8 +16413,6 @@ const navCompassAnimation = SettingDef<String>(
   description: 'Zoom out to show the views around, or slide straight across.',
   category: 'Navigation',
   section: 'Compass options',
-  dependsOn: 'nav.style',
-  dependsOnValue: 'compass',
 );
 
 const navCompassPosition = SettingDef<bool>(
@@ -14164,8 +16423,6 @@ const navCompassPosition = SettingDef<bool>(
   description: 'A small map of where you are.',
   category: 'Navigation',
   section: 'Compass options',
-  dependsOn: 'nav.style',
-  dependsOnValue: 'compass',
 );
 
 /// Back to the center view after this long without a touch. 0 stays put.
@@ -14183,23 +16440,16 @@ const navCompassReturnMinutes = SettingDef<num>(
       'to stay on the view.',
   category: 'Navigation',
   section: 'Compass options',
-  dependsOn: 'nav.style',
-  dependsOnValue: 'compass',
 );
 
-// The Menu view draws the drawer menu's own list, so its items are picked
-// there.
 const navCompassMenuItems = SettingDef<String>(
   key: 'nav.compass_menu_items',
   type: SettingType.string,
   defaultValue: '',
-  title: 'Menu items',
-  description:
-      'What the Quick Controls view shows. Shared with the drawer menu.',
+  title: 'Quick Controls items',
+  description: 'Choose the items shown in Quick Controls and their order.',
   category: 'Navigation',
   section: 'Compass options',
-  dependsOn: 'nav.style',
-  dependsOnValue: 'compass',
   linksTo: 'ui.drawer_items',
 );
 
@@ -14272,6 +16522,24 @@ const ledEnabled = SettingDef<bool>(
   category: 'LED Control',
 );
 
+// Every group's own brightness is a percentage of this one, so the whole
+// ring dims at once, such as at night from Home Assistant (issue #1688).
+const ledBrightness = SettingDef<num>(
+  key: 'led.brightness',
+  type: SettingType.number,
+  defaultValue: 100,
+  min: 5,
+  max: 100,
+  step: 1,
+  unit: '%',
+  title: 'Brightness',
+  description:
+      'How bright the lights shine overall. The brightness of each group '
+      'below is a percentage of this.',
+  category: 'LED Control',
+  dependsOn: 'led.enabled',
+);
+
 const ledAnimations = SettingDef<bool>(
   key: 'led.animations',
   type: SettingType.boolean,
@@ -14302,7 +16570,7 @@ const ledIdleBrightness = SettingDef<num>(
   defaultValue: 10,
   min: 5,
   max: 100,
-  step: 5,
+  step: 1,
   unit: '%',
   title: 'Brightness',
   description: 'How bright the lights shine for this.',
@@ -14331,8 +16599,71 @@ const ledIdleStyle = SettingDef<String>(
   description: 'How the lights show while idle.',
   category: 'LED Control',
   section: 'Idle',
-  options: ['solid', 'breathe'],
-  optionLabels: {'solid': 'Solid', 'breathe': 'Breathing'},
+  // The looks in LedScene's ledIdleLooks, in the same order.
+  options: [
+    'solid',
+    'breathe',
+    'pulse',
+    'heartbeat',
+    'wave',
+    'shimmer',
+    'sparkle',
+    'flicker',
+    'comet',
+    'marquee',
+    'sweep',
+    'fan',
+    'fill',
+    'twin_orbit',
+    'pendulum',
+    'rainbow',
+    'color_cycle',
+    'rainbow_comet',
+    'rainbow_sparkle',
+    'candlelight',
+    'campfire',
+    'lava',
+    'northern_lights',
+    'sunset',
+    'ocean',
+    'frost',
+    'forest',
+    'candy_cane',
+    'holiday',
+    'neon',
+  ],
+  optionLabels: {
+    'solid': 'Solid',
+    'breathe': 'Breathing',
+    'pulse': 'Pulse',
+    'heartbeat': 'Heartbeat',
+    'wave': 'Wave',
+    'shimmer': 'Shimmer',
+    'sparkle': 'Sparkle',
+    'flicker': 'Flicker',
+    'comet': 'Comet',
+    'marquee': 'Marquee',
+    'sweep': 'Sweep',
+    'fan': 'Fan',
+    'fill': 'Fill',
+    'twin_orbit': 'Twin orbit',
+    'pendulum': 'Pendulum',
+    'rainbow': 'Rainbow',
+    'color_cycle': 'Color cycle',
+    'rainbow_comet': 'Rainbow comet',
+    'rainbow_sparkle': 'Rainbow sparkle',
+    'candlelight': 'Candlelight',
+    'campfire': 'Campfire',
+    'lava': 'Lava',
+    'northern_lights': 'Northern lights',
+    'sunset': 'Sunset',
+    'ocean': 'Ocean',
+    'frost': 'Frost',
+    'forest': 'Forest',
+    'candy_cane': 'Candy cane',
+    'holiday': 'Holiday',
+    'neon': 'Neon',
+  },
   dependsOn: 'led.idle.enabled',
 );
 
@@ -14353,7 +16684,7 @@ const ledVoiceBrightness = SettingDef<num>(
   defaultValue: 100,
   min: 5,
   max: 100,
-  step: 5,
+  step: 1,
   unit: '%',
   title: 'Brightness',
   description: 'How bright the lights shine for this.',
@@ -14428,7 +16759,7 @@ const ledTimersBrightness = SettingDef<num>(
   defaultValue: 100,
   min: 5,
   max: 100,
-  step: 5,
+  step: 1,
   unit: '%',
   title: 'Brightness',
   description: 'How bright the lights shine for this.',
@@ -14477,7 +16808,7 @@ const ledAlarmsBrightness = SettingDef<num>(
   defaultValue: 100,
   min: 5,
   max: 100,
-  step: 5,
+  step: 1,
   unit: '%',
   title: 'Brightness',
   description: 'How bright the lights shine for this.',
@@ -14515,7 +16846,7 @@ const ledIntercomBrightness = SettingDef<num>(
   defaultValue: 100,
   min: 5,
   max: 100,
-  step: 5,
+  step: 1,
   unit: '%',
   title: 'Brightness',
   description: 'How bright the lights shine for this.',
@@ -14553,7 +16884,7 @@ const ledNotificationsBrightness = SettingDef<num>(
   defaultValue: 100,
   min: 5,
   max: 100,
-  step: 5,
+  step: 1,
   unit: '%',
   title: 'Brightness',
   description: 'How bright the lights shine for this.',
@@ -14591,7 +16922,7 @@ const ledMediaBrightness = SettingDef<num>(
   defaultValue: 30,
   min: 5,
   max: 100,
-  step: 5,
+  step: 1,
   unit: '%',
   title: 'Brightness',
   description: 'How bright the lights shine for this.',
@@ -14628,6 +16959,7 @@ const ledMediaStyle = SettingDef<String>(
 /// Every LED Control setting, hidden together where there are no lights.
 const ledSettings = <SettingDef<Object>>[
   ledEnabled,
+  ledBrightness,
   ledAnimations,
   ledIdleEnabled,
   ledIdleBrightness,
@@ -14658,9 +16990,324 @@ const ledSettings = <SettingDef<Object>>[
   ledMediaStyle,
 ];
 
+/// Settings > Native Dashboards > User Interface > Skin: how native
+/// dashboards look and sound. Default is the Kiosk Satellite look. Glass
+/// gives the cards the look of the Weather Mood screensaver's glass chips
+/// over a gradient of its own. Notebook draws them by hand in ink on a
+/// ruled page, in a handwriting face. Wood cuts them from a sheet of wood
+/// and lays them on a wooden page. Linen is warm paper tones with white
+/// cards, soft shadows and quiet colors. Skins plugins bring join the list
+/// later. The key keeps its first name, theme.
+const nativeDashboardsTheme = SettingDef<String>(
+  key: 'dashboards.theme',
+  type: SettingType.select,
+  defaultValue: 'default',
+  title: 'Skin',
+  description: 'How native dashboards look and sound.',
+  category: 'Native Dashboards',
+  section: 'Skin',
+  subpage: 'User Interface',
+  options: ['default', 'glass', 'notebook', 'wood', 'linen'],
+  optionLabels: {
+    'default': 'Default',
+    'glass': 'Glass',
+    'notebook': 'Notebook',
+    'wood': 'Wood',
+    'linen': 'Linen',
+  },
+);
+
+/// What lies behind the cards: the skin's own background, or one the
+/// person picks that overrides it, a solid color, a gradient, a photo from
+/// the gallery or an image from the web.
+const nativeDashboardsBackground = SettingDef<String>(
+  key: 'dashboards.background',
+  type: SettingType.select,
+  defaultValue: 'theme',
+  title: 'Background',
+  description:
+      "What lies behind the cards: the skin's own, a color, a gradient or an "
+      'image.',
+  category: 'Native Dashboards',
+  section: 'Skin',
+  subpage: 'User Interface',
+  options: ['theme', 'color', 'gradient', 'image', 'image_url'],
+  optionLabels: {
+    'theme': 'Skin',
+    'color': 'Color',
+    'gradient': 'Gradient',
+    'image': 'Image',
+    'image_url': 'Image URL',
+  },
+);
+
+/// A plugin's native dashboard skin as the Skin setting stores it:
+/// `plugin:`, the plugin's id, `/` and the skin's key. While that plugin is
+/// on, the dashboards wear it, and without it the Default skin.
+bool isPluginDashboardSkin(Object? value) =>
+    value is String &&
+    RegExp(
+      r'^plugin:[a-z][a-z0-9_-]{0,63}/[a-z][a-z0-9-]{0,39}$',
+    ).hasMatch(value);
+
+/// Stored as "r,g,b" like every color setting, so both UIs draw their
+/// color picker for it.
+const nativeDashboardsBackgroundColor = SettingDef<String>(
+  key: 'dashboards.background_color',
+  type: SettingType.string,
+  defaultValue: '30,58,138',
+  title: 'Background color',
+  description: 'The color behind the cards.',
+  category: 'Native Dashboards',
+  section: 'Skin',
+  subpage: 'User Interface',
+  dependsOn: 'dashboards.background',
+  dependsOnValue: 'color',
+);
+
+/// The name of one of the app's gradients, which has a look for the light
+/// theme and one for the dark theme, or a gradient as CSS writes it. Both
+/// UIs draw a grid of them for it.
+const nativeDashboardsBackgroundGradient = SettingDef<String>(
+  key: 'dashboards.background_gradient',
+  type: SettingType.string,
+  defaultValue: defaultGradient,
+  title: 'Gradient',
+  description: 'The gradient behind the cards.',
+  category: 'Native Dashboards',
+  section: 'Skin',
+  subpage: 'User Interface',
+  dependsOn: 'dashboards.background',
+  dependsOnValue: 'gradient',
+  validator: validateGradient,
+);
+
+/// A gradient's name or a CSS gradient the app draws.
+String? validateGradient(Object? value) => value is String && isGradient(value)
+    ? null
+    : 'Not a linear-gradient or radial-gradient.';
+
+/// A photo picked from the gallery, never typed: the path of the app's
+/// copy of it in app documents (dashboard_bg), since the picker's own copy
+/// may be purged. The remote admin uploads one from the computer instead
+/// (dashboardBackgroundUpload). An image that cannot be read shows the
+/// skin's own background.
+const nativeDashboardsBackgroundImage = SettingDef<String>(
+  key: 'dashboards.background_image',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Background image',
+  description: "A photo from the device's gallery.",
+  category: 'Native Dashboards',
+  section: 'Skin',
+  subpage: 'User Interface',
+  dependsOn: 'dashboards.background',
+  dependsOnValue: 'image',
+  validator: validateClockBackground,
+);
+
+/// An image the device fetches from the web.
+const nativeDashboardsBackgroundUrl = SettingDef<String>(
+  key: 'dashboards.background_url',
+  type: SettingType.string,
+  defaultValue: '',
+  title: 'Image URL',
+  description: 'The address of an image the device fetches.',
+  category: 'Native Dashboards',
+  section: 'Skin',
+  subpage: 'User Interface',
+  dependsOn: 'dashboards.background',
+  dependsOnValue: 'image_url',
+  validator: validateImageUrl,
+);
+
+/// How often an Image URL background is fetched again on its own: a photo
+/// service such as Picsum keeps the same address for a new picture each
+/// time, so nothing else would ever load another. Writing the address
+/// fetches at once whatever this says. Whole minutes typed in, as the
+/// clock screensaver's Refresh URL background.
+const nativeDashboardsBackgroundRefresh = SettingDef<num>(
+  key: 'dashboards.background_refresh',
+  type: SettingType.number,
+  defaultValue: 0,
+  title: 'Refresh image',
+  description:
+      'Minutes between fetches of the image. 0 fetches it only when the '
+      'address is saved.',
+  category: 'Native Dashboards',
+  section: 'Skin',
+  subpage: 'User Interface',
+  dependsOn: 'dashboards.background',
+  dependsOnValue: 'image_url',
+  validator: validateClockBackgroundRefresh,
+);
+
+/// An http or https address with a host, or nothing.
+String? validateImageUrl(Object? value) {
+  final text = '${value ?? ''}'.trim();
+  if (text.isEmpty) return null;
+  final uri = Uri.tryParse(text);
+  if (!isClockBackgroundUrl(text) || uri == null || uri.host.isEmpty) {
+    return 'Enter a full image URL';
+  }
+  return null;
+}
+
+/// Native dashboards at a size of their own: [nativeDashboardsUiScale]
+/// lays them out as on a screen that much smaller and draws them that much
+/// larger, cards, icons and room alike, and [nativeDashboardsTextScale]
+/// sizes only their text, the cards sized to their content growing with
+/// it. Both are this screen's, so the fleet leaves them out by default.
+const nativeDashboardsUiScale = SettingDef<num>(
+  key: 'dashboards.ui_scale',
+  type: SettingType.number,
+  defaultValue: 100,
+  title: 'UI scale',
+  description: 'Size of everything on native dashboards.',
+  category: 'Native Dashboards',
+  section: 'Sizing',
+  subpage: 'User Interface',
+  min: 50,
+  max: 200,
+  step: 5,
+  unit: '%',
+);
+
+const nativeDashboardsTextScale = SettingDef<num>(
+  key: 'dashboards.text_scale',
+  type: SettingType.number,
+  defaultValue: 100,
+  title: 'Text scale',
+  description: 'Size of the text on native dashboards.',
+  category: 'Native Dashboards',
+  section: 'Sizing',
+  subpage: 'User Interface',
+  min: 50,
+  max: 200,
+  step: 5,
+  unit: '%',
+);
+
+/// Settings > Native Dashboards > User Interface > Dashboard carousel: a
+/// swipe on a native dashboard slides it to the next or previous of its
+/// views, in Classic and in Compass alike. Under Compass a swipe past the
+/// first or the last view moves on to the Compass view that way. Off by
+/// default: the views change by the Navigation card and by links, as
+/// before.
+const nativeDashboardsCarousel = SettingDef<bool>(
+  key: 'dashboards.carousel',
+  type: SettingType.boolean,
+  defaultValue: false,
+  title: 'Enable dashboard carousel',
+  description:
+      'Swipe on a native dashboard to move between its views. Swipes on '
+      'sliders, dials, maps and scrolling cards are left alone.',
+  category: 'Native Dashboards',
+  section: 'Dashboard carousel',
+  subpage: 'User Interface',
+);
+
+/// The way the views lie: side by side or one under the other.
+const nativeDashboardsCarouselDirection = SettingDef<String>(
+  key: 'dashboards.carousel_direction',
+  type: SettingType.select,
+  defaultValue: 'horizontal',
+  title: 'Swipe direction',
+  description: 'Swipe left and right or up and down to change views.',
+  category: 'Native Dashboards',
+  section: 'Dashboard carousel',
+  subpage: 'User Interface',
+  options: ['horizontal', 'vertical'],
+  optionLabels: {'horizontal': 'Horizontal', 'vertical': 'Vertical'},
+  dependsOn: 'dashboards.carousel',
+);
+
+/// Settings > Native Dashboards > User Interface > Haptics: the feedback
+/// a press, a hold or a drag on a native dashboard gives. A buzz from the vibration motor and the
+/// skin's tap sound, both on by default, as on the Home Assistant
+/// dashboard. The sound itself comes from the dashboard's theme: the
+/// Default theme plays the At a Glance row's tock, and a theme from a
+/// plugin can bring its own.
+const nativeDashboardsHaptics = SettingDef<bool>(
+  key: 'dashboards.haptics',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Enable haptics',
+  description:
+      'Vibrate when buttons, sliders and dials on native dashboards are '
+      'used. Requires a vibration motor.',
+  category: 'Native Dashboards',
+  section: 'Haptics',
+  subpage: 'User Interface',
+);
+
+/// The buzz's strength. A drag's steps sit one level softer, as on the
+/// Home Assistant dashboard.
+const nativeDashboardsHapticsStrength = SettingDef<String>(
+  key: 'dashboards.haptics_strength',
+  type: SettingType.select,
+  defaultValue: 'medium',
+  title: 'Vibration strength',
+  description: 'How strong the vibration feels.',
+  category: 'Native Dashboards',
+  section: 'Haptics',
+  subpage: 'User Interface',
+  options: ['light', 'medium', 'strong'],
+  optionLabels: {'light': 'Light', 'medium': 'Medium', 'strong': 'Strong'},
+  dependsOn: 'dashboards.haptics',
+);
+
+const nativeDashboardsTapSound = SettingDef<bool>(
+  key: 'dashboards.tap_sound',
+  type: SettingType.boolean,
+  defaultValue: true,
+  title: 'Play tap sounds',
+  description:
+      "Play the skin's tap sound when buttons, sliders and dials on "
+      'native dashboards are used.',
+  category: 'Native Dashboards',
+  section: 'Haptics',
+  subpage: 'User Interface',
+);
+
+/// The tock plays on the media stream, as on the At a Glance row, so the
+/// volume is a share of the media volume. A drag's steps play quieter.
+const nativeDashboardsTapSoundVolume = SettingDef<num>(
+  key: 'dashboards.tap_sound_volume',
+  type: SettingType.number,
+  defaultValue: 50,
+  min: 5,
+  max: 100,
+  step: 5,
+  unit: '%',
+  title: 'Tap sound volume',
+  description: 'How loud the tap sound plays, as a share of the media volume.',
+  category: 'Native Dashboards',
+  section: 'Haptics',
+  subpage: 'User Interface',
+  dependsOn: 'dashboards.tap_sound',
+);
+
 const List<SettingDef<Object>> allSettings = [
-  navStyle,
+  nativeDashboardsTheme,
+  nativeDashboardsBackground,
+  nativeDashboardsBackgroundColor,
+  nativeDashboardsBackgroundGradient,
+  nativeDashboardsBackgroundImage,
+  nativeDashboardsBackgroundUrl,
+  nativeDashboardsBackgroundRefresh,
+  nativeDashboardsUiScale,
+  nativeDashboardsTextScale,
+  nativeDashboardsCarousel,
+  nativeDashboardsCarouselDirection,
+  nativeDashboardsHaptics,
+  nativeDashboardsHapticsStrength,
+  nativeDashboardsTapSound,
+  nativeDashboardsTapSoundVolume,
   navCompassLayout,
+  navCompassTrigger,
+  navCompassEdgeWidth,
+  navCompassTwoFinger,
   navCompassAnimation,
   navCompassPosition,
   navCompassReturnMinutes,
@@ -14668,8 +17315,7 @@ const List<SettingDef<Object>> allSettings = [
   startUrl,
   secureProxy,
   autoReloadOnError,
-  pullToRefresh,
-  pullToRefreshClearCache,
+  browserRenderScale,
   browserZoom,
   pinchToZoom,
   disableScrolling,
@@ -14695,42 +17341,32 @@ const List<SettingDef<Object>> allSettings = [
   kioskDisablePower,
   kioskDisableHome,
   kioskDisableContextMenus,
-  kioskDisablePullRefresh,
-  kioskDisableGestures,
+  kioskAllowDrawer,
+  kioskFaceSkipPin,
   gestureMappings,
   clapStrictness,
   handGestureHoldSeconds,
   ...ledSettings,
-  kioskAllowDrawer,
-  kioskAllowDashboard,
-  kioskAllowHaKiosk,
-  kioskAllowCamera,
-  kioskAllowIntercom,
-  kioskAllowAlarms,
-  kioskAllowTimers,
-  kioskAllowCalendar,
-  kioskAllowMusicLibrary,
-  kioskAllowMusic,
-  kioskAllowSendspinPlayer,
-  kioskAllowScreensaver,
-  kioskAllowHold,
-  kioskAllowLockdown,
-  kioskAllowTheme,
-  kioskAllowApps,
-  kioskAllowedApps,
   lockdownEnabled,
   lockdownMenu,
   lockdownAutoUnlockMinutes,
   lockdownBlackout,
   lockdownAllowScreensaver,
+  lockdownAllowGlance,
+  lockdownAllowVoice,
   lockdownExitGesture,
+  lockdownFaceDisable,
+  lockdownFaceRelock,
   homeLauncherEnabled,
   homeKeepPinning,
   launcherEnabled,
   launcherApps,
+  launcherReturnButton,
   launcherAutoReturn,
   launcherAutoReturnSeconds,
   launcherAutoReturnMedia,
+  launcherDisplay,
+  launcherAppDisplays,
   launcherMenu,
   // The Screen & Audio page: screen first, then the volume mixer, then the
   // hand-built device pickers, then capture tuning. Both UIs render this
@@ -14749,6 +17385,7 @@ const List<SettingDef<Object>> allSettings = [
   adaptiveBrightness,
   adaptiveUseEntity,
   adaptiveLightEntity,
+  adaptiveResponseDelay,
   adaptiveMinBrightness,
   adaptiveMaxBrightness,
   adaptiveDarkLux,
@@ -14879,6 +17516,7 @@ const List<SettingDef<Object>> allSettings = [
   screensaverClock24h,
   screensaverClockAmPm,
   screensaverClockSeconds,
+  screensaverFlipSeconds,
   screensaverClockDate,
   screensaverClockScale,
   screensaverClockBackground,
@@ -14967,9 +17605,16 @@ const List<SettingDef<Object>> allSettings = [
   screensaverImmichShuffle,
   screensaverImmichTransition,
   screensaverImmichFill,
+  screensaverImmichCropFaces,
+  screensaverImmichCropVideos,
   screensaverImmichPairPortrait,
   screensaverImmichPairLandscape,
   screensaverImmichEdgeTaps,
+  screensaverImmichDoubleTap,
+  screensaverImmichProgressBar,
+  screensaverImmichProgressBarPosition,
+  screensaverImmichProgressBarColor,
+  screensaverImmichProgressBarTransparency,
   screensaverImmichMetadata,
   screensaverImmichMetadataAlbum,
   screensaverImmichMetadataDate,
@@ -15001,6 +17646,8 @@ const List<SettingDef<Object>> allSettings = [
   screensaverDashboardKiosk,
   screensaverDashboardHideHeader,
   screensaverDashboardHideSidebar,
+  screensaverNativeDashboard,
+  screensaverNativeDashboardDoubleTap,
   screensaverCalendarView,
   // The Widgets group: corner overlays riding over the mode panels above,
   // so it sits between them and the other overlay group, At a Glance.
@@ -15015,6 +17662,9 @@ const List<SettingDef<Object>> allSettings = [
   // heading at the end of the subpage.
   screensaverGlanceEnabled,
   screensaverGlanceNowPlaying,
+  screensaverGlanceHaptics,
+  screensaverGlanceTapSound,
+  screensaverGlanceTapSoundVolume,
   screensaverGlanceEntities,
   screensaverGlanceScale,
   screensaverGlanceFont,
@@ -15031,6 +17681,13 @@ const List<SettingDef<Object>> allSettings = [
   screensaverDismissOnFace,
   screensaverDismissOnFaceScreenOffOnly,
   screensaverPostponeOnFace,
+  screensaverFaceWho,
+  screensaverFaceLock,
+  screensaverFaceDarkLooks,
+  screensaverFaceLight,
+  screensaverFaceLightSource,
+  screensaverFaceLightBrightness,
+  screensaverFaceLightFade,
   faceSensitivity,
   facePreview,
   facePreviewSeconds,
@@ -15045,6 +17702,7 @@ const List<SettingDef<Object>> allSettings = [
   screensaverPostponeOnPerson,
   cameraEnabled,
   cameraDevice,
+  cameraRotation,
   cameraScanScreenLight,
   cameraSnapshotResolution,
   cameraDisableDetectionSnapshots,
@@ -15074,17 +17732,15 @@ const List<SettingDef<Object>> allSettings = [
   cameraOnvifEventsEntity,
   cameraRtspDateTime,
   cameraRtspDateTimeBackground,
+  cameraRtspDateTime24h,
   cameraRtspTls,
+  cameraFlashlight,
   screensaverScheduleEnabled,
   screensaverSchedule,
   wakeWordEnabled,
-  wakeWordPreferFp32,
   wakeWordBackground,
   wakeWordReturnToBackground,
-  wakeWordResumeTimeoutSeconds,
   wakeWordDiagnostics,
-  vsNativePipeline,
-  voiceRuntime,
   voiceEnabled,
   voiceMute,
   voiceSeamlessWake,
@@ -15092,6 +17748,7 @@ const List<SettingDef<Object>> allSettings = [
   voiceFollowupChime,
   voiceTtsOutput,
   voiceTtsOutputMode,
+  voiceTtsOutputVolume,
   voiceWakeWordEngine,
   voiceAmazonLocale,
   voiceWakeWords,
@@ -15124,6 +17781,12 @@ const List<SettingDef<Object>> allSettings = [
   voiceRealtimeGeminiSearch,
   voiceRealtimeGeminiProactive,
   voiceRealtimeGeminiValidated,
+  voiceRealtimeVercelApiKey,
+  voiceRealtimeVercelModel,
+  voiceRealtimeVercelVoice,
+  voiceRealtimeVercelEndpoint,
+  voiceRealtimeVercelReasoning,
+  voiceRealtimeVercelValidated,
   voiceRealtimeInstructions,
   voiceRealtimeIdleSeconds,
   voiceRealtimeSpeed,
@@ -15135,15 +17798,35 @@ const List<SettingDef<Object>> allSettings = [
   voiceRealtimeMcpToken,
   groundControlEnabled,
   groundControlAddress,
-  groundControlVoiceMatch,
   voiceMatchEnabled,
   voiceMatchPolicy,
-  voiceMatchPeople,
   voiceMatchRejected,
-  voiceMatchEndOnOtherVoice,
   voiceMatchSpeakerSensor,
   voiceMatchShowSpeaker,
   voiceMatchAllowEnroll,
+  voiceMatchEndOnOtherVoice,
+  voiceMatchWakeWordAligner,
+  voiceMatchIsolation,
+  visionMatchEnabled,
+  visionMatchFaceDetection,
+  visionMatchPresenceSensors,
+  visionMatchFaceRecognition,
+  visionMatchFaceConfirmsVoice,
+  visionMatchShowArrivals,
+  visionMatchShowActions,
+  visionMatchCardPosition,
+  visionMatchHandGestures,
+  // Used in other settings stays the last group on the page.
+  visionMatchLinkUsersSwitch,
+  visionMatchLinkFaceWho,
+  visionMatchLinkScreensaverLock,
+  visionMatchLinkFaceDarkLooks,
+  visionMatchLinkFaceLight,
+  visionMatchLinkKioskPin,
+  visionMatchLinkLockdownDisable,
+  visionMatchLinkLockdownRelock,
+  visionMatchLinkCalendarFocus,
+  visionMatchLinkTodoFocus,
   voiceWakeWordSensitivity,
   voiceWakeWordFineTune,
   voiceNoiseGate,
@@ -15160,6 +17843,8 @@ const List<SettingDef<Object>> allSettings = [
   voiceBackgroundOpacity,
   voiceTextScale,
   voiceReactiveBar,
+  voiceShowSpeakerName,
+  voiceShowSpeakerPicture,
   voiceShowCommand,
   voiceShowAnswer,
   voiceShowTools,
@@ -15167,13 +17852,26 @@ const List<SettingDef<Object>> allSettings = [
   voiceAnswerLinger,
   voiceResultsLinger,
   voiceAnnouncementLinger,
-  // The Timers page, in its groups' order: the untitled card, Shared
-  // timers, When a timer ends, Text to Speech, Pills.
+  voiceCompanionMode,
+  voiceCompanionOf,
+  voiceCompanionInvite,
+  voiceCompanionScreens,
+  // The Timers page, top to bottom: the untitled card with the switch,
+  // the view's scale, the menu link and Show timers as, the timers
+  // themselves (placed by the page), then the pages one after another:
+  // the one of the choice picked in Show timers as (Full screen view or
+  // Pills, none with Audio only), Shared timers and When a timer ends.
   timersEnabled,
+  timersViewScale,
+  timersMenu,
+  timersDisplay,
   timersShowOnStart,
   timersShowBeforeEnd,
   timersPauseScreensaver,
-  timersMenu,
+  voiceTimerNameInPill,
+  voiceTimerPillScale,
+  voiceTimerAlertPill,
+  voiceTimerNameOnAlert,
   voiceTimersShare,
   voiceTimersShareWith,
   voiceTimersReceive,
@@ -15188,15 +17886,9 @@ const List<SettingDef<Object>> allSettings = [
   timersTtsEngine,
   timersTtsLanguage,
   timersTtsVoice,
-  voiceTimerPills,
-  voiceTimerNameInPill,
-  voiceTimerPillScale,
-  voiceTimerAlertPill,
-  voiceTimerNameOnAlert,
   haUrl,
   haToken,
   haAutoLogin,
-  haSatelliteEntity,
   haCustomPages,
   haCustomPagesSocket,
   haKioskMode,
@@ -15232,8 +17924,8 @@ const List<SettingDef<Object>> allSettings = [
   pauseDashboardCameras,
   wsFilter,
   cameraAllowH265,
-  cameraPreferMse,
   cameraPreferHls,
+  cameraSnapshotWhileConnecting,
   cameraSingleAudio,
   cameraPinchZoom,
   cameraAutoDismissSeconds,
@@ -15245,8 +17937,11 @@ const List<SettingDef<Object>> allSettings = [
   sendspinPlayer,
   sendspinDuckPercent,
   sendspinEsphomeEntities,
+  sendspinMaGroupVolume,
   sendspinVolumeKeys,
   sendspinVolumeKeyStep,
+  sendspinShowInputs,
+  sendspinShowBluetooth,
   sendspinPlayerName,
   sendspinHandoff,
   sendspinEnabled,
@@ -15255,6 +17950,7 @@ const List<SettingDef<Object>> allSettings = [
   sendspinSyncOffset,
   sendspinGroupVolume,
   sendspinMasterVolume,
+  sendspinRequirePairing,
   // The AirPlay page takes the Sendspin Player page's place when picked.
   airplayEnabled,
   airplayName,
@@ -15263,23 +17959,26 @@ const List<SettingDef<Object>> allSettings = [
   airplayTakeover,
   sendspinMaUrl,
   sendspinMaToken,
-  sendspinMaInputs,
   sendspinMaShortcut,
   sendspinMaOpenFullscreen,
   sendspinMaAutoClose,
   sendspinMaHideClose,
   sendspinMaZoom,
   sendspinSonosGroupVolume,
-  sendspinSonosInputs,
   librarySource,
+  libraryPlaylistOrder,
   libraryNowPlayingButton,
   libraryIdleCloseMinutes,
   libraryMenu,
   libraryTextScale,
   librarySquareArtwork,
+  libraryProviderIcons,
   libraryGridDensity,
+  libraryListView,
+  libraryNavigation,
   librarySourcePicker,
   librarySpeakerPill,
+  libraryHidden,
   librarySort,
   libraryAlbumArtists,
   sendspinSonosHosts,
@@ -15309,6 +18008,8 @@ const List<SettingDef<Object>> allSettings = [
   sendspinFullscreenSplit,
   sendspinFullscreenPhotoFill,
   sendspinFullscreenOverrideBrightness,
+  sendspinFullscreenSplitHideArt,
+  sendspinFullscreenSplitHideLyrics,
   sendspinLyricsEnabled,
   sendspinLyricsSource,
   sendspinLyricsFallback,
@@ -15316,6 +18017,7 @@ const List<SettingDef<Object>> allSettings = [
   sendspinPlayerPos,
   voiceTimerPosition,
   sendspinClientId,
+  sendspinIdentityState,
   sendspinPlayerActive,
   sendspinKeptFor,
   sendspinLocalPlayerName,
@@ -15342,6 +18044,7 @@ const List<SettingDef<Object>> allSettings = [
   voiceChimeAnnounceVolume,
   notificationsChimeFile,
   notificationsVolume,
+  notificationsAlarmStream,
   announcementsEnabled,
   announcementsTtsEngine,
   announcementsTtsLanguage,
@@ -15381,8 +18084,23 @@ const List<SettingDef<Object>> allSettings = [
   remotePassword,
   remoteFleetDiscovery,
   remoteAdminUrl,
+  batterySaverEnabled,
+  batterySaverMenu,
+  batterySaverDisableWhenPlugged,
+  batterySaverPluggedMinLevel,
+  batterySaverMulticastLock,
+  batterySaverWifiLock,
+  batterySaverCpuLock,
+  batterySaverAudioLock,
+  batterySaverBluetoothScan,
+  batterySaverLocation,
+  batterySaverWebview,
+  batterySaverCamera,
+  batterySaverEsphome,
   updateSource,
   updateSourceUrl,
+  updateCheckInterval,
+  updateCheckOnStart,
   androidUpdatePolicy,
   androidUpdateWindowStart,
   androidUpdateWindowEnd,
@@ -15418,6 +18136,7 @@ const List<SettingDef<Object>> allSettings = [
   intercomMaxCallMinutes,
   intercomHangupKey,
   intercomHangupKeyRinging,
+  intercomHangupVoice,
   intercomCallButtons,
   intercomVideo,
   intercomVideoQuality,
@@ -15431,8 +18150,11 @@ const List<SettingDef<Object>> allSettings = [
   alarmsEaseInSeconds,
   alarmsTone,
   alarmsMusic,
+  alarmsKeepMusic,
   alarmsSnoozeMinutes,
+  alarmsStopWord,
   alarmsSilenceAfterMinutes,
+  alarmsSunriseOnNew,
   alarmsSunriseMinutes,
   alarmsSkipMinutes,
   alarmsPhrase,
@@ -15445,8 +18167,38 @@ const List<SettingDef<Object>> allSettings = [
   calendarWeekStart,
   calendarClock24h,
   calendarWeatherEntity,
+  calendarShowTodo,
+  calendarTodoLists,
+  calendarTodoOpen,
   calendarAllowEdit,
   calendarAllowDelete,
+  calendarFaceFocus,
   calendarIdleCloseMinutes,
   calendarMenu,
+  todoLists,
+  todoHidden,
+  todoSort,
+  todoShowCompleted,
+  todoLastList,
+  todoOpenOn,
+  todoAddAgain,
+  todoAllowEdit,
+  todoAllowDelete,
+  todoFaceFocus,
+  todoIdleCloseMinutes,
+  todoMenu,
+  usersDirectory,
+  usersGuest,
+  usersRoles,
+  usersPins,
+  usersHaTokens,
+  usersMaTokens,
+  usersDefaultProfile,
+  usersAllowedProfiles,
+  usersShowInDrawer,
+  usersIdleRevertMinutes,
+  usersVisionSwitch,
+  usersVisionSwitchPin,
+  usersVoiceSwitch,
+  usersVoiceSwitchPin,
 ];

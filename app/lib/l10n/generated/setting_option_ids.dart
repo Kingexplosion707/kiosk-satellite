@@ -9,6 +9,12 @@ const settingOptionMessageIds = <String, Map<String, String>>{
     "github": "deviceUpdateGithub",
     "custom": "deviceUpdateCustom"
   },
+  "update.check_interval": {
+    "12": "deviceUpdateEvery12Hours",
+    "24": "deviceUpdateEvery24Hours",
+    "72": "deviceUpdateEvery3Days",
+    "168": "deviceUpdateOnceAWeek"
+  },
   "android_update.policy": {
     "ask": "deviceAndroidUpdateAsk",
     "automatic": "deviceAndroidUpdateAutomatic",
@@ -92,7 +98,12 @@ const settingOptionMessageIds = <String, Map<String, String>>{
   },
   "screensaver.media_video_length": {
     "full": "screensaverMediaVideoLengthFull",
-    "interval": "screensaverMediaVideoLengthInterval"
+    "interval": "screensaverMediaVideoLengthInterval",
+    "15": "screensaverMediaVideoLength15",
+    "30": "screensaverMediaVideoLength30",
+    "60": "screensaverMediaVideoLength60",
+    "120": "screensaverMediaVideoLength120",
+    "300": "screensaverMediaVideoLength300"
   },
   "screensaver.media_transition": {
     "none": "screensaverMediaTransitionNone",
@@ -109,7 +120,12 @@ const settingOptionMessageIds = <String, Map<String, String>>{
   },
   "screensaver.gallery_video_length": {
     "full": "screensaverMediaVideoLengthFull",
-    "interval": "screensaverMediaVideoLengthInterval"
+    "interval": "screensaverMediaVideoLengthInterval",
+    "15": "screensaverMediaVideoLength15",
+    "30": "screensaverMediaVideoLength30",
+    "60": "screensaverMediaVideoLength60",
+    "120": "screensaverMediaVideoLength120",
+    "300": "screensaverMediaVideoLength300"
   },
   "screensaver.gallery_transition": {
     "none": "screensaverMediaTransitionNone",
@@ -126,7 +142,12 @@ const settingOptionMessageIds = <String, Map<String, String>>{
   },
   "screensaver.local_video_length": {
     "full": "screensaverMediaVideoLengthFull",
-    "interval": "screensaverMediaVideoLengthInterval"
+    "interval": "screensaverMediaVideoLengthInterval",
+    "15": "screensaverMediaVideoLength15",
+    "30": "screensaverMediaVideoLength30",
+    "60": "screensaverMediaVideoLength60",
+    "120": "screensaverMediaVideoLength120",
+    "300": "screensaverMediaVideoLength300"
   },
   "screensaver.local_transition": {
     "none": "screensaverMediaTransitionNone",
@@ -143,7 +164,12 @@ const settingOptionMessageIds = <String, Map<String, String>>{
   },
   "screensaver.immich_video_length": {
     "full": "screensaverMediaVideoLengthFull",
-    "interval": "screensaverMediaVideoLengthInterval"
+    "interval": "screensaverMediaVideoLengthInterval",
+    "15": "screensaverMediaVideoLength15",
+    "30": "screensaverMediaVideoLength30",
+    "60": "screensaverMediaVideoLength60",
+    "120": "screensaverMediaVideoLength120",
+    "300": "screensaverMediaVideoLength300"
   },
   "screensaver.immich_transition": {
     "none": "screensaverMediaTransitionNone",
@@ -217,6 +243,12 @@ const settingOptionMessageIds = <String, Map<String, String>>{
     "front": "cameraFront",
     "back": "cameraBack"
   },
+  "camera.rotation": {
+    "0": "cameraRotationAutomatic",
+    "90": "cameraRotationClockwise",
+    "180": "cameraRotationUpsideDown",
+    "270": "cameraRotationCounterclockwise"
+  },
   "sendspin.player_source": {
     "": "mediaThisDevice"
   },
@@ -288,6 +320,12 @@ const settingOptionMessageIds = <String, Map<String, String>>{
     "answer": "intercomOptionHangupRingingAnswer",
     "decline": "intercomOptionHangupRingingDecline",
     "ignore": "intercomOptionHangupRingingIgnore"
+  },
+  "intercom.hangup_voice": {
+    "off": "intercomOptionHangupOff",
+    "stop_word": "intercomOptionHangupVoiceStopWord",
+    "wake_word": "intercomOptionHangupVoiceWakeWord",
+    "both": "intercomOptionHangupVoiceBoth"
   },
   "kiosk.exit_gesture": {
     "taps5": "kioskGestureTaps5",
@@ -377,13 +415,10 @@ const settingOptionMessageIds = <String, Map<String, String>>{
     "default": "voiceVadDefault",
     "voice-only": "voiceSkinVoiceOnly"
   },
-  "alarms.snooze_minutes": {
-    "5": "alarmsOption5Minutes",
-    "10": "alarmsOption10Minutes",
-    "15": "alarmsOption15Minutes",
-    "20": "alarmsOption20Minutes",
-    "25": "alarmsOption25Minutes",
-    "30": "alarmsOption30Minutes"
+  "alarms.stop_word": {
+    "stop": "gestureAlarmStop",
+    "snooze": "gestureAlarmSnooze",
+    "ignore": "intercomOptionHangupRingingIgnore"
   },
   "alarms.silence_after_minutes": {
     "5": "alarmsOption5Minutes",
@@ -393,6 +428,8 @@ const settingOptionMessageIds = <String, Map<String, String>>{
     "30": "alarmsOption30Minutes"
   },
   "alarms.sunrise_minutes": {
+    "1": "calendarIdle1Minute",
+    "5": "alarmsOption5Minutes",
     "10": "alarmsOption10Minutes",
     "15": "alarmsOption15Minutes",
     "20": "alarmsOption20Minutes",
@@ -448,6 +485,20 @@ const settingOptionMessageIds = <String, Map<String, String>>{
     "medium": "voiceRealtimeReasoningMedium",
     "high": "voiceRealtimeReasoningHigh"
   },
+  "voice.realtime_vercel_model": {
+    "": "voiceRealtimeProviderDefault"
+  },
+  "voice.realtime_vercel_voice": {
+    "": "voiceRealtimeProviderDefault"
+  },
+  "voice.realtime_vercel_reasoning": {
+    "": "voiceRealtimeReasoningDefault",
+    "minimal": "voiceRealtimeReasoningMinimal",
+    "low": "voiceRealtimeReasoningLow",
+    "medium": "voiceRealtimeReasoningMedium",
+    "high": "voiceRealtimeReasoningHigh",
+    "xhigh": "voiceRealtimeReasoningExtraHigh"
+  },
   "screensaver.media_metadata_position": {
     "top_left": "screensaverMediaTopLeft",
     "top_right": "screensaverMediaTopRight",
@@ -466,7 +517,35 @@ const settingOptionMessageIds = <String, Map<String, String>>{
   },
   "led.idle.style": {
     "solid": "settingLedIdleStyleOptionSolid",
-    "breathe": "settingLedIdleStyleOptionBreathe"
+    "breathe": "settingLedIdleStyleOptionBreathe",
+    "pulse": "settingLedIdleStyleOptionPulse",
+    "heartbeat": "settingLedIdleStyleOptionHeartbeat",
+    "wave": "settingLedIdleStyleOptionWave",
+    "shimmer": "settingLedIdleStyleOptionShimmer",
+    "sparkle": "settingLedIdleStyleOptionSparkle",
+    "flicker": "settingLedIdleStyleOptionFlicker",
+    "comet": "settingLedIdleStyleOptionComet",
+    "marquee": "settingLedIdleStyleOptionMarquee",
+    "sweep": "settingLedIdleStyleOptionSweep",
+    "fan": "settingLedIdleStyleOptionFan",
+    "fill": "settingLedIdleStyleOptionFill",
+    "twin_orbit": "settingLedIdleStyleOptionTwinOrbit",
+    "pendulum": "settingLedIdleStyleOptionPendulum",
+    "rainbow": "settingLedIdleStyleOptionRainbow",
+    "color_cycle": "settingLedIdleStyleOptionColorCycle",
+    "rainbow_comet": "settingLedIdleStyleOptionRainbowComet",
+    "rainbow_sparkle": "settingLedIdleStyleOptionRainbowSparkle",
+    "candlelight": "settingLedIdleStyleOptionCandlelight",
+    "campfire": "settingLedIdleStyleOptionCampfire",
+    "lava": "settingLedIdleStyleOptionLava",
+    "northern_lights": "settingLedIdleStyleOptionNorthernLights",
+    "sunset": "settingLedIdleStyleOptionSunset",
+    "ocean": "settingLedIdleStyleOptionOcean",
+    "frost": "settingLedIdleStyleOptionFrost",
+    "forest": "settingLedIdleStyleOptionForest",
+    "candy_cane": "settingLedIdleStyleOptionCandyCane",
+    "holiday": "settingLedIdleStyleOptionHoliday",
+    "neon": "settingLedIdleStyleOptionNeon"
   },
   "screensaver.url_transition": {
     "none": "screensaverMediaTransitionNone",
@@ -506,8 +585,14 @@ const settingOptionMessageIds = <String, Map<String, String>>{
     "5": "alarmsOption5Minutes",
     "10": "alarmsOption10Minutes"
   },
+  "timers.display": {
+    "view": "timersDisplayFullScreen",
+    "pills": "voiceSectionPills",
+    "none": "timersDisplayAudioOnly"
+  },
   "timers.silence_after": {
     "0": "calendarIdleNever",
+    "15": "intercomOptionAnswer15",
     "30": "intercomOptionAnswer30",
     "60": "calendarIdle1Minute",
     "120": "calendarIdle2Minutes",
@@ -518,6 +603,7 @@ const settingOptionMessageIds = <String, Map<String, String>>{
   },
   "timers.dismiss_after": {
     "0": "calendarIdleNever",
+    "15": "intercomOptionAnswer15",
     "30": "intercomOptionAnswer30",
     "60": "calendarIdle1Minute",
     "120": "calendarIdle2Minutes",
@@ -553,19 +639,29 @@ const settingOptionMessageIds = <String, Map<String, String>>{
   "library.source": {
     "": "screenAudioAutomatic"
   },
+  "library.playlist_order": {
+    "playlist": "libraryPlaylistOrderPlaylist",
+    "newest": "libraryPlaylistOrderNewest"
+  },
   "library.grid_density": {
     "comfortable": "libraryDensityComfortable",
     "standard": "libraryDensityStandard",
     "compact": "libraryDensityCompact"
+  },
+  "library.navigation": {
+    "auto": "screenAudioAutomatic",
+    "sidebar": "libraryNavigationSidebar",
+    "rail": "libraryNavigationRail"
   },
   "intercom.video_quality": {
     "low": "intercomOptionVideoLow",
     "medium": "intercomOptionVideoMedium",
     "high": "intercomOptionVideoHigh"
   },
-  "nav.style": {
-    "classic": "navigationClassic",
-    "compass": "navigationCompass"
+  "nav.compass_trigger": {
+    "edges": "navigationTriggerEdges",
+    "anywhere": "navigationTriggerAnywhere",
+    "two_finger": "navigationTriggerTwoFinger"
   },
   "nav.compass_animation": {
     "zoom": "navigationZoom",
@@ -573,11 +669,86 @@ const settingOptionMessageIds = <String, Map<String, String>>{
   },
   "voice_match.policy": {
     "anyone": "voiceMatchOptionAnyone",
-    "people": "voiceMatchOptionPeople"
+    "allowed": "usersOptionAllowedOnKiosk"
   },
   "voice_match.rejected": {
     "quiet": "voiceMatchOptionQuiet",
     "chime": "voiceMatchOptionChime"
+  },
+  "screensaver.immich_progress_bar_position": {
+    "top": "screensaverImmichProgressBarTop",
+    "bottom": "screensaverImmichProgressBarBottom"
+  },
+  "screensaver.face_who": {
+    "anyone": "screensaverFaceWhoOptionAnyone",
+    "allowed": "usersOptionAllowedOnKiosk"
+  },
+  "vision_match.card_position": {
+    "top_left": "screensaverMediaTopLeft",
+    "top_right": "screensaverMediaTopRight",
+    "bottom_left": "screensaverMediaBottomLeft",
+    "bottom_right": "screensaverMediaBottomRight"
+  },
+  "screensaver.face_light_source": {
+    "screen": "screensaverFaceLightScreen",
+    "flashlight": "cameraFlashlightHeading"
+  },
+  "dashboards.carousel_direction": {
+    "horizontal": "nativeDashboardsHorizontal",
+    "vertical": "nativeDashboardsVertical"
+  },
+  "dashboards.haptics_strength": {
+    "light": "haVibrationLight",
+    "medium": "haVibrationMedium",
+    "strong": "haVibrationStrong"
+  },
+  "dashboards.theme": {
+    "default": "nativeDashboardsThemeDefault",
+    "glass": "nativeDashboardsThemeGlass",
+    "notebook": "nativeDashboardsThemeNotebook",
+    "wood": "nativeDashboardsThemeWood",
+    "linen": "nativeDashboardsThemeLinen"
+  },
+  "dashboards.background": {
+    "theme": "nativeDashboardsSkin",
+    "color": "calendarEditColor",
+    "gradient": "nativeDashboardsGradient",
+    "image": "nativeDashboardsBackgroundImage",
+    "image_url": "screensaverModeUrl"
+  },
+  "todo.open_on": {
+    "today": "todoToday",
+    "first": "todoOpenOnFirst",
+    "last": "todoOpenOnLast"
+  },
+  "todo.idle_close_minutes": {
+    "0": "calendarIdleNever",
+    "1": "calendarIdle1Minute",
+    "2": "calendarIdle2Minutes",
+    "5": "alarmsOption5Minutes",
+    "10": "alarmsOption10Minutes"
+  },
+  "todo.sort": {
+    "manual": "todoSortManual",
+    "due": "todoSortDue",
+    "name": "todoSortName"
+  },
+  "users.idle_revert_minutes": {
+    "0": "calendarIdleNever",
+    "1": "calendarIdle1Minute",
+    "2": "calendarIdle2Minutes",
+    "5": "alarmsOption5Minutes",
+    "10": "alarmsOption10Minutes",
+    "30": "alarmsOption30Minutes"
+  },
+  "users.vision_switch": {
+    "off": "usersVisionSwitchOff",
+    "auto": "usersVisionSwitchAuto",
+    "ask": "usersVisionSwitchAsk"
+  },
+  "users.voice_switch": {
+    "off": "usersVisionSwitchOff",
+    "auto": "usersVisionSwitchAuto"
   }
 };
 const settingPlaceholderMessageIds = <String, String>{
@@ -600,6 +771,7 @@ const settingPlaceholderMessageIds = <String, String>{
   "voice.realtime_openai_endpoint": "voiceRealtimeProviderDefault",
   "voice.realtime_xai_endpoint": "voiceRealtimeProviderDefault",
   "voice.realtime_gemini_endpoint": "voiceRealtimeProviderDefault",
+  "voice.realtime_vercel_endpoint": "voiceRealtimeProviderDefault",
   "timers.tts_engine": "esphomeTtsFirst",
   "timers.tts_language": "esphomeTtsDefault",
   "timers.tts_voice": "esphomeTtsDefault"

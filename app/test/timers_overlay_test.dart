@@ -216,7 +216,7 @@ void main() {
   ) async {
     VoiceTimerManager.nearEnabled = true;
     addTearDown(() => VoiceTimerManager.nearEnabled = true);
-    await c.settings.set(defs.voiceTimerPills, true);
+    await c.settings.set(defs.timersDisplay, defs.timersDisplayPills);
     await c.settings.set(defs.timersShowBeforeEnd, 30);
     expect(c.settings.visible(defs.timersShowBeforeEnd), isFalse);
     await tester.pumpWidget(app());
@@ -300,6 +300,11 @@ void main() {
     await c.commands.execute('openTimers', const {});
     await tester.pump();
     expect(find.byKey(const ValueKey('timers-add')), findsNothing);
+    // The empty view says why instead.
+    expect(
+      find.text('Turn on Voice Satellite on this kiosk to set timers here.'),
+      findsOneWidget,
+    );
     await snapshot([timer('one', 600)]);
     await tester.pump();
     expect(find.byKey(const ValueKey('timers-add')), findsNothing);
@@ -353,6 +358,10 @@ void main() {
       expect(row['name'], 'Bread');
       expect(row['canEdit'], isTrue);
       expect(row['remaining'], inInclusiveRange(599, 600));
+      expect(row['origin'], '');
+      final endsIn =
+          (row['endsAt'] as int) - DateTime.now().millisecondsSinceEpoch;
+      expect(endsIn, inInclusiveRange(599000, 600000));
       final r = await c.commands.execute('timerControl', {
         'id': 'one',
         'action': 'set',
@@ -369,6 +378,40 @@ void main() {
         })).ok,
         isFalse,
       );
+    },
+  );
+
+  test(
+    'timersStatus lists a shared timer with its kiosk and no end while paused',
+    () async {
+      c.voiceTimers.setShared(
+        'bedroom',
+        name: 'Bedroom',
+        timers: [
+          VoiceTimer.parse(timer('t1', 600, name: 'Laundry'))!,
+          VoiceTimer.parse(timer('t2', 300, name: 'Tea', active: false))!,
+        ],
+        alerts: const [],
+      );
+      final status =
+          (await c.commands.execute('timersStatus', const {})).data as Map;
+      final rows = {
+        for (final r in (status['timers'] as List).cast<Map>()) r['name']: r,
+      };
+      expect(rows['Laundry']!['origin'], 'Bedroom');
+      expect(rows['Laundry']!['id'], 'shared:bedroom/t1');
+      expect(rows['Laundry']!['endsAt'], isA<int>());
+      expect(rows['Tea']!['active'], isFalse);
+      expect(rows['Tea']!['endsAt'], isNull);
+      final r = await c.commands.execute('timerControl', {
+        'id': 'shared:bedroom/t1',
+        'action': 'cancel',
+      });
+      expect(r.ok, isTrue);
+      await Future<void>.delayed(Duration.zero);
+      expect(actions.single.entityId, 'shared:bedroom');
+      expect(actions.single.id, 't1');
+      expect(actions.single.action, 'cancel');
     },
   );
 
@@ -392,7 +435,7 @@ void main() {
   testWidgets('with the pills on the view stays shut until it is opened', (
     tester,
   ) async {
-    await c.settings.set(defs.voiceTimerPills, true);
+    await c.settings.set(defs.timersDisplay, defs.timersDisplayPills);
     await tester.pumpWidget(app());
     await snapshot([timer('one', 600)]);
     await tester.pump();
@@ -485,6 +528,93 @@ void main() {
     });
   }
 
+  testWidgets('with Show timers as on Audio only a timer opens no view and '
+      'draws no pill when it starts, nears its end or finishes, and still '
+      'rings (issue #1808)', (tester) async {
+    VoiceTimerManager.nearEnabled = true;
+    addTearDown(() => VoiceTimerManager.nearEnabled = true);
+    await size(tester, const Size(1280, 800));
+    await c.settings.set(defs.timersDisplay, defs.timersDisplayNone);
+    await c.settings.set(defs.timersShowBeforeEnd, 30);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: UiStrings.localizationsDelegates,
+        supportedLocales: UiStrings.supportedLocales,
+        home: Scaffold(
+          body: Stack(
+            children: [
+              TimersOverlay(container: c),
+              // The gate the kiosk screen puts the pills behind.
+              Positioned(
+                left: 0,
+                top: 0,
+                child: TimerPillsSetting(
+                  container: c,
+                  builder: (context, pills) =>
+                      pills ? const Text('pills') : const SizedBox.shrink(),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    expect(find.text('pills'), findsNothing);
+    await snapshot([timer('one', 40, name: 'Pasta')]);
+    await tester.pump();
+    expect(c.voiceTimers.visible.value, isFalse);
+    // Past the near completion mark.
+    await tester.pump(const Duration(seconds: 15));
+    expect(c.voiceTimers.visible.value, isFalse);
+    expect(c.voiceTimers.nearCompletion, isFalse);
+    await snapshot([]);
+    await alert([timer('one', 0, name: 'Pasta')]);
+    await tester.pump();
+    expect(c.voiceTimers.visible.value, isFalse);
+    expect(find.text('pills'), findsNothing);
+    // The screensaver is left alone.
+    expect(saver, isEmpty);
+    // The alert is there for the ring, the stop word and the dashboard.
+    expect(c.voiceTimers.alerts.value.single.id, 'one');
+    expect(c.voiceTimers.alertHidden.value, isFalse);
+    // Opened by hand, the view shows the finished timer with Dismiss.
+    await c.commands.execute('openTimers', const {});
+    await tester.pump();
+    // The view fades in.
+    await tester.pump(const Duration(seconds: 1));
+    expect(c.voiceTimers.visible.value, isTrue);
+    expect(find.text("Time's up"), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('timers-dismiss')));
+    await tester.pump();
+    expect(actions.single.action, 'dismiss');
+    expect(c.voiceTimers.alerts.value, isEmpty);
+    // The pills come back with their pick.
+    await c.settings.set(defs.timersDisplay, defs.timersDisplayPills);
+    await tester.pump();
+    expect(find.text('pills'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('the view that opened by itself closes when Show timers as '
+      'leaves Full screen view, and one opened by hand stays', (tester) async {
+    await tester.pumpWidget(app());
+    await snapshot([timer('one', 600)]);
+    await tester.pump();
+    expect(c.voiceTimers.visible.value, isTrue);
+    await c.settings.set(defs.timersDisplay, defs.timersDisplayNone);
+    await tester.pump();
+    expect(c.voiceTimers.visible.value, isFalse);
+    await c.commands.execute('openTimers', const {});
+    await tester.pump();
+    await c.settings.set(defs.timersDisplay, defs.timersDisplayPills);
+    await tester.pump();
+    expect(c.voiceTimers.visible.value, isTrue);
+    await tester.pumpWidget(const SizedBox());
+    await snapshot([]);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
   testWidgets('a finished timer takes the top with Dismiss', (tester) async {
     await size(tester, const Size(1280, 800));
     await tester.pumpWidget(app());
@@ -544,4 +674,87 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('Timers view scale grows the name and the buttons, and a '
+      'change shows at once', (tester) async {
+    await size(tester, const Size(1280, 800));
+    await tester.pumpWidget(app());
+    await snapshot([timer('one', 600, name: 'Eggs')]);
+    await tester.pump();
+    double nameSize() =>
+        tester.widget<Text>(find.text('Eggs')).style!.fontSize!;
+    double pauseHeight() =>
+        tester.getSize(find.byKey(const ValueKey('timers-hero-pause'))).height;
+    expect(nameSize(), 32);
+    expect(pauseHeight(), 60);
+    await c.settings.set(defs.timersViewScale, 150);
+    await tester.pump();
+    await tester.pump();
+    expect(nameSize(), 48);
+    expect(pauseHeight(), 90);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    await snapshot([]);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  for (final (label, screen) in const [
+    ('a tablet', Size(1280, 800)),
+    ('an Echo Show 8', Size(960, 600)),
+    ('an Echo Show 5', Size(787, 393)),
+    ('a phone', Size(390, 844)),
+    ('a small phone', Size(320, 568)),
+  ]) {
+    for (final scale in const [75, 200]) {
+      testWidgets('at $scale percent nothing overlaps on $label', (
+        tester,
+      ) async {
+        await size(tester, screen);
+        await c.settings.set(defs.timersViewScale, scale);
+        await tester.pumpWidget(app());
+        await snapshot([
+          for (var i = 0; i < 6; i++)
+            timer('$i', 300 + i * 600, name: 'A rather long timer name $i'),
+        ]);
+        // A shared timer rings, with the longest line a name can have.
+        c.voiceTimers.setShared(
+          'kitchen',
+          name: 'Kitchen tablet by the window',
+          timers: const [],
+          alerts: [
+            VoiceTimer.parse(
+              timer('k0', 0, name: 'Spaghetti carbonara sauce'),
+            )!,
+          ],
+          muted: true,
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(heroTime(tester), '00:00:00');
+        final list = tester.getRect(find.byKey(const ValueKey('timers-list')));
+        for (final key in const ['timers-hero-time', 'timers-dismiss']) {
+          final rect = tester.getRect(find.byKey(ValueKey(key)));
+          expect(rect.overlaps(list), isFalse, reason: key);
+          expect(
+            Offset.zero & screen,
+            isA<Rect>().having(
+              (r) => r.intersect(rect) == rect,
+              'holds',
+              isTrue,
+            ),
+            reason: key,
+          );
+        }
+        c.voiceTimers.setShared(
+          'kitchen',
+          name: 'Kitchen tablet by the window',
+          timers: const [],
+          alerts: const [],
+        );
+        await tester.pumpWidget(const SizedBox());
+        await snapshot([]);
+        await tester.pump(const Duration(seconds: 3));
+      });
+    }
+  }
 }

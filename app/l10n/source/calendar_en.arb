@@ -441,6 +441,32 @@
       ]
     }
   },
+  "calendarEditReadOnlyTitle": "Read only",
+  "@calendarEditReadOnlyTitle": {
+    "context": "Settings > Calendar > a calendar",
+    "description": "Switch that keeps this kiosk from adding, changing or deleting the calendar's events. Also the tooltip of the lock on a read-only calendar's row.",
+    "x-locations": {
+      "device": [
+        "Settings > Calendar"
+      ],
+      "remoteAdmin": [
+        "Calendar"
+      ]
+    }
+  },
+  "calendarEditReadOnlyDescription": "Events cannot be added, changed or deleted from this kiosk.",
+  "@calendarEditReadOnlyDescription": {
+    "context": "Settings > Calendar > a calendar",
+    "description": "Under Read only.",
+    "x-locations": {
+      "device": [
+        "Settings > Calendar"
+      ],
+      "remoteAdmin": [
+        "Calendar"
+      ]
+    }
+  },
   "calendarEditPerson": "Person",
   "@calendarEditPerson": {
     "context": "Settings > Calendar > a calendar",
@@ -709,6 +735,61 @@
       "remoteAdmin": [
         "Screensaver > Widgets > Up next"
       ]
+    }
+  },
+  "calendarWidgetShowEvents": "Show calendar events",
+  "@calendarWidgetShowEvents": {
+    "context": "Screensaver > Widgets > Up next",
+    "description": "Switch of the Up next screensaver widget: it lists the coming calendar events.",
+    "x-locations": {
+      "device": [
+        "Settings > Screensaver > Widgets > Up next"
+      ],
+      "remoteAdmin": [
+        "Screensaver > Widgets > Up next"
+      ]
+    }
+  },
+  "calendarWidgetShowTodos": "Show to-do items",
+  "@calendarWidgetShowTodos": {
+    "context": "Screensaver > Widgets > Up next",
+    "description": "Switch of the Up next screensaver widget: it adds one line that says how many to-do items from the Home Assistant to-do lists are due today.",
+    "x-locations": {
+      "device": [
+        "Settings > Screensaver > Widgets > Up next"
+      ],
+      "remoteAdmin": [
+        "Screensaver > Widgets > Up next"
+      ]
+    }
+  },
+  "calendarWidgetShowTodosHint": "A line with how many items are due today and overdue.",
+  "@calendarWidgetShowTodosHint": {
+    "context": "Screensaver > Widgets > Up next",
+    "description": "Help text under the Show to-do items switch: the widget gets one more line with the number of to-do items due today and the number of overdue ones.",
+    "x-locations": {
+      "device": [
+        "Settings > Screensaver > Widgets > Up next"
+      ],
+      "remoteAdmin": [
+        "Screensaver > Widgets > Up next"
+      ]
+    }
+  },
+  "calendarWidgetTodoToday": "{count} to do today",
+  "@calendarWidgetTodoToday": {
+    "context": "Screensaver > Up next widget",
+    "description": "The line of the Up next screensaver widget that says how many to-do items are due today, the overdue ones counted in. Followed by a dot and the overdue count when there is one.",
+    "x-locations": {
+      "device": [
+        "Screensaver > Up next widget"
+      ]
+    },
+    "placeholders": {
+      "count": {
+        "type": "String",
+        "description": "How many items are due today."
+      }
     }
   },
   "calendarVoiceSection": "Voice Calendar",
@@ -1175,6 +1256,35 @@
       "remoteAdmin": [
         "Calendar"
       ]
+    }
+  },
+  "calendarTodoAllLists": "All lists",
+  "@calendarTodoAllLists": {
+    "context": "Settings > Calendar > To-do",
+    "description": "Value of the Lists row while no to-do list is left out: the calendar shows every list.",
+    "x-locations": {
+      "device": [
+        "Settings > Calendar > Lists"
+      ],
+      "remoteAdmin": [
+        "Calendar > Lists"
+      ]
+    }
+  },
+  "calendarUpNextFor": "Up next for {name}",
+  "@calendarUpNextFor": {
+    "context": "Calendar",
+    "description": "Heading of the next event today of the person Face Recognition names at the kiosk, in the Schedule view. {name} is the person's name.",
+    "x-locations": {
+      "device": [
+        "Kiosk menu > Calendar"
+      ]
+    },
+    "placeholders": {
+      "name": {
+        "type": "String",
+        "description": "The person's name, such as Maya."
+      }
     }
   }
 }

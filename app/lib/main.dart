@@ -3,10 +3,12 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'app_container.dart';
 import 'core/app_identity.dart';
 import 'core/app_locales.dart';
+import 'l10n/generated/ui_strings.dart';
 import 'core/certificate_log.dart';
 import 'core/error_log.dart';
 import 'core/events.dart';
@@ -14,22 +16,26 @@ import 'core/frame_watchdog.dart';
 import 'core/headless.dart';
 import 'core/ha_http_overrides.dart';
 import 'core/user_authorities.dart';
+import 'managers/device/screen_capture.dart';
 import 'managers/kiosk/kiosk_manager.dart'
     show hidesNavigationBar, hidesStatusBar;
 import 'managers/settings/definitions.dart' as defs;
 import 'managers/settings/settings_manager.dart';
 import 'managers/wake_word/pryon/pryon_catalog.dart';
 import 'ui/key_nav.dart';
+import 'ui/mdi_icon.dart';
 import 'ui/kiosk_screen.dart';
 import 'ui/resized_image.dart';
 import 'ui/ui_scale.dart';
 import 'ui/setup_screen.dart';
+import 'ui/build_failure.dart';
 import 'ui/theme.dart';
 import 'ui/toast.dart';
 import 'package:kiosk_satellite/core/lifecycle.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await UiStrings.ensureInitialized();
 
   // The engine's decoded-image cache defaults to 100MB — a quarter of a
   // low-RAM device's whole app budget, sitting alongside the Chromium
@@ -46,6 +52,23 @@ Future<void> main() async {
   await Headless.detect();
 
   final container = AppContainer();
+  // The icons drawn in earlier runs, so a dashboard draws its icons in
+  // the first frame with no icon file to read.
+  if (!Headless.active) {
+    try {
+      final support = await getApplicationSupportDirectory();
+      final kept = await MdiIcons.restore(
+        File('${support.path}/mdi_icons.json'),
+      );
+      container.log.debug('icons', '$kept icons kept from earlier runs');
+      // The icons of the sets Home Assistant loads beside its own: the
+      // ones drawn before now, the rest read from its files when asked.
+      final sets = container.homeAssistant.iconSets;
+      final other = await sets.restore(support);
+      MdiIcons.sets = sets;
+      container.log.debug('icons', '$other icons of other sets kept');
+    } catch (_) {}
+  }
   // Self-signed certificates are the norm for LAN Home Assistant servers;
   // accept them for the configured HA host (and only that host) across
   // every HTTP and websocket client in the app. This has to come before
@@ -74,6 +97,9 @@ Future<void> main() async {
       'the WebView provider threw InvocationTargetException while starting',
     ),
   );
+  // A widget that throws while it is built shows what went wrong instead
+  // of a blank gray box.
+  ErrorWidget.builder = BuildFailure.builder;
 
   // The app names itself on the wire from here on: the device manager has
   // resolved the version and the OS by now, and the overrides hand the
@@ -195,6 +221,20 @@ class _KioskSatelliteAppState extends State<KioskSatelliteApp>
   StreamSubscription<SettingChanged>? _sub;
   StreamSubscription<WakeWordDetected>? _wakeSub;
   StreamSubscription<VoiceInteractionChanged>? _voiceSub;
+
+  /// Whether the kiosk was already set up when the app started, which
+  /// picks the first screen. Read once: the setup screen opens the kiosk
+  /// screen itself when it ends (SetupScreen._enterKiosk), and Flutter
+  /// builds the page of every route again from `home` when the app
+  /// rebuilds, the setup route's too while it is still leaving. Read on
+  /// every build, a setting or a locale change in that moment put a second
+  /// kiosk screen in the leaving route. It was disposed with the route and
+  /// took what a kiosk screen holds for the whole app with it, such as the
+  /// host the native dashboard commands draw with, which then answered
+  /// "the kiosk screen is not up" until the app restarted (issue #1838).
+  late final bool _configuredAtStart = widget.container.settings
+      .get(defs.startUrl)
+      .isNotEmpty;
 
   /// When the Activity last went to the background (screen off, app switch).
   /// A resume after more than a few seconds of this may thaw the WebView with
@@ -328,7 +368,6 @@ class _KioskSatelliteAppState extends State<KioskSatelliteApp>
   @override
   Widget build(BuildContext context) {
     final container = widget.container;
-    final configured = container.settings.get(defs.startUrl).isNotEmpty;
     final barsShown =
         !hidesStatusBar(container.settings) ||
         !hidesNavigationBar(container.settings);
@@ -357,12 +396,19 @@ class _KioskSatelliteAppState extends State<KioskSatelliteApp>
       // when focus reaches a page's first row. The Scale UI factor sits at
       // the same altitude for the same reason: every route, dialog and
       // overlay scales, with the WebViews opting back out (UiScaleExempt).
-      builder: (context, child) => UiScaler(
-        scale: uiScaleFactor(container.settings.get(defs.uiScale)),
-        child: FocusTraversalGroup(policy: KsTraversalPolicy(), child: child!),
+      // The boundary is what Android 7 takes screenshots from.
+      builder: (context, child) => RepaintBoundary(
+        key: ScreenCapture.flutterKey,
+        child: UiScaler(
+          scale: uiScaleFactor(container.settings.get(defs.uiScale)),
+          child: FocusTraversalGroup(
+            policy: KsTraversalPolicy(),
+            child: child!,
+          ),
+        ),
       ),
       navigatorObservers: [kioskRouteObserver],
-      home: configured
+      home: _configuredAtStart
           ? KioskScreen(container: container)
           : SetupScreen(container: container),
     );

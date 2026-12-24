@@ -776,6 +776,82 @@ export function parseRgb(rgb) {
   return parts.length === 3 && parts.every((n) => Number.isInteger(n))
     ? parts.map((n) => Math.min(255, Math.max(0, n))) : [250, 250, 250];
 }
+// A recent color, "r,g,b" or "r,g,b,a", as its channels and its opacity
+// in percent, 100 with no alpha.
+export function parseRecent(color) {
+  const parts = String(color || '').split(',').map((n) => parseInt(n, 10));
+  const ok = (parts.length === 3 || parts.length === 4)
+    && parts.every((n) => Number.isInteger(n));
+  const [r, g, b, a = 255] = (ok ? parts : [250, 250, 250])
+    .map((n) => Math.min(255, Math.max(0, n)));
+  return { rgb: [r, g, b], opacity: Math.round(a * 100 / 255) };
+}
+// The recent colors a picker shows. With no opacity each is opaque, and
+// only the newest of those that differ in opacity alone shows.
+export function recentsFor(recent, withOpacity) {
+  const seen = new Set();
+  const out = [];
+  for (const color of recent) {
+    const c = parseRecent(color);
+    if (!withOpacity) c.opacity = 100;
+    const key = `${c.rgb.join(',')},${c.opacity}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+  }
+  return out;
+}
+// A color typed into the picker, as its channels and its opacity in
+// percent. The opacity is null when the text gives none, and the whole
+// answer is null when the text is not a color. Reads what CSS writes, as
+// the device's parseColorEntry does:
+//  - hex with or without the #: "#FFB347", "#FB3" and with the opacity
+//    last "#FFB34780" or "#FB38".
+//  - the channels from 0 to 255, bare or inside rgb() or rgba():
+//    "255, 179, 71" or "rgb(255 179 71)". An opacity after them is a
+//    fraction up to 1 or a percentage: "255, 179, 71, 0.5",
+//    "rgba(255, 179, 71, 50%)". A number over 1 with no % is refused,
+//    since it could mean either.
+export function parseColorEntry(text) {
+  const typed = String(text || '').trim();
+  const hex = /^#?([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(typed)?.[1];
+  if (hex) {
+    // 3 and 4 digits are the short form, each digit doubled.
+    const full = hex.length < 6 ? [...hex].map((d) => d + d).join('') : hex;
+    const pair = (i) => parseInt(full.slice(i, i + 2), 16);
+    return {
+      rgb: [pair(0), pair(2), pair(4)],
+      opacity: full.length === 8 ? Math.round(pair(6) * 100 / 255) : null,
+    };
+  }
+  const inner = /^rgba?\((.*)\)$/i.exec(typed)?.[1] ?? typed;
+  // Commas, spaces, the slash of "rgb(r g b / a)" and the dot the preview
+  // puts before its opacity all separate the values.
+  const parts = inner.split(/[\s,/·]+/).filter(Boolean);
+  if (parts.length !== 3 && parts.length !== 4) return null;
+  const rgb = [];
+  for (const part of parts.slice(0, 3)) {
+    if (!/^\d{1,3}$/.test(part) || Number(part) > 255) return null;
+    rgb.push(Number(part));
+  }
+  let opacity = null;
+  if (parts.length === 4) {
+    const alpha = /^(\d+(?:\.\d+)?|\.\d+)(%?)$/.exec(parts[3]);
+    if (!alpha) return null;
+    const value = Number(alpha[1]);
+    if (value > (alpha[2] ? 100 : 1)) return null;
+    opacity = Math.round(alpha[2] ? value : value * 100);
+  }
+  return { rgb, opacity };
+}
+// The checkerboard a see-through color shows over, [cell] the side of one
+// square.
+const checker = (cell) =>
+  `repeating-conic-gradient(#c8c8c8 0 25%, #f0f0f0 0 50%) 50% 50% / ${cell * 2}px ${cell * 2}px`;
+const overChecker = (rgb, opacity, cell) => {
+  const tint = `rgba(${rgb.join(', ')}, ${opacity / 100})`;
+  return `linear-gradient(${tint}, ${tint}), ${checker(cell)}`;
+};
 const hexToRgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
 const cssRgb = ([r, g, b]) => `rgb(${r}, ${g}, ${b})`;
 // Relative luminance, the same reading as Flutter's computeLuminance.
@@ -808,11 +884,26 @@ export function swatch(rgb, title, onPick) {
 
 // The color picker, the device's dialog drawn here: a live preview with
 // the RGB values on it, three channel sliders tinted R, G and B, then the
-// 8 presets as 34 swatches. Resolves to "r,g,b", or null when cancelled.
+// 8 presets as 34 swatches and the last colors saved, which the device
+// keeps for both pickers. Resolves to "r,g,b", or null when cancelled.
+// With an [alpha] (0 to 255) it also has an Opacity slider, and a color
+// that is not fully opaque resolves to "r,g,b,a". The recent colors keep
+// the alpha too: a see-through one shows over a checkerboard and a click
+// on a recent color sets the opacity it was saved with. With no [alpha]
+// the recent colors show and apply as "r,g,b".
+// A click on the preview turns its values into a text field, which takes
+// a color typed as parseColorEntry reads it. Enter and Save take it, and
+// text that is not a color stays in the field, marked. A click anywhere
+// else takes it too, or drops text that is not a color. Escape drops it.
+// A color typed with no opacity leaves the opacity alone, as a preset
+// does.
 const colorIds = {"White": "commonColorWhite", "Warm": "commonColorWarm", "Amber": "commonColorAmber", "Red": "commonColorRed", "Green": "commonColorGreen", "Blue": "commonColorBlue", "Cyan": "commonColorCyan", "Dim": "commonColorDim"};
-export function pickColor({ title, rgb }) {
+// With offerDefault a Default button answers '': the caller clears the color.
+export function pickColor({ title, rgb, offerDefault = false, alpha = null }) {
   return new Promise((resolve) => {
     const color = parseRgb(rgb);
+    const withOpacity = alpha != null;
+    let opacity = withOpacity ? Math.round(Math.min(255, Math.max(0, alpha)) * 100 / 255) : 100;
     const { back, body, foot } = modalShell({
       title, width: 360, onDismiss: () => { back.remove(); resolve(null); },
     });
@@ -821,15 +912,70 @@ export function pickColor({ title, rgb }) {
     const channels = document.createElement('div');
     channels.className = 'color-channels';
     const paint = () => {
-      preview.style.background = cssRgb(color);
-      preview.style.color = luminance(color) > 0.5 ? '#000000' : '#ffffff';
-      preview.textContent = color.join(', ');
+      // A see-through color shows over a checkerboard, so its opacity reads.
+      preview.style.background = opacity < 100
+        ? overChecker(color, opacity, 10)
+        : cssRgb(color);
+      // The label reads on the color as it shows over the checkerboard.
+      const seen = color.map((c) => Math.round(c * opacity / 100 + 220 * (1 - opacity / 100)));
+      preview.style.color = luminance(seen) > 0.5 ? '#000000' : '#ffffff';
+      if (!entry) preview.textContent = color.join(', ') + (opacity < 100 ? ` · ${opacity}%` : '');
+      if (opacityInput) {
+        opacityInput.value = String(opacity);
+        paintRange(opacityInput);
+        opacityVal.textContent = `${opacity}%`;
+      }
       inputs.forEach((inp, i) => {
         if (Number(inp.value) !== color[i]) inp.value = String(color[i]);
         paintRange(inp);
         vals[i].textContent = String(color[i]);
       });
     };
+    // The text field on the preview while a color is being typed.
+    let entry = null;
+    // Takes the typed color and puts the values back on the preview.
+    // False, and nothing changes, when the text is not a color.
+    const takeTyped = () => {
+      const typed = parseColorEntry(entry.value);
+      if (!typed) return false;
+      typed.rgb.forEach((n, i) => { color[i] = n; });
+      if (withOpacity && typed.opacity != null) opacity = typed.opacity;
+      entry = null;
+      paint();
+      return true;
+    };
+    // Enter and Save: text that is not a color stays in the field, marked.
+    const submitTyped = () => {
+      if (takeTyped()) return true;
+      entry.classList.add('error');
+      return false;
+    };
+    const dropTyped = () => { entry = null; paint(); };
+    preview.addEventListener('click', () => {
+      if (entry) return;
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'color-entry';
+      input.spellcheck = false;
+      input.autocomplete = 'off';
+      input.autocapitalize = 'off';
+      input.value = color.join(', ') + (opacity < 100 ? `, ${opacity}%` : '');
+      input.addEventListener('input', () => input.classList.remove('error'));
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); submitTyped(); }
+        if (e.key === 'Escape') { e.stopPropagation(); dropTyped(); }
+      });
+      // Taking or dropping the text removes the field, which can blur it
+      // once more.
+      input.addEventListener('blur', () => {
+        if (entry === input && !takeTyped()) dropTyped();
+      });
+      entry = input;
+      preview.textContent = '';
+      preview.appendChild(input);
+      input.focus();
+      input.select();
+    });
     const inputs = [];
     const vals = [];
     [['R', '#E53935'], ['G', '#43A047'], ['B', '#1E88E5']].forEach(([label, tint], i) => {
@@ -853,6 +999,25 @@ export function pickColor({ title, rgb }) {
       line.append(name, inp, val);
       channels.appendChild(line);
     });
+    let opacityInput = null;
+    let opacityVal = null;
+    if (withOpacity) {
+      const line = document.createElement('div');
+      line.className = 'color-channel color-opacity';
+      const name = document.createElement('span');
+      name.textContent = t('commonColorOpacity');
+      opacityInput = document.createElement('input');
+      opacityInput.type = 'range';
+      opacityInput.className = 'range';
+      opacityInput.min = '0';
+      opacityInput.max = '100';
+      opacityInput.step = '5';
+      opacityInput.addEventListener('input', () => { opacity = Number(opacityInput.value); paint(); });
+      opacityVal = document.createElement('span');
+      opacityVal.className = 'color-val';
+      line.append(name, opacityInput, opacityVal);
+      channels.appendChild(line);
+    }
     const presets = document.createElement('div');
     presets.className = 'color-presets';
     for (const [name, hex] of COLOR_PRESETS) {
@@ -869,6 +1034,34 @@ export function pickColor({ title, rgb }) {
       presets.appendChild(b);
     }
     body.append(preview, channels, presets);
+    // The last colors saved from either picker, newest first.
+    cmd('colorRecents', {}).then((res) => {
+      const recent = res?.ok && Array.isArray(res.data) ? res.data : [];
+      if (!recent.length) return;
+      const label = document.createElement('div');
+      label.className = 'color-recent-label';
+      label.textContent = t('commonColorRecent');
+      const row = document.createElement('div');
+      row.className = 'color-presets';
+      for (const c of recentsFor(recent, withOpacity)) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'swatch';
+        const shown = c.rgb.join(', ') + (c.opacity < 100 ? ` · ${c.opacity}%` : '');
+        b.title = shown;
+        b.setAttribute('aria-label', shown);
+        // 4 squares across the circle under a see-through color.
+        b.style.background = c.opacity < 100
+          ? overChecker(c.rgb, c.opacity, 8.5) : cssRgb(c.rgb);
+        b.addEventListener('click', () => {
+          c.rgb.forEach((n, i) => { color[i] = n; });
+          if (withOpacity) opacity = c.opacity;
+          paint();
+        });
+        row.appendChild(b);
+      }
+      body.append(label, row);
+    }).catch(() => {});
     paint();
     const cancel = document.createElement('button');
     cancel.className = 'btn-text';
@@ -877,7 +1070,24 @@ export function pickColor({ title, rgb }) {
     const save = document.createElement('button');
     save.className = 'btn-primary';
     save.textContent = t('commonSave');
-    save.addEventListener('click', () => { back.remove(); resolve(color.join(',')); });
+    // The field keeps its focus through a press on Save, so Save reads
+    // what was typed before the blur can drop it.
+    save.addEventListener('mousedown', (e) => { if (entry) e.preventDefault(); });
+    save.addEventListener('click', () => {
+      if (entry && !submitTyped()) return;
+      back.remove();
+      const rgb = color.join(',');
+      const picked = opacity < 100 ? `${rgb},${Math.round(opacity * 255 / 100)}` : rgb;
+      cmd('colorRemember', { rgb: picked }).catch(() => {});
+      resolve(picked);
+    });
+    if (offerDefault) {
+      const none = document.createElement('button');
+      none.className = 'btn-text';
+      none.textContent = t('fleetDefault');
+      none.addEventListener('click', () => { back.remove(); resolve(''); });
+      foot.append(none);
+    }
     foot.append(cancel, save);
   });
 }

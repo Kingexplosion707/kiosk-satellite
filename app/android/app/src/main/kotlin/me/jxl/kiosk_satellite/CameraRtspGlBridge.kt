@@ -28,6 +28,7 @@ internal class CameraRtspGlBridge(
     private val initialTransform: RtspVideoTransform,
     fps: Int,
     private val diagnosticSession: String,
+    private val analysisTap: GlAnalysisTap? = null,
     private val onError: (String) -> Unit,
 ) {
     private val thread = HandlerThread("camera-rtsp-gl").apply { start() }
@@ -174,6 +175,7 @@ internal class CameraRtspGlBridge(
         position = GLES20.glGetAttribLocation(program, "position")
         coordinates = GLES20.glGetAttribLocation(program, "coordinates")
         transform = GLES20.glGetUniformLocation(program, "transform")
+        analysisTap?.initialize()
         val names = IntArray(1)
         GLES20.glGenTextures(1, names, 0)
         textureId = names[0]
@@ -191,12 +193,13 @@ internal class CameraRtspGlBridge(
             "cameraInput=SurfaceTexture, encoderInput=EGL, input=$inputSize, output=$size")
     }
 
-    fun updateOverlay(context: android.content.Context?, enabled: Boolean, background: Boolean) {
+    fun updateOverlay(context: android.content.Context?, enabled: Boolean, background: Boolean, use24Hour: Boolean) {
         if (!closing.get()) handler.post {
             if (closing.get() || failed) return@post
             if (enabled && context != null) {
                 if (overlay == null) overlay = RtspDateTimeOverlay(context, size)
                 overlay?.background = background
+                overlay?.use24Hour = use24Hour
             } else {
                 overlay?.close()
                 overlay = null
@@ -270,6 +273,14 @@ internal class CameraRtspGlBridge(
         if (!closing.get()) handler.post { if (!closing.get()) applyTransform(value) }
     }
 
+    fun updateAnalysisTransform(value: RtspVideoTransform, reportedRotationDegrees: Int) {
+        if (!closing.get()) {
+            handler.post {
+                if (!closing.get()) analysisTap?.updateTransform(value, reportedRotationDegrees)
+            }
+        }
+    }
+
     private fun applyTransform(value: RtspVideoTransform) {
         val uv = value.textureCoordinates()
         val (scaleX, scaleY) = value.vertexScale(inputSize.width, inputSize.height, size.width, size.height)
@@ -300,9 +311,11 @@ internal class CameraRtspGlBridge(
         if (closing.get() || failed) return
         try {
             source.updateTexImage()
-            val timestamp = source.timestamp.takeIf { it > 0 } ?: System.nanoTime()
-            if (!pacer.accept(timestamp)) return
+            val nowNs = System.nanoTime()
+            val timestamp = source.timestamp.takeIf { it > 0 } ?: nowNs
             source.getTransformMatrix(matrix)
+            analysisTap?.sample(textureId, matrix, timestamp, nowNs)
+            if (!pacer.accept(timestamp)) return
             GLES20.glViewport(0, 0, size.width, size.height)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -360,6 +373,7 @@ internal class CameraRtspGlBridge(
         texture?.release()
         texture = null
         if (context != EGL14.EGL_NO_CONTEXT) {
+            analysisTap?.release()
             overlay?.close()
             overlay = null
             if (program != 0) GLES20.glDeleteProgram(program)

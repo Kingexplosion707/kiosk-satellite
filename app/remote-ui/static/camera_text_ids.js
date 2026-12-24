@@ -141,6 +141,7 @@ export const cameraTextMessageIds = {
   "Blocked. Android will not ask again, so allow it in the app settings.": "cameraCameraBlocked",
   "Without this the camera cannot be used.": "cameraCameraNeeded",
   "App settings": "cameraAppSettings",
+  "No frames received from the selected camera. Motion, face and hand detection are paused.": "cameraAnalysisPaused",
   "Latest snapshot": "cameraLatest",
   "No snapshot yet.": "cameraNoSnapshot",
   "Latest camera snapshot": "cameraImageAlt",
@@ -163,7 +164,10 @@ export const cameraTextMessageIds = {
   "Motion analysis while streaming is off, so the camera cannot detect motion while a viewer is connected.": "cameraOnvifEventsAnalysisOff",
   "The person sensor is off. Turn it on in Camera > Person Sensor.": "cameraOnvifEventsPersonSensorOff",
   "Show date and time": "settingCameraRtspDateTimeTitle",
-  "Show the device date and time in the upper-left corner of the video using its date format and 12/24-hour setting.": "settingCameraRtspDateTimeDescription",
+  "Show the device date and time in the upper-left corner of the video using its date format.": "settingCameraRtspDateTimeFormatDescription",
   "Black background": "settingCameraRtspDateTimeBackgroundTitle",
-  "Add a black background behind the date and time for visibility.": "settingCameraRtspDateTimeBackgroundDescription"
+  "Add a black background behind the date and time for visibility.": "settingCameraRtspDateTimeBackgroundDescription",
+  "24-hour clock": "settingScreensaverClock24hTitle",
+  "Show a 24-hour time instead of AM/PM.": "settingScreensaverClock24hDescription",
+  "Flashlight": "cameraFlashlightHeading"
 };

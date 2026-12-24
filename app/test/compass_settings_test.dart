@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kiosk_satellite/app_container.dart';
+import 'package:kiosk_satellite/managers/native_dashboards/dashboard_model.dart';
 import 'package:kiosk_satellite/managers/navigation/compass_layout.dart';
 import 'package:kiosk_satellite/managers/settings/definitions.dart' as defs;
 import 'package:kiosk_satellite/ui/compass/compass_controller.dart';
@@ -192,6 +193,63 @@ void main() {
       expect(add.onPressed, isNull);
     });
 
+    testWidgets('a native dashboard that is gone is not picked again', (
+      tester,
+    ) async {
+      final container = await boot(tester, const Size(1200, 1200));
+      container.nativeDashboards.dashboards.value = {
+        'stock-pot': NativeDashboard.fromJson(const {
+          'schema': 1,
+          'id': 'stock-pot',
+          'path': 'stock-pot',
+          'title': 'Stock Pot',
+          'views': [
+            {
+              'path': 'home',
+              'title': 'Home',
+              'sections': [
+                {
+                  'cards': [
+                    {'type': 'heading', 'heading': 'Kitchen'},
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      };
+      // The center holds a dashboard deleted since (issue #1785).
+      const gone = CompassView('native_dashboard', path: 'testing');
+      CompassView? picked;
+      await tester.pumpWidget(
+        app(
+          Builder(
+            builder: (context) => TextButton(
+              onPressed: () async {
+                picked = await showCompassViewDialog(
+                  context,
+                  container: container,
+                  layout: const CompassLayout(center: gone),
+                  title: 'Change the center view',
+                  confirm: 'Replace',
+                  replacing: gone,
+                );
+              },
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      // The list starts on the dashboard the kiosk has. That is the one
+      // Replace saves.
+      expect(find.text('Stock Pot'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, 'Replace'));
+      await tester.pumpAndSettle();
+      expect(picked, const CompassView('native_dashboard', path: 'stock-pot'));
+    });
+
     testWidgets('another dashboard view goes in next to the first', (
       tester,
     ) async {
@@ -222,11 +280,12 @@ void main() {
   });
 
   group('a locked kiosk', () {
-    testWidgets('skips the views its Allowed Actions leave out', (
+    testWidgets('skips the views the Guest role leaves out', (
       tester,
     ) async {
       final container = await boot(tester, const Size(1280, 800));
-      await container.settings.setFromJson(defs.navStyle.key, 'compass');
+      await container.users.init();
+      addTearDown(container.users.dispose);
       await container.settings.setFromJson(
         defs.navCompassLayout.key,
         const CompassLayout(
@@ -241,18 +300,25 @@ void main() {
       // Unlocked: everything is reachable.
       expect(right(CompassSlot.center), const CompassSlot(CompassArm.right, 0));
 
+      await container.commands.execute('usersSetKioskProfiles', {
+        'defaultProfile': 'guest',
+      });
+      container.users.switchActiveUser('guest');
       await container.settings.setFromJson(defs.kioskEnabled.key, true);
-      await container.settings.setFromJson(defs.kioskAllowCalendar.key, false);
-      await container.settings.setFromJson(defs.kioskAllowAlarms.key, true);
-      // Calendar is not allowed: the swipe goes on to Alarms.
+      // Built-in Guest defaults to calendarTodo=false and alarmsTimers=true:
+      // Calendar is skipped and the swipe goes on to Alarms.
       expect(right(CompassSlot.center), const CompassSlot(CompassArm.right, 1));
-      await container.settings.setFromJson(defs.kioskAllowAlarms.key, false);
+      await container.commands.execute('usersSaveRole', {
+        'id': 'guest',
+        'name': 'Guest',
+        'permissions': {'alarmsTimers': false},
+      });
       expect(right(CompassSlot.center), isNull);
       // The dashboard is the kiosk itself and always shows.
       expect(compass.available(CompassView.home), isTrue);
 
-      // The Menu follows the quick menu's switch, and the exit gesture's
-      // unlock opens it whatever that says.
+      // Quick Controls follows Allow Quick Controls while locked, and the exit
+      // gesture's unlock opens it whatever that says.
       await container.settings.setFromJson(defs.kioskAllowDrawer.key, false);
       expect(compass.available(CompassView.menu), isFalse);
       compass.menuUnlocked.value = true;
@@ -260,18 +326,6 @@ void main() {
       // Disposed in the test: its start timer must not outlive it.
       compass.dispose();
     });
-  });
-
-  testWidgets('the style cards switch the navigation style', (tester) async {
-    final container = await boot(tester, const Size(1200, 800));
-    await tester.pumpWidget(
-      app(CompassStyleRow(container: container, onChanged: () {})),
-    );
-    await tester.pump();
-    expect(container.settings.get(defs.navStyle), 'classic');
-    await tester.tap(find.text('Compass'));
-    await tester.pump();
-    expect(container.settings.get(defs.navStyle), 'compass');
   });
 
   group('camera views', () {

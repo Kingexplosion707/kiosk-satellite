@@ -40,6 +40,7 @@
   "alarmsSnoozed": "Alarme reportée",
   "alarmsSunriseRunning": "Lever du soleil avant une alarme",
   "alarmsSunriseHint": "L'écran s'éclaircit pendant {minutes} minutes avant la sonnerie.",
+  "alarmsSunriseHintOneMinute": "L'écran s'éclaircit pendant 1 minute avant la sonnerie.",
   "alarmsDeleteFailed": "Impossible de supprimer l'alarme.",
   "alarmsDuplicate": "Une alarme est déjà réglée à {time}",
   "alarmsEaseIn": "Augmenter le volume progressivement",
@@ -54,5 +55,7 @@
   "alarmsMusic": "Musique",
   "alarmsMusicNone": "Aucune",
   "alarmsMusicRemove": "Retirer la musique",
-  "alarmsMusicHint": "Se joue à la place de la sonnerie. Si la musique ne peut pas être lue, la sonnerie retentit."
+  "alarmsMusicHint": "Se joue à la place de la sonnerie. Si la musique ne peut pas être lue, la sonnerie retentit.",
+  "alarmsKeepMusic": "Continuer la lecture après Arrêter",
+  "alarmsKeepMusicHint": "Laisse la musique jouer lorsque vous arrêtez l'alarme. Reporter et Silence après l'arrêtent toujours."
 }

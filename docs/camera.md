@@ -18,6 +18,7 @@ For devices that were already using the **Dismiss on motion** feature before the
 | --- | --- | --- |
 | Enable camera | off | The master switch. All settings below depend on this being turned on. |
 | Camera | Front | Choose Front or Back. This single choice applies to every camera feature. On devices with only one camera, this picker acts as a plain label. A USB or monitor webcam that is the only camera shows as External. |
+| Camera rotation | Automatic | Turn the camera image 90° clockwise, 180° or 90° counterclockwise. Use it when the picture shows sideways or upside down, such as a USB webcam on a device that reports the wrong orientation for it. The rotation applies to snapshots, the RTSP and ONVIF stream, intercom video, the camera preview, face and hand detection, Vision Match and plugins. **Automatic** uses the orientation the camera reports. |
 | Snapshot resolution | 480p | Choose 480p, 720p, or 1080p on the 4:3 ladder. This maps to the nearest resolution the hardware offers. A single 480p frame is approximately 30 KB. |
 | Disable snapshots on detection | off | Prevent automatic snapshots triggered by detection while keeping motion, face, presence and gesture detection working. Manual requests and continuous snapshots can still capture images. |
 | Continuous snapshots | off | Capture a new snapshot for Home Assistant at a fixed, recurring interval. |
@@ -60,7 +61,7 @@ Here is how the detection features work:
 * **Dismiss on motion** wakes the screen when someone approaches the sleeping kiosk. 
 * **Postpone screensaver on motion** extends the wake time: movement in the room resets the idle timer, ensuring the screensaver waits until the room is actually empty (this requires Dismiss on motion to be active). 
 * **Motion sensor** exposes motion directly as a Home Assistant `binary_sensor`, with no screensaver restrictions. A screensaver [schedule](screensavers.md) entry can override Dismiss on motion per time window, allowing an overnight Black entry to keep the camera completely off.
-* **Dismiss on face** (the screensaver's [Face detection](screensavers.md#face-detection)) shares the same camera session. A lightweight on-device face detector analyzes the frames already sampled by the motion analyzer. This means the frame rate, camera selection, and startup delay settings apply to it as well. To save resources, the face model only runs when the motion grid detects a change, a face was recently seen, or the camera just opened. It runs at most twice a second on a single core, paced to ensure it never consumes more than about a fifth of a core, meaning an empty room costs zero inference processing. If both motion and face detection are on, motion takes precedence.
+* **Dismiss on face** (the screensaver's [Face detection](screensavers.md#face-detection)) shares the same camera session. A lightweight on-device face detector analyzes the frames already sampled by the motion analyzer. This means the frame rate, camera selection, and startup delay settings apply to it as well. To save resources, the face model only runs when the motion grid detects a change, a face was recently seen, or the camera just opened. It runs at most twice a second on a single core, paced to ensure it never consumes more than about a fifth of a core, meaning an empty room costs zero inference processing. If both motion and face detection are on, motion takes precedence. While faces are looked for, the camera's exposure compensation follows the frames as it does for [hand gestures](gestures.md#show-fingers): up a step when they are dark, down a step when they are bright.
 * The [Show fingers](gestures.md#show-fingers) gesture also shares this session, utilizing MediaPipe's hand landmarker under the same conditions, active whenever the screen is on and a hand mapping exists.
 
 All six of these features pause during a voice interaction. From the moment a wake word is heard until Voice Satellite returns to listening mode, the camera remains open but the analyzer emits nothing and runs no models. During a voice turn, there are no motion ticks, no face sightings, and no hand reports. This ensures that someone talking to the satellite won't wake or postpone the screensaver, trip the motion sensor, or accidentally fire a hand gesture. It also frees up CPU cores for the voice processing. If a hand was tracked when the turn started, it is considered gone and must be raised again afterward. If a voice turn gets stuck and never ends on the page side, it releases the camera after three minutes.
@@ -97,6 +98,10 @@ Two related switches are located elsewhere: with **Allow screensaver** turned on
 
 On a Meta Portal, **Camera > Person Sensor** exposes the Portal's built-in person detector to Home Assistant as a **Person** occupancy sensor. It does not use the app's camera or the Camera switch. See [Meta Portal](portal.md#person-sensor).
 
+## Flashlight
+
+On a device with a camera flash, **Camera > Flashlight** has a **Turn on flashlight** switch that turns the flash on as a steady light, for example to see a 3D printer on the RTSP stream at night. It does not need **Enable camera** and works while the camera streams, detects motion or takes snapshots. The light comes back on after another app or the barcode scanner releases the camera, and after the app restarts. If the quick settings tile turns the flashlight on or off, the switch follows. The switch is per device and Fleet Management never syncs it. The Flashlight group is hidden on devices without a flash. **Face light** under **Settings > Screensaver > Face Detection** can turn the flashlight on for a face that is too dark to recognize, without changing this switch. See [In the Dark](screensavers.md#in-the-dark).
+
 ## RTSP & ONVIF Streaming
 
 Open **Settings -> Camera -> RTSP & ONVIF Streaming**, after **Motion Sensor**, then turn on **Enable camera streaming**. The page reveals the stream settings and its URL. The Camera master switch and Android camera permission must also be enabled.
@@ -115,7 +120,7 @@ Tap the **Stream URL** or **ONVIF URL** field below **Port** to copy it. Only th
 | Include microphone audio | off | Add 16 kHz mono AAC audio at 32 kbps. Continues when Voice Satellite is muted or Lockdown Mode is on. |
 | Require authentication | off | Reveals Username and Password. Both must be set before an authenticated listener starts. |
 
-**Overlays** contains **Show date and time**, off by default. It adds the device date and time, including seconds, to the upper-left corner of the video using the device date format and 12/24-hour setting. Enabling it reveals **Black background**, also off by default, for a solid background that starts at the top-left corner with padding around the text. Both switches apply to a live stream without reconnecting viewers. Video-frame snapshots include the overlay. Separate camera snapshots and detection images do not.
+**Overlays** contains **Show date and time**, off by default. It adds the device date and time, including seconds, to the upper-left corner of the video using the device date format. Enabling it reveals **Black background**, also off by default, for a solid background that starts at the top-left corner with padding around the text, and **24-hour clock** to show a 24-hour time instead of AM/PM. **24-hour clock** starts from the device's 12/24-hour setting and only changes the stream. All three switches apply to a live stream without reconnecting viewers. Video-frame snapshots include the overlay. Separate camera snapshots and detection images do not.
 
 Resolution stays local to each device because cameras in a fleet can support different sizes. Existing preset values and imported sizes map to the closest supported streaming size.
 
@@ -155,7 +160,7 @@ The resolution list includes sizes the camera can supply in the selected capture
 
 **Motion analysis while streaming** is on by default. Turning it off pauses motion detection, face detection and hand gestures while viewers are connected. KS uses a single video output and takes snapshots from those video frames at the streaming resolution. Detection resumes after the streaming session ends. This can unlock larger resolutions on devices whose encoders support them. It does not bypass encoder limits. Changing this mode refreshes the choices and maps an unavailable saved resolution to the closest supported size. Resolution and analysis mode are local to each device and excluded from fleet sync.
 
-The status row reports startup errors and the actual encoded resolution. Screen-off support follows the device's Android camera restrictions. A device that refuses camera access while dark may need to wake before a new viewer can connect.
+The status row reports startup errors and the actual encoded resolution. If the camera supplies a larger picture than the **Resolution** picked, the stream is scaled down to fit inside it. Screen-off support follows the device's Android camera restrictions. A device that refuses camera access while dark may need to wake before a new viewer can connect.
 
 ## Home Assistant
 
@@ -171,6 +176,7 @@ With [ESPHome](esphome.md) **Expose kiosk entities** turned on, the camera adds 
 | RTSP Streaming | switch | Enables or disables RTSP using the saved stream settings. Appears under Configuration. |
 | Screensaver motion detection | switch | The remote Dismiss on motion toggle. Pairs nicely with the Camera enabled switch for staged wake ups. |
 | Screensaver face detection | switch | The remote Dismiss on face toggle. Motion maintains precedence on the device, allowing an automation to flip the motion switch to use faces by day and raw motion by night. |
+| Flashlight | switch | Turns the camera flashlight on or off, like **Turn on flashlight** in the settings. Only available on devices with a camera flash. |
 | Camera facing | select | The remote **Camera** pick: Front or Back, applying to every camera feature at once. Switching it captures a fresh frame from the newly selected camera a moment later, allowing an automation to flip a phone to its back camera for use as a baby monitor, and back again. Like the switches, it functions even with the camera off. Only available on devices with both cameras. |
 
 Disabling the camera keeps every one of these entities in place: the camera simply shows a "Camera off" frame, and the Motion sensor reads unknown until the camera is re-enabled. The entity list only changes if the hardware itself changes. This means an automation that arms the camera when someone is home and disarms it when they leave will never force the device to re-register with Home Assistant. On camera-less hardware, none of these entities will exist, though the Screenshot camera will be available either way.

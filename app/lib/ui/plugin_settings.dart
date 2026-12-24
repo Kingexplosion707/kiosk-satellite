@@ -26,6 +26,7 @@ import 'theme.dart';
 import 'color_picker.dart';
 import 'toast.dart';
 import 'settings_search.dart';
+import 'settings_screen.dart' show formatBytes;
 
 const pluginIntro =
     'Plugins add additional community developed features to Kiosk Satellite.';
@@ -38,6 +39,16 @@ const pluginTrustNotice =
     'Plugins run code inside Kiosk Satellite and can access '
     'app data and granted Android permissions. A faulty or malicious plugin can '
     'expose private information or stop the app from working. Only install plugins from authors you trust.';
+
+/// Shown on the review of a data-only plugin, in place of the trust notice:
+/// it has no entry class, so nothing of it runs.
+const pluginNoCodeNotice =
+    'This plugin has no code and runs nothing on its own. It only adds files '
+    'to Kiosk Satellite, such as dashboard skins and cards.';
+
+/// Shown on the review of a plugin that declares device.owner.
+const pluginDeviceOwnerNotice =
+    "This plugin can change Android settings through Kiosk Satellite's device owner access.";
 
 String _pluginEntryHint(Map<String, Object?> plugin) {
   final source = plugin['source'];
@@ -283,12 +294,34 @@ class _PluginReviewDialog extends StatelessWidget {
                     ),
                     const SizedBox(height: 10),
                   ],
-                  _ReviewNotice(
-                    icon: Icons.warning_amber_rounded,
-                    text: pluginText(context, pluginTrustNotice),
-                    background: scheme.tertiaryContainer,
-                    foreground: scheme.onTertiaryContainer,
-                  ),
+                  if ((manifest['capabilities'] as List? ?? const []).contains(
+                    'device.owner',
+                  )) ...[
+                    _ReviewNotice(
+                      key: const ValueKey('plugin-device-owner-notice'),
+                      icon: Icons.admin_panel_settings_outlined,
+                      text: pluginText(context, pluginDeviceOwnerNotice),
+                      background: scheme.tertiaryContainer,
+                      foreground: scheme.onTertiaryContainer,
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  // A plugin without an entry class has no code to trust.
+                  if (preview['dataOnly'] == true)
+                    _ReviewNotice(
+                      key: const ValueKey('plugin-no-code-notice'),
+                      icon: Icons.inventory_2_outlined,
+                      text: pluginText(context, pluginNoCodeNotice),
+                      background: scheme.surfaceContainerHighest,
+                      foreground: scheme.onSurface,
+                    )
+                  else
+                    _ReviewNotice(
+                      icon: Icons.warning_amber_rounded,
+                      text: pluginText(context, pluginTrustNotice),
+                      background: scheme.tertiaryContainer,
+                      foreground: scheme.onTertiaryContainer,
+                    ),
                   const SizedBox(height: 16),
                   // The buttons stack when a long label does not fit beside
                   // Cancel.
@@ -377,6 +410,7 @@ class _ReviewChip extends StatelessWidget {
 /// A notice on the review's footer band: a tinted panel, edge to edge.
 class _ReviewNotice extends StatelessWidget {
   const _ReviewNotice({
+    super.key,
     required this.icon,
     required this.text,
     required this.background,
@@ -1057,10 +1091,136 @@ class _PluginDetailPanelState extends State<PluginDetailPanel> {
             busy: _busy,
             run: _run,
           ),
+          PluginStorageCard(
+            key: ValueKey('storage:${widget.id}'),
+            plugins: widget.plugins,
+            id: widget.id,
+          ),
         ],
       );
     },
   );
+}
+
+/// The files a plugin keeps in its own storage, with a button to clear
+/// them. Hidden while the plugin keeps none.
+class PluginStorageCard extends StatefulWidget {
+  const PluginStorageCard({super.key, required this.plugins, required this.id});
+
+  final PluginManager plugins;
+  final String id;
+
+  @override
+  State<PluginStorageCard> createState() => _PluginStorageCardState();
+}
+
+class _PluginStorageCardState extends State<PluginStorageCard> {
+  Map<String, Object?>? _storage;
+  bool _failed = false;
+  bool _busy = false;
+  Timer? _refresh;
+  // A read that started before a clear must not show the files again.
+  int _revision = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _read();
+    // A plugin can be downloading while its page is open.
+    _refresh = Timer.periodic(const Duration(seconds: 5), (_) => _read());
+  }
+
+  @override
+  void dispose() {
+    _refresh?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _read() async {
+    if (_busy) return;
+    final revision = _revision;
+    try {
+      final storage = await widget.plugins.storage(widget.id);
+      if (mounted && !_busy && revision == _revision) {
+        setState(() {
+          _storage = storage;
+          _failed = false;
+        });
+      }
+    } catch (_) {
+      if (mounted && revision == _revision) setState(() => _failed = true);
+    }
+  }
+
+  Future<void> _clear() async {
+    final confirmed = await showConfirmDialog(
+      context,
+      title: pluginText(context, 'Clear plugin files?'),
+      message: pluginText(
+        context,
+        "This deletes the plugin's files. A running plugin restarts without them.",
+      ),
+      confirmLabel: pluginText(context, 'Clear'),
+    );
+    if (!confirmed || !mounted) return;
+    _revision++;
+    setState(() => _busy = true);
+    try {
+      final storage = await widget.plugins.clearStorage(widget.id);
+      if (mounted) setState(() => _storage = storage);
+    } catch (_) {
+      if (mounted) {
+        showToast(
+          context,
+          title: pluginText(context, 'Plugin files'),
+          message: pluginText(context, 'Could not clear the files.'),
+          kind: ToastKind.error,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final storage = _storage;
+    final files = storage?['files'] as int? ?? 0;
+    // Nothing to clear, or no answer yet, keeps the card hidden.
+    if (storage == null || files == 0) return const SizedBox.shrink();
+    final usage = _failed
+        ? pluginText(context, 'Could not read storage.')
+        : formatBytes(storage['bytes'] as int? ?? 0);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SectionHeading(pluginText(context, 'Storage')),
+        SettingsCard(
+          children: [
+            SearchLandingTarget(
+              id: 'plugin:${widget.id}:storage',
+              child: SettingsRow(
+                title: Text(pluginText(context, 'Plugin files')),
+                subtitle: Text(usage),
+                trailing: OutlinedButton(
+                  onPressed: _busy ? null : _clear,
+                  child: Text(
+                    pluginText(context, _busy ? 'Clearing...' : 'Clear'),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        GroupNote(
+          pluginText(
+            context,
+            'Files the plugin downloaded or saved on this kiosk. Uninstalling the plugin deletes them.',
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 class _PluginSettings extends StatefulWidget {
@@ -1124,7 +1284,7 @@ class _PluginSettingsState extends State<_PluginSettings> {
     final options = (widget.plugin['actionOptions'] as Map?)?[command] as Map?;
     return [
       pluginText(context, 'Gestures'),
-      if (options?['drawer'] == true) pluginText(context, 'Kiosk drawer'),
+      if (options?['drawer'] == true) pluginText(context, 'Quick Controls'),
       if (options?['homeAssistant'] == true)
         pluginText(context, 'Home Assistant'),
     ].join(' · ');
@@ -1384,18 +1544,13 @@ class _PluginSettingsState extends State<_PluginSettings> {
       final value = '${_values[raw['key']] ?? raw['default']}';
       // A plugin may narrow the picker to one domain or a few, and may
       // list the entities Home Assistant hides.
-      final domain = raw['domain'];
       return PickRow(
         title: '${raw['title']}',
         description: raw['description']?.toString(),
         spec: entitySpec(
           context,
           widget.commands,
-          domains: [
-            if (domain is String) domain,
-            if (domain is List)
-              for (final d in domain) '$d',
-          ],
+          domains: pluginEntityDomains(raw),
           includeHidden: raw['includeHidden'] == true,
         ),
         value: value,
@@ -1481,11 +1636,11 @@ class _PluginSettingsState extends State<_PluginSettings> {
                     ),
                   ),
                   SettingsRow(
-                    title: Text(pluginText(context, 'Show in kiosk drawer')),
+                    title: Text(pluginText(context, 'Show in Quick Controls')),
                     subtitle: Text(
                       pluginText(
                         context,
-                        'Also available while locked if the kiosk drawer is allowed.',
+                        'Also available while locked if Quick Controls is allowed.',
                       ),
                     ),
                     trailing: Switch(

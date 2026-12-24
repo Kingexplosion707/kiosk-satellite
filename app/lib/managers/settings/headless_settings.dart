@@ -40,6 +40,7 @@ class HeadlessSettings {
     'Home',
     'Launcher',
     'Calendar',
+    'To-do',
   };
 
   /// Single settings on pages that otherwise stay.
@@ -55,11 +56,35 @@ class HeadlessSettings {
     defs.disableImpeller.key,
     defs.legacyWebView.key,
     defs.remoteEnabled.key,
+    // Ground Control: Vision Match works on the camera's frames.
+    defs.visionMatchEnabled.key,
+    defs.visionMatchFaceDetection.key,
+    defs.visionMatchPresenceSensors.key,
+    defs.visionMatchFaceRecognition.key,
+    defs.visionMatchFaceConfirmsVoice.key,
+    defs.visionMatchLinkUsersSwitch.key,
+    defs.visionMatchLinkFaceWho.key,
+    defs.visionMatchLinkScreensaverLock.key,
+    defs.visionMatchLinkFaceDarkLooks.key,
+    defs.visionMatchLinkFaceLight.key,
+    defs.visionMatchShowArrivals.key,
+    defs.visionMatchShowActions.key,
+    defs.visionMatchCardPosition.key,
+    defs.visionMatchLinkKioskPin.key,
+    defs.visionMatchLinkLockdownDisable.key,
+    defs.visionMatchLinkLockdownRelock.key,
+    defs.visionMatchLinkCalendarFocus.key,
+    defs.visionMatchLinkTodoFocus.key,
+    defs.visionMatchHandGestures.key,
     // Voice: listening never leaves the foreground, there is none.
     defs.wakeWordBackground.key,
     defs.wakeWordReturnToBackground.key,
-    defs.voiceTimerAlertPill.key,
-    defs.voiceTimerNameOnAlert.key,
+    // Timers: no Timers view to open or screensaver to hold.
+    defs.timersDisplay.key,
+    defs.timersShowOnStart.key,
+    defs.timersShowBeforeEnd.key,
+    defs.timersPauseScreensaver.key,
+    defs.timersViewScale.key,
     // Intercom: no talk button, and the buttons are gestures.
     defs.intercomTalkMode.key,
     defs.intercomHangupKey.key,
@@ -68,12 +93,18 @@ class HeadlessSettings {
     defs.intercomAutoAnswerCamera.key,
     defs.intercomVideoQuality.key,
     // Alarms: no panel to light, and no screensaver to skip from.
+    defs.alarmsSunriseOnNew.key,
     defs.alarmsSunriseMinutes.key,
     defs.alarmsSkipMinutes.key,
     // Gestures: the hand hold needs the camera.
     defs.handGestureHoldSeconds.key,
     // DLNA: everything is background audio here.
     defs.dlnaAudioBackground.key,
+    // Users & Roles: no menu switcher, touch idle revert or camera profile switch without a screen.
+    defs.usersShowInDrawer.key,
+    defs.usersIdleRevertMinutes.key,
+    defs.usersVisionSwitch.key,
+    defs.usersVisionSwitchPin.key,
   };
 
   /// The volume buttons only reach the kiosk on a ROM that lets it claim
@@ -103,12 +134,15 @@ class HeadlessSettings {
               'Lyrics',
               'Music Library',
             }.contains(def.subpage) ||
-            def.section == 'Kiosk menu';
+            def.section == 'Quick Controls';
       case 'ESPHome':
         return def.subpage == 'Notifications' && def.section == 'Appearance';
       case 'Voice Satellite':
-        return const {'Appearance', 'Conversation'}.contains(def.subpage) ||
-            def.section == 'Pills';
+        return const {'Appearance', 'Conversation'}.contains(def.subpage);
+      case 'Timers':
+        return def.subpage == 'Pills';
+      case 'Device':
+        return def.subpage == 'Battery Saver Mode';
     }
     return false;
   }
@@ -116,6 +150,7 @@ class HeadlessSettings {
   /// Settings that hold one value here, whatever was stored.
   static final Map<defs.SettingDef<Object>, Object> _pinned = {
     defs.remoteEnabled: true,
+    defs.batterySaverEnabled: false,
     defs.screensaverEnabled: false,
     defs.kioskEnabled: false,
     defs.lockdownEnabled: false,
@@ -127,18 +162,19 @@ class HeadlessSettings {
     defs.wakeWordBackground: true,
     defs.wakeWordReturnToBackground: false,
     defs.dlnaAudioBackground: true,
+    // The pills would blank the timer names Home Assistant gets.
+    defs.timersDisplay: defs.timersDisplayView,
     defs.intercomTalkMode: 'handsfree',
-    // The dashboard runtime runs inside the WebView.
-    defs.voiceRuntime: 'native',
   };
 
   /// Before any manager reads its settings and any page renders.
   Future<void> init() async {
     for (final def in defs.allSettings) {
       // A link to Drawer menu items goes with the menu, which is not here.
+      // Other links stay, like Voice Match under Ground Control's Features.
       if (_hiddenCategories.contains(def.category) ||
           _hiddenKeys.contains(def.key) ||
-          def.linksTo != null ||
+          def.linksTo == defs.uiDrawerItems.key ||
           _hiddenPart(def)) {
         defs.deviceHiddenKeys.add(def.key);
       }

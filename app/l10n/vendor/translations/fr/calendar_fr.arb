@@ -36,6 +36,8 @@
   "calendarOpenHint": "Affiche le calendrier sur ce kiosque.",
   "calendarEditName": "Nom",
   "calendarEditColor": "Couleur",
+  "calendarEditReadOnlyTitle": "Lecture seule",
+  "calendarEditReadOnlyDescription": "Les événements ne peuvent pas être ajoutés, modifiés ni supprimés depuis ce kiosque.",
   "calendarEditPerson": "Personne",
   "calendarEditPersonHint": "Affiche sa photo sur les pastilles du calendrier.",
   "calendarEditPersonNone": "Aucune",
@@ -57,6 +59,10 @@
   "calendarWidgetAllDay": "Afficher les événements sur toute la journée",
   "calendarWidgetDots": "Points de couleur",
   "calendarWidgetDotsHint": "Marque les événements avec la couleur de leur calendrier au lieu de la photo de la personne.",
+  "calendarWidgetShowEvents": "Afficher les événements du calendrier",
+  "calendarWidgetShowTodos": "Afficher les tâches",
+  "calendarWidgetShowTodosHint": "Une ligne avec le nombre de tâches à faire aujourd'hui et en retard.",
+  "calendarWidgetTodoToday": "{count} à faire aujourd'hui",
   "calendarVoiceSection": "Calendrier vocal",
   "calendarVoiceManage": "Gérer le calendrier avec Voice Satellite",
   "calendarVoiceHint": "Nécessite le blueprint de calendrier de Kiosk Satellite et un agent de conversation LLM dans Home Assistant.",
@@ -96,5 +102,7 @@
   "calendarScopeThis": "Cet événement",
   "calendarScopeFollowing": "Cet événement et les suivants",
   "calendarScopeAll": "Tous les événements",
-  "calendarEditingSection": "Modification"
+  "calendarEditingSection": "Modification",
+  "calendarTodoAllLists": "Toutes les listes",
+  "calendarUpNextFor": "À suivre pour {name}"
 }

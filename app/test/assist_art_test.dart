@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kiosk_satellite/ui/assist/art_aurora.dart';
 import 'package:kiosk_satellite/ui/assist/art_hal.dart';
 import 'package:kiosk_satellite/ui/assist/art_jarvis.dart';
 import 'package:kiosk_satellite/ui/assist/art_kitt.dart';
@@ -73,6 +74,58 @@ void main() {
     expect(tester.binding.transientCallbackCount, 1);
     await tester.pumpWidget(const _ClockHost(running: false));
     expect(tester.binding.transientCallbackCount, 0);
+  });
+
+  // A video result pauses the clock: no frames while it plays, and the
+  // animations carry on from the second they stopped at.
+  testWidgets('a paused clock asks for no frames and holds its time', (
+    tester,
+  ) async {
+    late ArtClock clock;
+    await tester.pumpWidget(
+      _Host(
+        builder: (c) {
+          clock = c;
+          return const SizedBox();
+        },
+      ),
+    );
+    await tester.pump(const Duration(seconds: 2));
+    expect(clock.seconds, closeTo(2, 0.001));
+
+    var ticks = 0;
+    clock.addListener(() => ticks++);
+    clock.paused = true;
+    expect(tester.binding.transientCallbackCount, 0);
+    await tester.pump(const Duration(minutes: 5));
+    expect(ticks, 0);
+    expect(clock.seconds, closeTo(2, 0.001));
+
+    clock.paused = false;
+    expect(tester.binding.transientCallbackCount, 1);
+    await tester.pump();
+    expect(clock.seconds, closeTo(2, 0.001));
+    await tester.pump(const Duration(seconds: 1));
+    expect(clock.seconds, closeTo(3, 0.001));
+  });
+
+  test('a paused level glide moves without asking for a repaint', () {
+    final source = ValueNotifier<double>(0);
+    final glide = LevelGlide(source);
+    var asked = 0;
+    glide.addListener(() => asked++);
+    source.value = 0.5;
+    expect(asked, 1);
+
+    glide.paused = true;
+    source.value = 1;
+    expect(asked, 1);
+    glide.paused = false;
+    expect(asked, 2);
+    source.value = 0.2;
+    expect(asked, 3);
+    glide.dispose();
+    source.dispose();
   });
 
   // Every skin's bar, backdrop and bullets, and the canvas art of the
@@ -171,6 +224,20 @@ void main() {
                                 box: box,
                               ),
                             ),
+                        if (skin.art == SkinArt.aurora)
+                          for (final docked in [false, true])
+                            for (final reactive in [false, true])
+                              Positioned.fill(
+                                child: AuroraArt(
+                                  dark: dark,
+                                  mode: mode,
+                                  reactive: reactive,
+                                  level: level,
+                                  clock: clock,
+                                  reach: docked ? 100 : null,
+                                  countdown: docked ? level : null,
+                                ),
+                              ),
                         if (skin.voiceOnly)
                           for (final reactive in [false, true])
                             Positioned.fill(

@@ -66,6 +66,9 @@ class CameraSource {
     this.streamTypes,
     this.preferredProtocol = 'auto',
     this.fullscreenStreamName,
+    this.snapshotSource = 'auto',
+    this.snapshotEntityId,
+    this.snapshotUrl,
     this.imported = false,
     this.missing = false,
   });
@@ -89,8 +92,57 @@ class CameraSource {
   final List<String>? streamTypes;
   final String preferredProtocol;
   final String? fullscreenStreamName;
+
+  /// Where the still picture shown while the live stream connects comes
+  /// from (issue #1663): `auto` (a Home Assistant camera's own picture, a
+  /// Go2RTC stream's `frame.jpeg`, nothing for WHEP), `entity` (the
+  /// Home Assistant camera in [snapshotEntityId]), `url` (the picture at
+  /// [snapshotUrl], issue #1697) or `off`.
+  final String snapshotSource;
+  final String? snapshotEntityId;
+
+  /// An http(s) URL answering with a JPEG, PNG or WebP picture, such as
+  /// Frigate's `latest.webp`. A login in the URL is sent as Basic auth.
+  final String? snapshotUrl;
   final bool imported;
   final bool missing;
+
+  static const snapshotSources = {'auto', 'entity', 'url', 'off'};
+
+  /// The Home Assistant camera whose picture stands in while this camera
+  /// connects, or null when the picture comes from Go2RTC or there is none.
+  String? get snapshotEntity {
+    final entity = switch (snapshotSource) {
+      'entity' => snapshotEntityId,
+      'auto' when kind == 'ha' => entityId,
+      _ => null,
+    };
+    return entity != null && entity.startsWith('camera.') ? entity : null;
+  }
+
+  /// The picture URL for snapshotSource `url`, or null when there is none
+  /// or it is not an http(s) URL.
+  Uri? get snapshotUri {
+    if (snapshotSource != 'url') return null;
+    return validSnapshotUrl(snapshotUrl ?? '');
+  }
+
+  static Uri? validSnapshotUrl(String value) {
+    final uri = Uri.tryParse(value.trim());
+    if (uri == null ||
+        !uri.hasAuthority ||
+        uri.host.isEmpty ||
+        (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return null;
+    }
+    return uri;
+  }
+
+  /// Whether this camera has a picture to show while it connects.
+  bool get hasSnapshot =>
+      snapshotEntity != null ||
+      snapshotUri != null ||
+      (snapshotSource == 'auto' && kind == 'go2rtc' && !missing);
 
   static const preferredProtocols = {
     'auto': 'Auto',
@@ -101,13 +153,16 @@ class CameraSource {
 
   /// Available playback protocols in preference order. Auto follows the
   /// global preference. An explicit choice leads only when supported.
-  List<String> playbackTransports({
-    bool preferMse = false,
-    bool preferHls = false,
-  }) {
+  /// [preferHls] puts HLS first for Go2RTC cameras as well, where it is
+  /// Go2RTC's own HLS stream (`go2rtc-hls`). Their MJPEG is Go2RTC's
+  /// `stream.mjpeg`, the one way a stream whose video is JPEG plays
+  /// (issue #1864), and it comes last.
+  List<String> playbackTransports({bool preferHls = false}) {
     if (kind == 'go2rtc') {
       if (missing) return const ['webrtc'];
-      return preferMse ? const ['mse', 'webrtc'] : const ['webrtc', 'mse'];
+      return preferHls
+          ? const ['go2rtc-hls', 'webrtc', 'mjpeg']
+          : const ['webrtc', 'go2rtc-hls', 'mjpeg'];
     }
     if (kind != 'ha') return const ['webrtc'];
     final types = streamTypes;
@@ -134,6 +189,9 @@ class CameraSource {
     List<String>? streamTypes,
     String? preferredProtocol,
     String? fullscreenStreamName,
+    String? snapshotSource,
+    String? snapshotEntityId,
+    String? snapshotUrl,
     bool? imported,
     bool? missing,
   }) => CameraSource(
@@ -147,6 +205,9 @@ class CameraSource {
     streamTypes: streamTypes ?? this.streamTypes,
     preferredProtocol: preferredProtocol ?? this.preferredProtocol,
     fullscreenStreamName: fullscreenStreamName ?? this.fullscreenStreamName,
+    snapshotSource: snapshotSource ?? this.snapshotSource,
+    snapshotEntityId: snapshotEntityId ?? this.snapshotEntityId,
+    snapshotUrl: snapshotUrl ?? this.snapshotUrl,
     imported: imported ?? this.imported,
     missing: missing ?? this.missing,
   );
@@ -163,6 +224,11 @@ class CameraSource {
     if (kind == 'ha') 'preferredProtocol': preferredProtocol,
     if (fullscreenStreamName != null && fullscreenStreamName!.isNotEmpty)
       'fullscreenStreamName': fullscreenStreamName,
+    if (snapshotSource != 'auto') 'snapshotSource': snapshotSource,
+    if (snapshotSource == 'entity' && snapshotEntityId != null)
+      'snapshotEntityId': snapshotEntityId,
+    if (snapshotSource == 'url' && snapshotUrl != null)
+      'snapshotUrl': snapshotUrl,
     if (imported) 'imported': imported,
     if (missing) 'missing': missing,
   };
@@ -187,6 +253,11 @@ class CameraSource {
           ]
         : null,
     fullscreenStreamName: json['fullscreenStreamName'] as String?,
+    snapshotSource: snapshotSources.contains(json['snapshotSource'])
+        ? json['snapshotSource'] as String
+        : 'auto',
+    snapshotEntityId: json['snapshotEntityId'] as String?,
+    snapshotUrl: json['snapshotUrl'] as String?,
     imported: json['imported'] == true,
     missing: json['missing'] == true,
   );
@@ -276,6 +347,34 @@ class CameraConfiguration {
   CameraViewConfig? get defaultView {
     for (final view in views) {
       if (view.isDefault) return view;
+    }
+    return null;
+  }
+
+  /// What [cameraId] plays, the same on every kiosk that has the camera,
+  /// whatever its id there: `ha:` and the Home Assistant entity, `go2rtc:`
+  /// and the server's address with the stream name, or `whep:` and the
+  /// WHEP URL. A native dashboard Camera card shared in a fleet finds its
+  /// camera on each kiosk by it. Null for a camera this kiosk lacks.
+  String? sourceKey(String cameraId) {
+    final camera = cameras.where((c) => c.id == cameraId).firstOrNull;
+    if (camera == null) return null;
+    String plain(String url) =>
+        url.trim().toLowerCase().replaceFirst(RegExp(r'/+$'), '');
+    switch (camera.kind) {
+      case 'ha':
+        final entity = camera.entityId ?? '';
+        return entity.isEmpty ? null : 'ha:$entity';
+      case 'whep':
+        final url = camera.whepUrl ?? '';
+        return url.isEmpty ? null : 'whep:${plain(url)}';
+      case 'go2rtc':
+        final server = servers
+            .where((s) => s.id == camera.serverId)
+            .firstOrNull;
+        final stream = camera.streamName ?? '';
+        if (server == null || stream.isEmpty) return null;
+        return 'go2rtc:${plain(server.baseUrl)}/$stream';
     }
     return null;
   }

@@ -72,7 +72,7 @@ own login card shows first if its password differs.
 | Saved fleet members | Accepted members remain listed without multicast. Leaders store their followers and send the member directory to each follower. Discovery refreshes known addresses. Opening another kiosk still requires a reachable admin endpoint. |
 | HTTPS with an imported certificate | A kiosk serving HTTPS with an imported certificate also announces the first DNS name that certificate covers, skipping wildcard and `.local` names. The switcher opens it by that name instead of its IP address, so the browser accepts the certificate. The name has to resolve to the kiosk on your network. A kiosk with only a wildcard certificate or the generated one is opened by its IP address. |
 | Behind a reverse proxy | **Admin URL** under Settings → Device → Remote Administration takes an address such as `https://kiosk.example.com`, with an optional port and no path. The kiosk announces it, and the switcher opens it ahead of the certificate's name and the IP address. Blank by default. Fleet sync and the intercom keep using the IP address. It never syncs from a fleet leader. |
-| Switch | **Find other kiosks** under Settings → Device → Remote Administration, on by default. Off, the kiosk neither announces nor listens, and the dropdown stays plain text. |
+| Switch | **Find other kiosks** under Settings → Device → Remote Administration, on by default. Off, the kiosk neither announces nor listens, and the dropdown stays plain text. The [intercom](intercom.md), [shared timers](timers.md) and [companion screens](voice-satellite.md) need it on. |
 | Command | `fleet` answers the same list: `{enabled, devices: [{id, name, version, address, port, url, self}]}`, plus `adminUrl` on a kiosk that has one. The WebSocket carries a `fleet` event on every change. |
 | Port 5353 | Hearing the others needs the mDNS port. Where something on the device holds it exclusively the kiosk still announces, and the log says the others will not be heard. |
 
@@ -126,13 +126,13 @@ is administrable here by construction.
 |---|---|---|
 | `/api/login` | POST | `{password}` → `{token}`. Optional `ttl_days` for a long-lived automation token (max 3650) |
 | `/api/info` | GET | Device info, app version, battery, screen, current URL |
-| `/api/health` | GET | The Device Info tab's Hardware section as one JSON object: identity, addresses, battery (null on a device without one), screen (`width`, `height`, `density`, `orientation` and `rotation` in degrees from the panel's natural orientation), RAM, storage, CPU usage, clock (`cpu.clock`, MHz) and temperature, the system WebView (`webview.package` and `webview.version`), the network link and uptimes. `link.type` is `ethernet`, `wifi`, `cellular`, `vpn` or `other`, and on Wi-Fi `link` adds `rssi` (dBm), `speedMbps` and `frequencyMhz`, each null when Android does not know it. `link` is null while offline and never carries the network name, which needs a location permission. `uptime.app`, `uptime.device` and `uptime.network` are in seconds since the app started, the device booted and the network came up. `network` is null while offline and starts counting at app start at the earliest. `leader` is true when the kiosk leads a fleet, and `follows` is the name of the leader it follows, null when it follows none. Meant for external monitoring to poll, so it is the one endpoint that needs no token. Any web page can read it, so a page of your own can list your kiosks by name and version |
+| `/api/health` | GET | The Device Info tab's Hardware section as one JSON object: identity, addresses, battery (null on a device without one), screen (`width`, `height`, `density`, `orientation` and `rotation` in degrees from the panel's natural orientation), RAM, storage (`storage.wear` and `storage.health` are the eMMC's wear in percent and `Normal`, `Warning` or `Urgent`, null except on the Kiosk Satellite Edition images for the Echo devices with an eMMC 5.0 or newer), CPU usage, clock (`cpu.clock`, MHz) and temperature, the system WebView (`webview.package` and `webview.version`), the network link and uptimes. `link.type` is `ethernet`, `wifi`, `cellular`, `vpn` or `other`, and on Wi-Fi `link` adds `rssi` (dBm), `speedMbps` and `frequencyMhz`, each null when Android does not know it. `link` is null while offline and never carries the network name, which needs a location permission. `uptime.app`, `uptime.device` and `uptime.network` are in seconds since the app started, the device booted and the network came up. `network` is null while offline and starts counting at app start at the earliest. `leader` is true when the kiosk leads a fleet, and `follows` is the name of the leader it follows, null when it follows none. Meant for external monitoring to poll, so it is the one endpoint that needs no token. Any web page can read it, so a page of your own can list your kiosks by name and version |
 | `/api/settings` | GET | All setting definitions + current values |
 | `/api/settings` | PATCH | `{key: value, ...}` partial update |
 | `/api/settings/export` | GET | Full config as JSON (for provisioning) |
 | `/api/settings/import` | POST | Apply exported config. Query param: `adoptIdentity` (default on) keeps the dump's device name, ESPHome node name and Sendspin player id, for restoring the same device; pass `0` when provisioning a second device from another's dump, so it keeps its own identity (and its own Voice Satellite selection) instead of the two fighting over one ESPHome device and one Sendspin player |
-| `/api/config/export` | GET | Full backup: every setting (secrets included) plus the page's localStorage. Also carries `deviceName` and `exportedAt`, which name the downloaded file (`ks-backup_<device>_<YYYYMMDD>_<HHmmss>.json`) and keep it identifiable afterwards |
-| `/api/config/import` | POST | Apply a full backup. Query params: `adoptIdentity` (default on) takes over the backup's device name and ESPHome node name, for replacing the original device — pass `0` when cloning a second device so it keeps its own identity; `importLocalStorage` (default on) applies the page's saved data including the Voice Satellite selection — pass `0` so the device answers as its own satellite |
+| `/api/config/export` | GET | Full backup: every setting (secrets included), the page's localStorage, the native dashboards (`nativeDashboards`) and the native dashboards' background image from the gallery (`dashboardBackground`). `dashboards=0` leaves the last two out. Also carries `deviceName` and `exportedAt`, which name the downloaded file (`ks-backup_<device>_<YYYYMMDD>_<HHmmss>.json`) and keep it identifiable afterwards |
+| `/api/config/import` | POST | Apply a full backup. Query params: `adoptIdentity` (default on) takes over the backup's device name and ESPHome node name, for replacing the original device — pass `0` when cloning a second device so it keeps its own identity; `importLocalStorage` (default on) applies the page's saved data including the Voice Satellite selection — pass `0` so the device answers as its own satellite. `importDashboards=1` also puts the backup's native dashboards, each in place of the one with the same ID (off by default). On a kiosk in a fleet that shares native dashboards, they are saved on the fleet leader and reach every kiosk in the fleet. The response's `dashboards` gives how many were put (`restored`) and the names of any left out (`skipped`) |
 | `/api/fleet/export` | GET | The full backup of this kiosk and every follower it leads, in one file. See [Fleet Management](fleet.md#remote-api) |
 | `/api/commands` | GET | List registered commands + param schemas |
 | `/api/commands/<name>` | POST | Execute a command with JSON params |
@@ -169,18 +169,28 @@ true` sets the bright-room level for the session instead, which is what
 the screensaver does; `getBrightness` reads the same level, `{ceiling:
 true}` the session's, `{panel: true}` what the panel shows),
 `startScreensaver` / `stopScreensaver` /
-`isScreensaverActive`,
+`isScreensaverActive` (`startScreensaver` fails with the reason in `error`
+when the screensaver cannot start, for example while Hold mode is on),
 `postponeScreensaver` (reset the idle timer, dismissing a showing
 screensaver first), `nextScreensaverSlide` / `previousScreensaverSlide`
 (step a showing photo-mode slideshow; a no-op for other modes, the
 result says whether anything stepped),
+`getScreensaverPhotos` (the photos a slideshow has on screen, with their
+details, see [Photos on screen](#photos-on-screen)),
 `setWakeWordActive {active}`, `showCameraView {viewId}`,
 `hideCameraView`, `getCameraViewState` (`{active, viewId, viewName,
 focusedCameraId}`), `cameraGetConfig`, `restartApp`, `rebootDevice`
 (restart the whole device; only as device owner or through a granted
 Shizuku connection, which `getDeviceRebootSupport` reports as
-`{supported, route, reason}`), `tts {text}`,
-`launchApp {package}` (open another Android app over the kiosk),
+`{supported, route, reason}`), `getBatterySaverStatus` (`{enabled, active,
+disableWhenPlugged, minPluggedLevel, pausedWhilePlugged, charging,
+batteryLevel, screenOn, onScreen, suppressed}` for [Battery Saver Mode](battery-saver.md)), `tts {text}`,
+`launchApp {package, display}` (open another Android app over the kiosk;
+the optional `display` is a `key` from `displays`, the name of the display,
+and without it the app opens on the display picked for it under
+**Settings > App Launcher**), `displays` (the displays an app
+can open on as `[{key, name, id, width, height, default}]`, the kiosk's
+own first with an empty `key`),
 `showLinkPage {url, hold}` / `hideOverlayPage` (a web page with a close
 button over the dashboard, the surface a tapped dashboard link gets;
 `hold: true` turns hold mode on with the page and off when it goes; the
@@ -192,7 +202,7 @@ launchable app as `[{package, label}]`), `immichAlbums`,
 people and tags as `[{id, name}]`, for its source and filter pickers), `showAppLauncher` /
 `hideAppLauncher` (the app launcher overlay;
 `showAppLauncher` refuses while the App Launcher is disabled in
-settings, and shows only the Allowed Apps while Kiosk Mode is on), `homeLauncherStatus`, `acquireHomeRole` and `releaseHomeRole`
+settings and shows only the active role's allowed apps when restricted), `homeLauncherStatus`, `acquireHomeRole` and `releaseHomeRole`
 (the [Home Launcher](home-launcher.md) role: its live state, starting the
 takeover, and giving the role back; `releaseHomeRole` is the recovery
 lever and works with no kiosk screen up, as long as the process runs), `showNotification {message, title, duration, type, chime, scale, icon, chime_file, volume, image}` and
@@ -205,8 +215,9 @@ name (`mdi:washing-machine`) in place of the one the type picks,
 `chime_file` names a file in the kiosk's sounds folder (`leak.mp3`, see
 [esphome.md](esphome.md#notifications)) to play in place of the one
 picked in the kiosk's settings, and `volume` sets how loud it plays, 0
-to 1, apart from the media and assistant volumes, with 0 or omitted
-meaning the Notification volume setting, and `image` puts a picture
+to 1, apart from the media and assistant volumes (and from the master
+volume with Ignore master volume on in the kiosk's settings), with 0 or
+omitted meaning the Notification volume setting, and `image` puts a picture
 under the text, an http(s) URL or a path on the Home Assistant server
 such as `/api/camera_proxy/camera.doorbell`, fetched with the kiosk's
 own Home Assistant token. `showNotification` answers
@@ -214,6 +225,70 @@ with the `id` to dismiss later, notifications stack newest on top up to
 four, and `dismissNotification` without an id clears them all. Home
 Assistant setups can push the same thing as an ESPHome action, see
 [esphome.md](esphome.md)).
+
+## Photos on screen
+
+`getScreensaverPhotos` answers with the photos and videos that a slideshow
+screensaver has on screen: Immich Media, Home Assistant Media, Local Media,
+Photo Gallery and Image URL. `data` is always a list. It has two entries for an
+Immich [photo pair](immich.md#pair-portrait-photos), the left or top photo
+first. It is empty when the screensaver is off, shows something else or has not
+loaded a photo yet.
+
+```json
+{
+  "ok": true,
+  "data": [
+    {
+      "source": "immich",
+      "type": "photo",
+      "id": "5f0c3a52-0d1e-4c5e-9d0b-6a7a0f6f2b11",
+      "album": {"id": "0b9d6f0e-7c0a-4a55-8a5e-2f6f6b1c9a10", "name": "Living room"},
+      "fileName": "IMG_1042.jpg",
+      "taken": "2025-03-29T14:22:00.000Z",
+      "camera": "Canon EOS R5",
+      "exposure": "35mm  f/1.8  ISO 400",
+      "location": "Lima, Peru",
+      "description": "At the lake"
+    }
+  ]
+}
+```
+
+| Field | Content |
+|---|---|
+| `source` | `immich`, `media` (Home Assistant Media), `local`, `gallery` or `url` |
+| `type` | `photo` or `video` |
+| `id` | The Immich asset id, the media content id in Home Assistant, the path of the file on the device or the image URL |
+| `album`, `person`, `tag` | Immich only. The album, person or tag picked in the settings that the photo came from, as `{id, name}`. When a photo matches several picks, only the first is listed. A running slideshow keeps its photos after the picks change and these fields keep naming the pick they came from |
+| `fileName` | Immich, Local Media and Photo Gallery |
+| `taken` | ISO 8601. From Immich it is in UTC. From a photo's own EXIF it is the camera's clock, with no time zone |
+| `camera`, `exposure` | From the photo's EXIF |
+| `location`, `description` | Immich only |
+
+`source`, `type` and `id` are always there. The other fields are left out when
+the photo has no such detail or when Immich or Home Assistant takes more than 3
+seconds to answer. They don't depend on the **Show metadata** setting. Cameras
+in a Home Assistant Media folder are not listed.
+
+From a Home Assistant script, with the token from
+[Calling from Home Assistant automations](#calling-from-home-assistant-automations):
+
+```yaml
+rest_command:
+  tablet_photos:
+    url: "http://<device-ip>:2324/api/commands/getScreensaverPhotos"
+    method: post
+    headers:
+      authorization: "Bearer <token>"
+```
+
+```yaml
+- action: rest_command.tablet_photos
+  response_variable: photos
+- variables:
+    asset_ids: "{{ photos.content.data | map(attribute='id') | list }}"
+```
 
 ## Calling from Home Assistant automations
 
